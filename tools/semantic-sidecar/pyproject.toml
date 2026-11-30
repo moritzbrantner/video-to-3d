@@ -12,7 +12,7 @@ dependencies = [
   # TripoSR (object generation, Atlas 8.10), fetched at a pinned commit on first need.
   "omegaconf==2.4.0",
   "einops==0.8.2",
-  "trimesh==4.8.3",
+  "trimesh==4.12.2",
   "scikit-image==0.26.0",
   "imageio==2.38.2",
 ]
