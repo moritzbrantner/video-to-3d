@@ -111,7 +111,8 @@ export async function sampleVideoWithInfo(
         width: plan.analysisWidth,
         height: plan.analysisHeight,
         rgba: new Uint8Array(
-          image.data.buffer,
+          // ImageData is always backed by a plain ArrayBuffer, never a SharedArrayBuffer.
+          image.data.buffer as ArrayBuffer,
           image.data.byteOffset,
           image.data.byteLength,
         ),
