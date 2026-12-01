@@ -110,12 +110,12 @@ export async function sampleVideoWithInfo(
       frames.push({
         width: plan.analysisWidth,
         height: plan.analysisHeight,
+        // ImageData is always backed by a plain ArrayBuffer, never a SharedArrayBuffer.
         rgba: new Uint8Array(
-          // ImageData is always backed by a plain ArrayBuffer, never a SharedArrayBuffer.
-          image.data.buffer as ArrayBuffer,
+          image.data.buffer,
           image.data.byteOffset,
           image.data.byteLength,
-        ),
+        ) as Uint8Array<ArrayBuffer>,
         thumbnail: canvas.toDataURL("image/jpeg", 0.68),
         time,
         // The decoded frame's media timestamp when the browser reports it;
