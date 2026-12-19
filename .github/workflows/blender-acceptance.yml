@@ -36,7 +36,11 @@ jobs:
       - name: Install pinned Blender
         run: |
           archive="blender-${BLENDER_VERSION}-linux-x64.tar.xz"
-          curl -fsSL -o "$RUNNER_TEMP/$archive" "https://download.blender.org/release/Blender${BLENDER_VERSION%.*}/$archive"
+          release="Blender${BLENDER_VERSION%.*}/$archive"
+          if ! curl -fsSL -o "$RUNNER_TEMP/$archive" "https://download.blender.org/release/$release"; then
+            echo "::warning::Blender download failed, trying the RWTH Aachen mirror"
+            curl -fsSL -o "$RUNNER_TEMP/$archive" "https://ftp.halifax.rwth-aachen.de/blender/release/$release"
+          fi
           echo "${BLENDER_SHA256}  $RUNNER_TEMP/$archive" | sha256sum --check
           tar -xJf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP"
           sudo apt-get update
