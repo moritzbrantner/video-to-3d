@@ -6,6 +6,7 @@ mod paint;
 mod shell;
 
 pub(super) struct Scene<'a> {
+    pub landmarks: &'a [[f64; 3]],
     pub grounded: bool,
     pub axes: M,
     pub basis: &'a Basis,
@@ -86,6 +87,7 @@ pub(super) fn assemble(
     scene: Scene,
 ) -> Result<Value, String> {
     let Scene {
+        landmarks,
         grounded,
         axes,
         basis,
@@ -235,11 +237,15 @@ pub(super) fn assemble(
         }
         if let Some(plane) = surfaces.get(a.track.id).and_then(|s| s.plane.as_ref()) {
             row["plane"] = json!(plane);
-            if plane.axis != 2 && plane.back_landmarks > 0 {
+            if plane.axis != 2 && (plane.back_landmarks > 0 || plane.contour) {
                 let mut outward = V::zeros();
                 outward[plane.axis] = -plane.front_sign;
                 let (lo, hi) = a.bounds();
-                backs.push((outward, lo.dot(&outward).max(hi.dot(&outward))));
+                backs.push((
+                    outward,
+                    lo.dot(&outward).max(hi.dot(&outward)),
+                    plane.back_landmarks > 0,
+                ));
             }
         }
         diagnostics.push(row);
@@ -311,7 +317,12 @@ pub(super) fn assemble(
         windows,
         &mut objects,
         &mut diagnostics,
-        grounded.then_some(&backs),
+        grounded.then_some(shell::WallEvidence {
+            backs: &backs,
+            landmarks,
+            scale,
+            floor,
+        }),
     )?;
     Ok(
         json!({"version":1,"scene":if tabletop {"Tabletop study"}else{"Automatic room"},"source":format!("{} registered cameras · {} semantic tracks",cameras.len(),inventory.tracks.len()),

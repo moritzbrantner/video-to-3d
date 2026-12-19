@@ -2,6 +2,8 @@
 //! placement validation and held-out silhouette test in the registered gauge.
 use super::*;
 mod atlas;
+mod contour;
+mod occlusion;
 mod planar;
 #[cfg(test)]
 mod tests;
@@ -16,6 +18,9 @@ pub(super) struct Plane {
     pub front_sign: f64,
     pub landmarks: usize,
     pub back_landmarks: usize,
+    pub contour: bool,
+    pub occluded_frames: Vec<usize>,
+    pub floor_contact: bool,
 }
 
 pub(super) struct Surface {
@@ -54,13 +59,61 @@ pub(super) fn trim_partial_ends(views: &mut Vec<View>) -> Vec<usize> {
     removed
 }
 
+#[derive(Default)]
+pub(super) struct Constraints<'a> {
+    pub inventory: Option<&'a SemanticInventoryArtifact>,
+    pub floor: Option<f64>,
+    pub contact: Option<Contact>,
+}
+
+pub(super) struct Contact {
+    solid: planar::Solid,
+    score: f64,
+}
+
+pub(super) fn floor_contact(fit: &Fit, plane: &Plane, floor: f64, tops: &[Fit]) -> Option<Contact> {
+    let base = fit.center.z - fit.size.z * 0.5;
+    if (base - floor).abs() > fit.size.z * 0.18 {
+        return None;
+    }
+    let top = base + fit.size.z;
+    // A thin, contained horizontal face can locate the top of the support.
+    let top = tops
+        .iter()
+        .filter(|other| {
+            (0..2).all(|k| {
+                (other.center[k] - fit.center[k]).abs() + other.size[k] * 0.5 <= fit.size[k] * 0.5
+            })
+        })
+        .map(|other| other.center.z - other.size.z * 0.5)
+        .filter(|&z| z > top && z - top < fit.size.z * 0.10)
+        .min_by(f64::total_cmp)
+        .unwrap_or(top);
+    let mut center = fit.center;
+    let mut size = fit.size;
+    center.z = (floor + top) * 0.5;
+    size.z = top - floor;
+    Some(Contact {
+        solid: planar::Solid {
+            center,
+            size,
+            axis: plane.axis,
+            front_sign: plane.front_sign,
+            support: plane.landmarks,
+            back_support: plane.back_landmarks,
+            contour: plane.contour,
+        },
+        score: fit.score,
+    })
+}
+
 pub(super) fn carve(
     views: &[View],
     observations: &BTreeMap<usize, &SemanticObservation>,
     points: &[[f64; 3]],
     regions: &[crate::SurfaceEvidenceRegion],
     request: &ReconstructionRequest,
-    floor: Option<f64>,
+    constraints: Constraints<'_>,
 ) -> Result<(Fit, Surface), String> {
     let cameras: Vec<_> = views
         .iter()
@@ -98,36 +151,48 @@ pub(super) fn carve(
         .iter()
         .map(|cam| (observations[&cam.frame_index], cam))
         .collect();
-    let attempt = mv::reconstruct_one(
-        &masks,
-        points,
-        false,
-        &mut result,
-        &frames,
-        mv::Carving::Intersection { floor },
-    );
+    let attempt = if constraints.contact.is_some() {
+        // Only the adjusted solid is under test. The caller retains the
+        // previous validated mesh if contact cannot be established.
+        Err("Contact conflicts with registered views.")
+    } else {
+        mv::reconstruct_one(
+            &masks,
+            points,
+            false,
+            &mut result,
+            &frames,
+            mv::Carving::Intersection {
+                floor: constraints.floor,
+            },
+        )
+    };
     let original = result.mesh.take();
     let baseline = original
         .as_ref()
         .filter(|m| m.validation.verdict != PlacementVerdict::Contradicted)
         .map(|m| (m, training_iou(&masks, &m.vertices, &m.triangles)));
-    let alternative = planar::fit_solid(views, &masks, &checked, points, regions, baseline);
-    let textured = alternative.and_then(|(solid, mesh, score, check)| {
-        let atlas = atlas::paint(&mesh.vertices, views, &cameras, &masks, request).ok()?;
-        Some((solid, mesh, score, check, atlas))
+    let alternative = planar::fit_solid(
+        views,
+        &masks,
+        &checked,
+        points,
+        regions,
+        baseline,
+        &constraints,
+    );
+    let textured = alternative.and_then(|candidate| {
+        let atlas =
+            atlas::paint(&candidate.mesh.vertices, views, &cameras, &masks, request).ok()?;
+        Some((candidate, atlas))
     });
-    let (mesh, score, plane, atlas) = if let Some((solid, mesh, score, check, atlas)) = textured {
+    let (mesh, score, plane, atlas) = if let Some((candidate, atlas)) = textured {
         result.holdout_frame = Some(views[views.len() / 2].frame);
-        result.holdout_mask_iou = Some(check);
+        result.holdout_mask_iou = Some(candidate.check);
         (
-            mesh,
-            score,
-            Some(Plane {
-                axis: solid.axis,
-                front_sign: solid.front_sign,
-                landmarks: solid.support,
-                back_landmarks: solid.back_support,
-            }),
+            candidate.mesh,
+            candidate.score,
+            Some(candidate.plane),
             Some(atlas),
         )
     } else {

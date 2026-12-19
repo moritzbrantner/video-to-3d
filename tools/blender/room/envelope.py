@@ -21,15 +21,16 @@ def floor(w, width, length, plank=.092):
         x += span
 
 
-def wall(w, width, height, opening=None):
+def wall(w, width, height, opening=None, trim_scale=1.):
     b = w.box
 
     def section(x, z, length, rise):
         if length > .001 and rise > .001:
             b('Painted wall', (x, .058, z+rise/2), (length, .116, rise), 'wall')
             if z == 0:
-                b('Skirting', (x, -.009, .052), (length, .019, .104), 'white')
-                b('Cap', (x, -.009, .104), (length, .02, .014), 'white', .004)
+                s = trim_scale
+                b('Skirting', (x, -.009*s, .052*s), (length, .019*s, .104*s), 'white')
+                b('Cap', (x, -.009*s, .104*s), (length, .02*s, .014*s), 'white', .004*s)
 
     if not opening:
         section(0, 0, width, height)

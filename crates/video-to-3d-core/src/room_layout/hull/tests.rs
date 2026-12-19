@@ -78,7 +78,14 @@ fn reconstruct(
             .collect(),
         options: Default::default(),
     };
-    carve(&views, &map, &points, &regions, &request, None)
+    carve(
+        &views,
+        &map,
+        &points,
+        &regions,
+        &request,
+        Default::default(),
+    )
 }
 
 #[test]
@@ -167,6 +174,165 @@ fn repeated_camera_centers_cannot_confirm_a_solid() {
         options: Default::default(),
     };
     assert!(
-        matches!(carve(&views,&map,&points,&regions,&request,None), Err(e) if e.contains("angular separation"))
+        matches!(carve(&views,&map,&points,&regions,&request,Default::default()), Err(e) if e.contains("angular separation"))
     );
+}
+
+// Analytic ray intersections are independent of the triangle rasterizer.
+fn box_observation(v: &View, scale: f64) -> SemanticObservation {
+    let mut obs = rectangle(&view(v.frame));
+    let mut counts = vec![0];
+    let mut previous = false;
+    for y in 0..96 {
+        for x in 0..96 {
+            let mut near: f64 = 3.;
+            let mut far: f64 = 4.;
+            for (pixel, eye, extent) in [(x, v.eye.x / scale, 0.8), (y, v.eye.y / scale, 1.)] {
+                let slope = (f64::from(pixel) + 0.5 - 48.) / 100.;
+                let a = (-extent - eye) / slope;
+                let b = (extent - eye) / slope;
+                near = near.max(a.min(b));
+                far = far.min(a.max(b));
+            }
+            if (near <= far) != previous {
+                counts.push(0);
+                previous = !previous;
+            }
+            *counts.last_mut().unwrap() += 1;
+        }
+    }
+    let mask = obs.mask.as_mut().unwrap();
+    mask.counts = counts;
+    obs.bbox = mask.foreground_bounds().unwrap();
+    obs
+}
+
+#[test]
+fn clipped_views_constrain_box_depth_without_using_reserved_contour() {
+    for scale in [1., 0.07] {
+        let views: Vec<_> = [-1.6, -1.15, -0.5, 0., 0.5, 1.15, 1.6]
+            .into_iter()
+            .enumerate()
+            .map(|(i, x)| View {
+                eye: V::new(x * scale, 0., 0.),
+                ..view(i)
+            })
+            .collect();
+        let cams: Vec<_> = views
+            .iter()
+            .map(|v| mv::tests::camera(v.eye.x, v.frame))
+            .collect();
+        let mut obs: Vec<_> = views.iter().map(|v| box_observation(v, scale)).collect();
+        assert_eq!(obs[0].bbox[2], 96.);
+        let fitting: Vec<_> = views.iter().filter(|v| v.frame != 3).collect();
+        let points: Vec<_> = [-0.6, 0., 0.6]
+            .into_iter()
+            .flat_map(|x| [-0.65, 0.65].map(|y| [x * scale, y * scale, 3. * scale]))
+            .collect();
+        let estimate = |obs: &[SemanticObservation]| {
+            let checked: Vec<_> = obs.iter().zip(&cams).collect();
+            let masks: Vec<_> = checked
+                .iter()
+                .map(|&(o, c)| mv::View::new(c, o).unwrap())
+                .collect();
+            contour::estimate(&fitting, &checked, &points, 2. * scale, &masks).unwrap()
+        };
+        let solid = estimate(&obs);
+        assert!(
+            (solid.center / scale - V::new(0., 0., 3.5)).norm() < 0.1,
+            "{solid:?}"
+        );
+        assert!(
+            (solid.size / scale - V::new(1.6, 2., 1.)).norm() < 0.15,
+            "{solid:?}"
+        );
+        obs[3] = rectangle(&view(0));
+        assert_eq!(solid.corners(), estimate(&obs).corners());
+    }
+}
+
+#[test]
+fn foreground_requires_another_track_with_repeated_observed_depth() {
+    use crate::semantic_inventory::*;
+    let cams = [mv::tests::camera(-0.02, 0), mv::tests::camera(0.02, 1)];
+    let mut observations = Vec::new();
+    let mut tracks = Vec::new();
+    for (name, left) in [("main", 8.), ("part", 48.)] {
+        let mut ids = Vec::new();
+        for frame in 0..2 {
+            let mut obs = rectangle(&View {
+                bounds: [left, 23., left + 40., 73.],
+                ..view(frame)
+            });
+            obs.id = format!("{name}-{frame}");
+            ids.push(obs.id.clone());
+            observations.push(obs);
+        }
+        tracks.push(SemanticTrack {
+            id: name.into(),
+            label: "unknown".into(),
+            observations: ids,
+            association_confidence: 1.,
+        });
+    }
+    let inventory = SemanticInventoryArtifact {
+        schema_version: 1,
+        status: SegmentationStatus::Available,
+        unavailable_reason: None,
+        provider: SemanticProvider {
+            id: "fixture".into(),
+            revision: "1".into(),
+            models: vec![],
+            runtime: None,
+        },
+        frames: vec![],
+        vocabulary: SemanticVocabulary {
+            source: VocabularySource::Project,
+            terms: vec!["unknown".into()],
+        },
+        observations,
+        tracks,
+        uncertainties: vec![],
+        measurements: None,
+    };
+    let checked: Vec<_> = inventory.observations.iter().zip(&cams).collect();
+    let vertices = planar::Solid::box_vertices(V::new(0., 0., 4.5), V::new(3.2, 2., 1.));
+    let faces = planar::Solid::triangles();
+    let check = |z, source_frames| {
+        let points = [[0.4, 0., z], [0.6, 0.2, z], [0.6, -0.2, z]];
+        let regions = [SurfaceEvidenceRegion {
+            origin: EvidenceOrigin::GeometricMultiView,
+            reference_frame: Some(0),
+            source_frames,
+            points: EvidenceRange::new(0, points.len()),
+        }];
+        occlusion::foreground(&inventory, &checked, &points, &regions, &vertices, &faces)
+    };
+    assert!(check(3., vec![2]).is_empty());
+    assert!(check(5., vec![1]).is_empty());
+    let hidden = check(3., vec![1]);
+    assert_eq!(hidden.len(), 2);
+    assert!(hidden[&0][48 * 96 + 56] && !hidden[&0][48 * 96 + 40]);
+}
+
+#[test]
+fn contact_respects_footprint_and_leaves_suspended_objects_alone() {
+    let (fit, s) = reconstruct(1., 0, 0., true, true).unwrap();
+    let plane = s.plane.unwrap();
+    let base = fit.center.z - fit.size.z * 0.5;
+    let top = base + fit.size.z;
+    let mut plate = fit.clone();
+    plate.size = V::new(0.5, 0.5, 0.02);
+    plate.center.z = top + 0.04;
+    let aligned = floor_contact(&fit, &plane, base - 0.05, &[plate.clone()])
+        .unwrap()
+        .solid;
+    assert!((aligned.center.z + aligned.size.z * 0.5 - top - 0.03).abs() < 1e-8);
+    assert!((aligned.center.z - aligned.size.z * 0.5 - base + 0.05).abs() < 1e-8);
+    plate.center.x += 1.;
+    let outside = floor_contact(&fit, &plane, base - 0.05, &[plate])
+        .unwrap()
+        .solid;
+    assert!((outside.center.z + outside.size.z * 0.5 - top).abs() < 1e-8);
+    assert!(floor_contact(&fit, &plane, base - 1., &[]).is_none());
 }

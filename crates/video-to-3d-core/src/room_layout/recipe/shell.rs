@@ -5,12 +5,61 @@ fn part(id: &str, kind: &str, pos: V, angle: i32, params: Value) -> Value {
     json!({"id":id,"label":id,"layer":"shell","kind":kind,"position":pos.as_slice(),"angle":angle,"params":params,"bounds":[]})
 }
 
+pub(super) struct WallEvidence<'a> {
+    pub backs: &'a [(V, f64, bool)],
+    pub landmarks: &'a [[f64; 3]],
+    pub scale: f64,
+    pub floor: f64,
+}
+
+impl WallEvidence<'_> {
+    fn supports(&self, outward: V, edge: f64, height: f64) -> bool {
+        let mut aligned = 0;
+        let mut measured = 0;
+        for &(normal, position, has_rear_plane) in self.backs {
+            if normal.dot(&outward) > 0.99 && (edge - position).abs() < height * 0.025 {
+                aligned += 1;
+                measured += usize::from(has_rear_plane);
+            }
+        }
+        if measured >= 2 {
+            return true;
+        }
+        if aligned == 0 {
+            return false;
+        }
+        // A broad patch near a fitted exterior face can locate the wall.
+        // Permit a narrower exposed strip between two aligned objects.
+        let tangent = outward.cross(&V::z());
+        let mut across = Vec::new();
+        let mut up = Vec::new();
+        for &p in self.landmarks {
+            let p = V::from(p) / self.scale;
+            let inset = (edge - p.dot(&outward)) / height;
+            let z = (p.z - self.floor) / height;
+            if (-0.02..=0.09).contains(&inset) && (0.0..=1.0).contains(&z) {
+                across.push(tangent.dot(&p) / height);
+                up.push(z);
+            }
+        }
+        if up.len() < 30 {
+            return false;
+        }
+        let span = |mut a: Vec<f64>| {
+            a.sort_unstable_by(f64::total_cmp);
+            a[a.len() * 9 / 10] - a[a.len() / 10]
+        };
+        let (width, rise) = (span(across), span(up));
+        (width >= 0.5 && rise >= 0.35) || (aligned >= 2 && width >= 0.3 && rise >= 0.10)
+    }
+}
+
 pub(super) fn build(
     accepted: &[Candidate],
     mut windows: Vec<Candidate>,
     objects: &mut Vec<Value>,
     diagnostics: &mut Vec<Value>,
-    wall_evidence: Option<&[(V, f64)]>,
+    wall_evidence: Option<WallEvidence<'_>>,
 ) -> Result<(Value, Value), String> {
     let grounded = wall_evidence.is_some();
     let mut lo = V::repeat(f64::INFINITY);
@@ -69,20 +118,14 @@ pub(super) fn build(
             .iter()
             .any(|a| a.angle == angle && a.wall_aligned());
         let edge = hi.dot(&y).max(lo.dot(&y));
-        // Two independently supported backs at the outer edge locate
-        // a wall more closely than the default display margin.
-        let fitted_wall = wall_evidence.is_some_and(|backs| {
-            backs
-                .iter()
-                .filter(|(normal, position)| {
-                    normal.dot(&y) > 0.99 && (edge - position).abs() < height * 0.025
-                })
-                .count()
-                >= 2
-        });
+        let fitted_wall = wall_evidence
+            .as_ref()
+            .is_some_and(|e| e.supports(y, edge, height));
         let plane = if let Some(window) = openings.get(&angle) {
             window.base.dot(&y).max(edge + 0.012)
-        } else if back || fitted_wall {
+        } else if fitted_wall {
+            edge + height * 0.001
+        } else if back {
             edge + 0.012
         } else if angle == 0 || angle == 90 {
             min.dot(&y).max(max.dot(&y))
@@ -143,6 +186,9 @@ pub(super) fn build(
         let origin = x * mid.dot(&x) + depth(angle) * plane;
         let width = size.dot(&x.abs());
         let mut params = json!({"width":width,"height":height});
+        if grounded {
+            params["trim_scale"] = json!(height / 2.6);
+        }
         if let Some(window) = openings.get(&angle) {
             let span = window.dims.x;
             let low = window.base.z;
@@ -262,4 +308,41 @@ pub(super) fn build(
         json!(lights),
         json!([view("entry", entry), view("angle", eye)]),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn side_boundary_needs_an_aligned_back_and_distributed_support() {
+        for scale in [0.1, 5.] {
+            let backs = [(V::x(), 2., false), (V::x(), 1.99, false)];
+            let points = |rise: f64| {
+                (0..100)
+                    .map(|i| {
+                        [
+                            1.94 * scale,
+                            f64::from(i % 10) * 0.1 * scale,
+                            (f64::from(i / 10) * rise + 2.) * scale,
+                        ]
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let supports = |rise, count| {
+                WallEvidence {
+                    backs: &backs[..count],
+                    landmarks: &points(rise),
+                    scale,
+                    floor: 2.,
+                }
+                .supports(V::x(), 2., 1.)
+            };
+            assert!(supports(0.1, 1));
+            assert!(!supports(0.1, 0));
+            assert!(!supports(0.02, 1));
+            assert!(supports(0.02, 2));
+            assert!(!supports(0.001, 2));
+        }
+    }
 }

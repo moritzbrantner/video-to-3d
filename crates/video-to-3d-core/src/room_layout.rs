@@ -202,7 +202,17 @@ pub fn infer_with_catalog(
                     .map(|p| (axes * V::new(p.x as f64, p.y as f64, p.z as f64)).into())
                     .collect::<Vec<[f64; 3]>>()
             });
-            match hull::carve(&views, &observations, points, &regions, request, None) {
+            match hull::carve(
+                &views,
+                &observations,
+                points,
+                &regions,
+                request,
+                hull::Constraints {
+                    inventory: Some(inventory),
+                    ..Default::default()
+                },
+            ) {
                 Ok((fit, surface)) => {
                     for v in &views {
                         if v.frame != views[middle].frame {
@@ -258,9 +268,21 @@ pub fn infer_with_catalog(
             for track in &inventory.tracks {
                 candidates.insert(track.id.as_str(), track);
             }
+            let tops = tracks
+                .iter()
+                .filter(|t| {
+                    surfaces[t.id].plane.as_ref().is_some_and(|p| p.axis == 2)
+                        && t.free.size.z <= 0.15 * t.free.size.x.min(t.free.size.y)
+                })
+                .map(|t| t.free.clone())
+                .collect::<Vec<_>>();
             tracks.retain_mut(|t| {
                 let below = |fit: &Fit| fit.center.z - fit.size.z * 0.5 < floor - fit.size.z * 0.1;
-                if !below(&t.free) {
+                let contact = surfaces[t.id]
+                    .plane
+                    .as_ref()
+                    .and_then(|plane| hull::floor_contact(&t.free, plane, floor, &tops));
+                if !below(&t.free) && contact.is_none() {
                     return true;
                 }
                 // Validate the new surface, including its original check frame.
@@ -278,7 +300,11 @@ pub fn infer_with_catalog(
                     points,
                     &regions,
                     request,
-                    Some(floor),
+                    hull::Constraints {
+                        floor: Some(floor),
+                        inventory: Some(inventory),
+                        contact,
+                    },
                 );
                 let reason = match result {
                     Ok((fit, surface)) if !below(&fit) => {
@@ -286,6 +312,7 @@ pub fn infer_with_catalog(
                         surfaces.insert(t.id, surface);
                         return true;
                     }
+                    _ if !below(&t.free) => return true,
                     Ok(_) => "shape still extends below the floor".to_string(),
                     Err(reason) => reason,
                 };
@@ -297,6 +324,7 @@ pub fn infer_with_catalog(
         }
     }
     let scene = recipe::Scene {
+        landmarks: landmarks.as_deref().unwrap_or_default(),
         grounded,
         axes,
         basis: &basis,

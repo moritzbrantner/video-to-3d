@@ -27,7 +27,7 @@ impl Source<'_> {
     fn quality(&self, a: V, u: V, v: V) -> f64 {
         let ray = self.view.eye - (a + (u + v) * 0.5);
         let incidence = u.cross(&v).normalize().dot(&ray.normalize());
-        if incidence < 0.18 {
+        if incidence < 0.085 {
             return 0.;
         }
         let mut hits = 0;
@@ -39,10 +39,15 @@ impl Source<'_> {
         }
         let coverage = hits as f64 / 100.;
         // Penalize clipped and grazing views before rewarding magnification.
-        if coverage < 0.45 {
+        if coverage < 0.24 {
             return 0.;
         }
-        coverage.powi(3) * incidence * self.view.f / ray.norm()
+        let weight = if incidence < 0.18 || coverage < 0.45 {
+            0.05
+        } else {
+            1.
+        };
+        weight * coverage.powi(3) * incidence * self.view.f / ray.norm()
     }
 }
 

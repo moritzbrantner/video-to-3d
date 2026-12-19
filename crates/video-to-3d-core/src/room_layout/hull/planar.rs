@@ -12,15 +12,19 @@ pub(super) struct Solid {
     pub front_sign: f64,
     pub support: usize,
     pub back_support: usize,
+    pub contour: bool,
 }
 
 impl Solid {
     pub fn corners(self) -> Vec<[f64; 3]> {
+        Self::box_vertices(self.center, self.size)
+    }
+
+    pub(super) fn box_vertices(center: V, size: V) -> Vec<[f64; 3]> {
         (0..8)
             .map(|i| {
-                (self.center
-                    + V::from_fn(|k, _| self.size[k] * if i & (1 << k) == 0 { -0.5 } else { 0.5 }))
-                .into()
+                (center + V::from_fn(|k, _| size[k] * if i & (1 << k) == 0 { -0.5 } else { 0.5 }))
+                    .into()
             })
             .collect()
     }
@@ -46,6 +50,7 @@ impl Solid {
         checked: &[(&SemanticObservation, &FrameCamera)],
         points: &[[f64; 3]],
         support: &[[f64; 3]],
+        hidden: &BTreeMap<usize, Vec<bool>>,
     ) -> crate::placement_validation::PlacementValidation {
         let corners = self.corners();
         let placed = PlacedMesh {
@@ -55,7 +60,15 @@ impl Solid {
             vertices: &corners,
             reference_frame: checked[0].1.frame_index,
         };
-        mv::validate_surface(&placed, &Self::triangles(), masks, checked, points, support)
+        mv::validate_visible_surface(
+            &placed,
+            &Self::triangles(),
+            masks,
+            checked,
+            points,
+            support,
+            hidden,
+        )
     }
 }
 
@@ -196,6 +209,7 @@ fn propose(axis: usize, views: &[&View], support: &[[f64; 3]], span: f64) -> Opt
         front_sign: side,
         support: count,
         back_support: 0,
+        contour: false,
     })
 }
 
@@ -253,6 +267,13 @@ fn rear_plane(solid: Solid, fitting: &[&View], points: &[[f64; 3]]) -> Option<So
     Some(result)
 }
 
+pub(super) struct Candidate {
+    pub plane: Plane,
+    pub mesh: mv::HullMesh,
+    pub score: f64,
+    pub check: f64,
+}
+
 pub(super) fn fit_solid(
     views: &[View],
     masks: &[mv::View<'_>],
@@ -260,7 +281,8 @@ pub(super) fn fit_solid(
     points: &[[f64; 3]],
     regions: &[crate::SurfaceEvidenceRegion],
     baseline: Option<(&mv::HullMesh, f64)>,
-) -> Option<(Solid, mv::HullMesh, f64, f64)> {
+    constraints: &Constraints<'_>,
+) -> Option<Candidate> {
     let held = views.len() / 2;
     let fitting: Vec<_> = views
         .iter()
@@ -302,6 +324,7 @@ pub(super) fn fit_solid(
     }
     // Prefer direct tracks seen in multiple source masks when enough exist.
     let repeated = support.iter().filter(|(_, count)| *count >= 2).count();
+    let observed: Vec<_> = support.iter().map(|(p, _)| *p).collect();
     let support: Vec<_> = support
         .into_iter()
         .filter(|(_, count)| repeated < 6 || *count >= 2)
@@ -321,66 +344,135 @@ pub(super) fn fit_solid(
         return None;
     }
     let triangles = Solid::triangles();
-    let mut best = None;
-    let mut score = 0.;
-    for k in 0..3 {
-        let Some(solid) = propose(k, &fitting, &support, span) else {
-            continue;
-        };
-        let vertices = solid.corners();
-        let q = training_iou(masks, &vertices, &triangles);
-        if q > score {
-            best = Some(solid);
-            score = q;
-        }
-    }
-    let mut solid = best?;
-    if let Some(rear) = rear_plane(solid, &fitting, points) {
-        let q = training_iou(masks, &rear.corners(), &triangles);
-        let training: Vec<_> = checked
-            .iter()
-            .copied()
-            .enumerate()
-            .filter_map(|(i, p)| (i != held).then_some(p))
-            .collect();
-        if q >= 0.9 * score
-            && q >= 0.70
-            && rear.validate(masks, &training, points, &support).verdict
-                == PlacementVerdict::Accepted
-        {
-            solid = rear;
-            score = q;
-        }
-    }
-    mv::camera_separation(solid.center, fitting.iter().map(|v| v.eye)).ok()?;
-    let vertices = solid.corners();
-    let validation = solid.validate(masks, checked, points, &support);
-    let check = mv::mask_iou(&masks[held], &vertices, &triangles);
-    if validation.verdict != PlacementVerdict::Accepted || score < 0.7 || check < 0.55 {
-        return None;
-    }
-    let mesh = mv::HullMesh {
-        vertices,
-        triangles,
-        validation,
-    };
-    if let Some((other, other_score)) = baseline {
-        // A hull can fill a silhouette perfectly but bulge towards the
-        // camera. Compare the first visible surface on the same rays in
-        // object-size units, bounding the influence of depth outliers.
-        let error = |candidate: &mv::HullMesh| {
-            let mut errors = vec![];
-            for (i, mask) in masks.iter().enumerate() {
-                if i != held {
-                    mask.depth_errors(candidate, &support, &mut errors);
-                }
+    let training: Vec<_> = checked
+        .iter()
+        .copied()
+        .enumerate()
+        .filter_map(|(i, p)| (i != held).then_some(p))
+        .collect();
+    let with_back = |solid: Solid, score: f64, support: &[[f64; 3]]| {
+        if let Some(rear) = rear_plane(solid, &fitting, points) {
+            let q = training_iou(masks, &rear.corners(), &triangles);
+            if q >= 0.9 * score
+                && q >= 0.70
+                && rear
+                    .validate(masks, &training, points, support, &BTreeMap::new())
+                    .verdict
+                    == PlacementVerdict::Accepted
+            {
+                return (rear, q);
             }
-            (median(errors) / span).min(0.25)
-        };
-        let (ours, theirs) = (error(&mesh), error(other));
-        if score - ours < other_score - theirs {
+        }
+        (solid, score)
+    };
+    let plane = || {
+        let mut best = None;
+        let mut score = 0.;
+        for k in 0..3 {
+            let Some(solid) = propose(k, &fitting, &support, span) else {
+                continue;
+            };
+            let vertices = solid.corners();
+            let q = training_iou(masks, &vertices, &triangles);
+            if q > score {
+                best = Some(solid);
+                score = q;
+            }
+        }
+        Some(with_back(best?, score, &support))
+    };
+    let assess = |solid: Solid, support: &[[f64; 3]], score: f64| {
+        if score < 0.7 {
             return None;
         }
+        let contour = solid.contour;
+        mv::camera_separation(solid.center, fitting.iter().map(|v| v.eye)).ok()?;
+        let vertices = solid.corners();
+        let triangles = Solid::triangles();
+        let mut validation = solid.validate(masks, checked, points, support, &BTreeMap::new());
+        let mut occluded_frames = vec![];
+        if contour
+            && validation.views.iter().any(|v| {
+                v.frame_index != views[held].frame
+                    && v.verdict == crate::placement_validation::ViewVerdict::Contradicts
+            })
+        {
+            let hidden = occlusion::foreground(
+                constraints.inventory?,
+                &training,
+                points,
+                regions,
+                &vertices,
+                &triangles,
+            );
+            if !hidden.is_empty() {
+                validation = solid.validate(masks, checked, points, support, &hidden);
+                occluded_frames = hidden.into_keys().collect();
+            }
+        }
+        let check = mv::mask_iou(&masks[held], &vertices, &triangles);
+        if validation.verdict != PlacementVerdict::Accepted || check < 0.55 {
+            return None;
+        }
+        let mesh = mv::HullMesh {
+            vertices,
+            triangles,
+            validation,
+        };
+        if let Some((other, other_score)) = baseline {
+            // A hull can fill a silhouette perfectly but bulge towards the
+            // camera. Compare the first visible surface on the same rays in
+            // object-size units, bounding the influence of depth outliers.
+            let error = |candidate: &mv::HullMesh| {
+                let mut errors = vec![];
+                for (i, mask) in masks.iter().enumerate() {
+                    if i != held {
+                        mask.depth_errors(candidate, support, &mut errors);
+                    }
+                }
+                if contour {
+                    errors.iter().map(|d| (d / span).min(0.5)).sum::<f64>() / errors.len() as f64
+                } else {
+                    (median(errors) / span).min(0.25)
+                }
+            };
+            let (ours, theirs) = (error(&mesh), error(other));
+            if score - ours < other_score - theirs {
+                return None;
+            }
+        }
+        Some(Candidate {
+            mesh,
+            score,
+            check,
+            plane: Plane {
+                axis: solid.axis,
+                front_sign: solid.front_sign,
+                landmarks: solid.support,
+                back_landmarks: solid.back_support,
+                contour: solid.contour,
+                occluded_frames,
+                floor_contact: constraints.contact.is_some(),
+            },
+        })
+    };
+    if let Some(contact) = &constraints.contact {
+        let solid = contact.solid;
+        let q = training_iou(masks, &solid.corners(), &triangles);
+        if q < contact.score - 0.1 {
+            return None;
+        }
+        return assess(solid, if solid.contour { &observed } else { &support }, q);
     }
-    Some((solid, mesh, score, check))
+    if let Some(ok) = plane().and_then(|(s, q)| assess(s, &support, q)) {
+        return Some(ok);
+    }
+    let solid = contour::estimate(&fitting, checked, &observed, span, masks)?;
+    let score = training_iou(masks, &solid.corners(), &triangles);
+    let (solid, score) = if solid.axis != 2 && solid.size.min() < 0.25 * solid.size.max() {
+        with_back(solid, score, &observed)
+    } else {
+        (solid, score)
+    };
+    assess(solid, &observed, score)
 }

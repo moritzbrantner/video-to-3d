@@ -368,7 +368,7 @@ fn template_free_shape_uses_masks_and_rejects_a_disagreeing_reserved_view() {
     };
     let run = |obs: &[crate::semantic_inventory::SemanticObservation]| {
         let map = obs.iter().map(|o| (o.frame_index, o)).collect();
-        hull::carve(&views, &map, &[], &[], &request, None)
+        hull::carve(&views, &map, &[], &[], &request, Default::default())
     };
     let (_, first) = run(&observations).unwrap();
     assert!(first.check > 0.75 && first.faces.len() > 100);
