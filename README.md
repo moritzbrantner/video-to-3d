@@ -21,7 +21,22 @@ Studio checks stereo depths across cameras, recovers holes with agreement from t
 
 The local converter also reconstructs individual object models. It uses masks from registered views to carve object shapes and reserves a view for silhouette verification when enough views exist. A local TripoSR model can supply an inferred shape from a reference crop. The completed scene includes separately named meshes whose placement passes the available camera and image checks. The sibling `*.object-library.glb` contains individually editable candidates arranged for inspection, including objects with uncertain placement. The `*.models/` directory records the source views, candidate provenance, and placement decisions. Repeated detections may still correspond to one physical object, and a good silhouette match can coexist with a depth error.
 
-For interactive object detection, run `bun run studio` after building, open the printed loopback address, and choose **Select video files**. Inspect detected masks on sampled video frames. The standalone static app can import saved detection evidence for the matching video. A **Surface ready** result can be opened in Blender through **File → Import → glTF 2.0**. When only calibrated points are recovered, the converter writes a colored PLY point cloud. If camera calibration fails, the app explains the result and the converter exits without producing geometry. Monocular scale is arbitrary. The observed scene contains surfaces supported by the footage. The completed scene can also include inferred object surfaces.
+For interactive object detection, run `bun run studio` after building, open the printed loopback address, and choose **Select video files**. Inspect detected masks on sampled video frames. The standalone static app can import saved detection evidence for the matching video. A **Surface ready** result can be opened in Blender through **File → Import → glTF 2.0**. When only calibrated points are recovered, the converter writes a colored PLY point cloud. If camera calibration fails, the observed scene remains unavailable. Local Studio can still offer an explicitly labeled AI estimate when its own cross-view checks pass. Monocular scale is arbitrary. The observed scene contains surfaces supported by the footage. The completed scene can also include inferred object surfaces.
+
+### Optional reconstruction on an 8 GB GPU
+
+Local Studio and the converter can recover a separate textured mesh when the normal reconstruction has weak coverage. Build the native CLI and install the optional Python environment once. The default learned profile uses 8-bit MapAnything. For the faster Depth Anything 3 Base profile tested on this machine, also run the second setup script and select it explicitly.
+
+```bash
+cargo build --locked --release -p video-to-3d-cli
+scripts/setup_mapanything.sh
+tools/learned-depth/setup-da3.sh
+VIDEO_TO_3D_LEARNED_DEPTH=da3-base heavy --gpu bun run reconstruct room.mp4 ./exports
+```
+
+The example uses this workstation's `heavy --gpu` lock. On another machine without that utility, omit the wrapper. The first use downloads the selected weights. All pixels and inference stay local. The runtime needs CUDA and BF16 support. Disable learned inference with `VIDEO_TO_3D_LEARNED_DEPTH=0`. The browser-only site keeps the existing WASM path.
+
+In Studio choose **Inspect AI estimate** or **Export AI estimate GLB**. The converter writes `room.learned.glb` beside any observed or completed result. Set `VIDEO_TO_3D_BLENDER` to a Blender executable to also write `room.learned.blend` with packed textures, object pivots and a keyframed source camera. Use a fresh output directory. Surfaces may be incomplete, mislabeled or misplaced. See [measurements, limitations and setup](docs/learned-depth-results-2026-12-19.md) for the three test videos.
 
 **Documentation authority:** The [Decision Atlas](docs/DECISION-ATLAS.md) owns product intent (stable IDs); [acceptance specifications](docs/specs/hybrid-room-to-blender-acceptance.md) own observable release requirements; [whole-scene](docs/video-to-world-roadmap.md) and [engine](ROADMAP.md) roadmaps own implementation sequencing. The implementation status below is not evidence that the Atlas's product gate (IDs `3.1`, `3.6`) has passed.
 
