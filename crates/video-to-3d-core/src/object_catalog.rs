@@ -132,6 +132,17 @@ impl Template {
     }
 }
 
+/// Reuse the same closed, provenance-checked primitive for offline catalog reviews.
+pub(crate) fn review_shape(label: &str) -> Result<(Vertices, Faces), String> {
+    let template = CATALOG
+        .iter()
+        .find(|t| t.labels.contains(&label))
+        .ok_or("Unknown catalog label")?;
+    let (vertices, faces) = template.build(30);
+    verify_shape(&vertices, &faces)?;
+    Ok((vertices, faces))
+}
+
 fn verify_shape(vertices: &[[f64; 3]], faces: &[[u32; 3]]) -> Result<(), String> {
     let points: Vec<_> = vertices
         .iter()

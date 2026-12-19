@@ -1,0 +1,156 @@
+"""Generate local, editable object and room proposals from a shot or its cached evidence."""
+import argparse
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+
+import brush_runtime
+
+ROOT = Path(__file__).resolve().parents[3]
+GS = ROOT / 'tools/gaussian-splat'
+ROOM = ROOT / 'tools/blender/room'
+BIN = ROOT / 'target/release'
+EXAMPLES = BIN / 'examples'
+PROMPTS = {
+    'kitchen': ['refrigerator', 'oven', 'microwave', 'kitchen island', 'pendant light',
+                'cabinet', 'window', 'sink', 'kitchen counter'],
+    'tabletop': ['globe', 'dice', 'teddy bear'],
+}
+
+
+def run(*args, output=None, gpu=False):
+    command = [str(x) for x in args]
+    print('Running', *command, file=sys.stderr, flush=True)
+    if gpu and shutil.which('heavy'):
+        command = ['heavy', '--gpu', *command]
+    if output is None:
+        subprocess.run(command, cwd=ROOT, check=True)
+    else:
+        with output.open('xb') as stream:
+            subprocess.run(command, cwd=ROOT, check=True, stdout=stream)
+
+
+def detect(frames, root, profile):
+    data = json.loads(frames.read_text())
+    source = data['frames']
+    count = min(18, len(source))
+    if count < 4:
+        raise ValueError('At least four frames are required to fit and check a placement')
+    selected = [source[round(i*(len(source)-1)/(count-1))] for i in range(count)]
+    subset = root / 'sample'
+    subset.mkdir()
+    for frame in selected:
+        path = (frames.parent / frame['pixels']).resolve()
+        if not path.is_relative_to(frames.parent.resolve()):
+            raise ValueError('Keyframe outside source directory')
+        frame['pixels'] = f"{frame['frame_index']}.rgba"
+        shutil.copyfile(path, subset / frame['pixels'])
+    index = subset / 'keyframes.json'
+    index.write_text(json.dumps(dict(schema_version=data['schema_version'], frames=selected)))
+    inventory = root / 'inventory.json'
+    run(BIN / 'video-to-3d', 'detect', index, *PROMPTS[profile], gpu=True, output=inventory)
+    evidence = json.loads(inventory.read_text())
+    if not evidence.get('tracks'):
+        raise ValueError(evidence.get('unavailable_reason') or 'No tracked masks in the shot')
+    return inventory
+
+
+def capture(args, root):
+    video = args.video.resolve(strict=True)
+    frames = root / 'frames/keyframes.json'
+    run('bun', GS / 'sample.ts', video, frames.parent, args.start, args.fps, args.frames,
+        *([args.width, args.height] if args.width else []), gpu=True)
+    registration = root / 'registered.json'
+    work = root / 'colmap'
+    run(ROOT / 'tools/colmap-sparse/run.sh', frames, registration, work)
+    scene = root / 'scene'
+    count = len(json.loads(frames.read_text())['frames'])
+    run('uv', 'run', '--script', GS / 'prepare.py', work, scene, '--frame', count//2,
+        output=root / 'preparation.json')
+    inventory = detect(frames, root, args.profile)
+    exports = root / 'exports'
+    exports.mkdir()
+    run(args.brush, scene, '--total-steps', 4800, '--max-splats', 240000,
+        '--max-resolution', 1024, '--refine-every', 100, '--growth-stop-iter', 3600,
+        '--sh-degree', 2, '--eval-split-every', 8, '--eval-every', 1200, '--export-every', 1200,
+        '--export-path', exports, gpu=True)
+    return frames, registration, inventory, scene, exports / 'export_4800.ply'
+
+
+def deliver(args, root, inputs):
+    frames, registration, inventory, scene, ply = inputs
+    cameras = root / 'cameras.json'
+    run('uv', 'run', '--script', GS / 'automatic/cameras.py', scene, output=cameras)
+    out = root / 'library'
+    out.mkdir()
+    recipe = out / 'layout.json'
+    run(EXAMPLES / 'room_layout', frames, registration, inventory, cameras, out / 'source', output=recipe)
+    run(EXAMPLES / 'splat_layers', recipe, ply, out / 'layers')
+    blender = [args.blender, '--background', '--factory-startup', '--python-exit-code', 1, '--python']
+    build = [*blender, ROOM / 'build.py', '--', recipe, out]
+    run(*build, 'export', gpu=True)
+    run(*build, 'room', args.samples, gpu=True)
+    run(*build, 'isolate', args.samples, gpu=True)
+    run(*blender, ROOM / 'verify.py', '--', recipe, out, gpu=True)
+    run('bun', GS / 'review/pack.ts', args.runtime.resolve(), recipe, out / 'layers',
+        out / 'furnished.glb', out / 'review.html')
+    run('bun', GS / 'review/gallery.ts', recipe, out)
+    print(out / 'index.html')
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('destination', type=Path, help='New, local work directory')
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument('--video', type=Path)
+    mode.add_argument('--evidence', nargs=5, type=Path, metavar=('FRAMES', 'REGISTRATION', 'INVENTORY', 'SCENE', 'PLY'))
+    parser.add_argument('--start', type=float, default=0.)
+    parser.add_argument('--frames', type=int, default=80)
+    parser.add_argument('--fps', type=float, default=8.)
+    parser.add_argument('--width', type=int)
+    parser.add_argument('--height', type=int)
+    parser.add_argument('--profile', choices=PROMPTS, default='kitchen')
+    parser.add_argument('--brush', default=os.getenv('BRUSH'))
+    parser.add_argument('--blender', default=os.getenv('BLENDER', 'blender'))
+    parser.add_argument('--runtime', type=Path, default=ROOT / 'target/room-runtime')
+    parser.add_argument('--samples', type=int, default=16)
+    args = parser.parse_args()
+    if (args.width is None) != (args.height is None) or (args.width is not None and min(args.width, args.height) <= 0):
+        parser.error('Provide both positive crop dimensions or neither')
+    if args.samples < 1:
+        parser.error('Expected at least one render sample')
+    root = args.destination.resolve()
+    if root.exists():
+        parser.error('Use a new directory to preserve previous results')
+    for exe in ['bun', 'uv', args.blender]:
+        if not shutil.which(exe):
+            parser.error(f'Missing executable {exe}')
+    if args.video:
+        os.environ.setdefault('VIDEO_TO_3D_SEMANTIC_SIDECAR', str(ROOT / 'tools/semantic-sidecar/video-to-3d-semantic-sidecar'))
+        os.environ.setdefault('UV_PYTHON', '3.12')
+        args.video = args.video.resolve(strict=True)
+        args.brush = brush_runtime.resolve(args.brush, args.runtime.resolve())
+    args.blender = Path(shutil.which(args.blender)).absolute()
+    run('cargo', 'build', '--locked', '--release', '-p', 'video-to-3d-core',
+        '--example', 'room_layout', '--example', 'splat_layers')
+    if args.video:
+        run('cargo', 'build', '--locked', '--release', '-p', 'video-to-3d-cli')
+    dependencies = {'three': '0.187.0', '@sparkjsdev/spark': '2.4.0'}
+
+    def installed(name, version):
+        manifest = args.runtime / 'node_modules' / name / 'package.json'
+        return manifest.is_file() and json.loads(manifest.read_text())['version'] == version
+
+    if not all(installed(name, version) for name, version in dependencies.items()):
+        run('npm', 'install', '--ignore-scripts', '--prefix', args.runtime.resolve(),
+            *(f'{name}@{version}' for name, version in dependencies.items()))
+    root.mkdir(parents=True)
+    inputs = capture(args, root) if args.video else [p.resolve(strict=True) for p in args.evidence]
+    deliver(args, root, inputs)
+
+
+if __name__ == '__main__':
+    main()
