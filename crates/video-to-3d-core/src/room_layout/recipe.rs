@@ -6,6 +6,7 @@ mod paint;
 mod shell;
 
 pub(super) struct Scene<'a> {
+    pub grounded: bool,
     pub axes: M,
     pub basis: &'a Basis,
     pub cameras: &'a [RegisteredCamera],
@@ -48,6 +49,9 @@ fn support_height(tracks: &[Track], scale: f64) -> f64 {
 fn diagnostic(t: &Track, reason: &str, candidate: Option<&Candidate>) -> Value {
     let mut value = json!({"track":t.id,"label":t.label,"reason":reason,"held_frame":t.held.frame,
         "fit_frames":t.views.iter().map(|v|v.frame).collect::<Vec<_>>()});
+    if !t.partial_frames.is_empty() {
+        value["partial_frames"] = json!(t.partial_frames);
+    }
     if let Some(c) = candidate {
         value["fit_iou"] = json!(c.score);
         value["held_iou"] = json!(c.held);
@@ -82,6 +86,7 @@ pub(super) fn assemble(
     scene: Scene,
 ) -> Result<Value, String> {
     let Scene {
+        grounded,
         axes,
         basis,
         cameras,
@@ -124,7 +129,12 @@ pub(super) fn assemble(
         (format!("Relative units. The longest dimension of {} is one unit. Room boundaries are inferred.",anchor.id),floor)
     };
     if !surfaces.is_empty() {
-        assumption.push_str(" Silhouette meshes approximate the volume shared by the masks. Hidden surfaces and colors are inferred.");
+        assumption.push_str(" Mask-derived shapes use fitted planes or carved volumes. Hidden depth and unseen colors are inferred.");
+    }
+    if grounded {
+        assumption.push_str(
+            " A low plane of registered points and several object bases constrain the floor.",
+        );
     }
     let offset = V::z() * floor;
     for t in &mut tracks {
@@ -216,11 +226,21 @@ pub(super) fn assemble(
         &catalog.infill,
     );
     let mut objects = vec![];
+    let mut backs = vec![];
     for a in &accepted {
         diagnostics.retain(|d| d["track"] != a.track.id);
         let mut row = diagnostic(a.track, "proposed", Some(a));
         if let Some(support) = supports.get(a.track.id) {
             row["support"] = support.clone();
+        }
+        if let Some(plane) = surfaces.get(a.track.id).and_then(|s| s.plane.as_ref()) {
+            row["plane"] = json!(plane);
+            if plane.axis != 2 && plane.back_landmarks > 0 {
+                let mut outward = V::zeros();
+                outward[plane.axis] = -plane.front_sign;
+                let (lo, hi) = a.bounds();
+                backs.push((outward, lo.dot(&outward).max(hi.dot(&outward))));
+            }
         }
         diagnostics.push(row);
         let (lo, hi) = a.bounds();
@@ -230,7 +250,10 @@ pub(super) fn assemble(
             for p in &mut surface.vertices {
                 *p = (V::from(*p).component_mul(&a.dims) + V::z() * a.dims.z * 0.5).into();
             }
-            params = json!({"vertices":surface.vertices,"faces":surface.faces,"colors":surface.colors,"smooth":true});
+            params = json!({"vertices":surface.vertices,"faces":surface.faces,"colors":surface.colors,"smooth":surface.plane.is_none()});
+            if let Some(atlas) = surface.atlas {
+                params["atlas"] = atlas;
+            }
             surface.origin
         } else {
             if a.track.spec.fit == Mode::Sampled {
@@ -283,7 +306,13 @@ pub(super) fn assemble(
         "forward":(axes*c.rotation.row(2).transpose()).as_slice()})
         })
         .collect();
-    let (lights, views) = shell::build(&accepted, windows, &mut objects, &mut diagnostics)?;
+    let (lights, views) = shell::build(
+        &accepted,
+        windows,
+        &mut objects,
+        &mut diagnostics,
+        grounded.then_some(&backs),
+    )?;
     Ok(
         json!({"version":1,"scene":if tabletop {"Tabletop study"}else{"Automatic room"},"source":format!("{} registered cameras · {} semantic tracks",cameras.len(),inventory.tracks.len()),
         "assumption":assumption,"reference":reference,"objects":objects,"transform":transform,"cameras":cameras,

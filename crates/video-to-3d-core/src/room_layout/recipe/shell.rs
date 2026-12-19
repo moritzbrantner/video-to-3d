@@ -10,7 +10,9 @@ pub(super) fn build(
     mut windows: Vec<Candidate>,
     objects: &mut Vec<Value>,
     diagnostics: &mut Vec<Value>,
+    wall_evidence: Option<&[(V, f64)]>,
 ) -> Result<(Value, Value), String> {
+    let grounded = wall_evidence.is_some();
     let mut lo = V::repeat(f64::INFINITY);
     let mut hi = -lo;
     for a in accepted {
@@ -25,7 +27,13 @@ pub(super) fn build(
     let padding = if small { 0.35 } else { 0.6 };
     let mut min = lo - V::new(padding, padding, 0.);
     let mut max = hi + V::new(padding, padding, 0.);
-    let height = if small { 1.5 } else { hi.z.max(2.6) };
+    let height = if small {
+        1.5
+    } else if grounded {
+        hi.z * 1.08
+    } else {
+        hi.z.max(2.6)
+    };
     let mut openings = BTreeMap::new();
     windows.sort_by(|a, b| b.quality().total_cmp(&a.quality()));
     for a in windows {
@@ -60,10 +68,22 @@ pub(super) fn build(
         let back = accepted
             .iter()
             .any(|a| a.angle == angle && a.wall_aligned());
+        let edge = hi.dot(&y).max(lo.dot(&y));
+        // Two independently supported backs at the outer edge locate
+        // a wall more closely than the default display margin.
+        let fitted_wall = wall_evidence.is_some_and(|backs| {
+            backs
+                .iter()
+                .filter(|(normal, position)| {
+                    normal.dot(&y) > 0.99 && (edge - position).abs() < height * 0.025
+                })
+                .count()
+                >= 2
+        });
         let plane = if let Some(window) = openings.get(&angle) {
-            window.base.dot(&y).max(hi.dot(&y).max(lo.dot(&y)) + 0.012)
-        } else if back {
-            hi.dot(&y).max(lo.dot(&y)) + 0.012
+            window.base.dot(&y).max(edge + 0.012)
+        } else if back || fitted_wall {
+            edge + 0.012
         } else if angle == 0 || angle == 90 {
             min.dot(&y).max(max.dot(&y))
         } else {
@@ -198,7 +218,7 @@ pub(super) fn build(
             json!({"size":[size.x,size.y,0.06],"finish":"ceiling"}),
         ));
     }
-    let target = mid + V::z() * (if small { hi.z * 0.45 } else { 1.14 });
+    let target = mid + V::z() * (if small || grounded { hi.z * 0.45 } else { 1.14 });
     let view = |id: &str, eye: V| json!({"id":id,"camera":{"position":eye.as_slice(),"target":target.as_slice(),"width":1440,"height":960,"lens":if small{26}else{21}}});
     let eye = mid
         + V::new(
@@ -211,7 +231,13 @@ pub(super) fn build(
                 } else {
                     0.50
                 }),
-            if small { 0.84 } else { 1.62 },
+            if small {
+                0.84
+            } else if grounded {
+                height * 0.68
+            } else {
+                1.62
+            },
         );
     let entry = mid
         + V::new(
@@ -224,7 +250,13 @@ pub(super) fn build(
                 } else {
                     0.57
                 }),
-            if small { 0.56 } else { 1.49 },
+            if small {
+                0.56
+            } else if grounded {
+                height * 0.6
+            } else {
+                1.49
+            },
         );
     Ok((
         json!(lights),

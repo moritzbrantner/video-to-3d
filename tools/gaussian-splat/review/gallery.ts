@@ -36,7 +36,11 @@ function check(o: Assembly) {
     ? `<a href="source/${o.id}.png"><img src="source/${o.id}.png" alt="Check frame ${o.held_frame}"></a>`
     : "";
   const extent = escape(o.metric ?? "box");
-  return `<div class="check">${link}<span>${o.id} · Frame ${o.held_frame}<br>${Math.round(100 * o.held_iou)}% ${extent} overlap</span></div>`;
+  const plane = recipe.diagnostics?.find((d: { track: string }) => d.track === o.id)?.plane;
+  const method = plane
+    ? "<br>Fitted face · " + (plane.back_landmarks ? "inferred depth" : "uncertain depth")
+    : extent === "silhouette" ? "<br>Carved from masks" : "";
+  return `<div class="check">${link}<span>${o.id} · Frame ${o.held_frame}<br>${Math.round(100 * o.held_iou)}% ${extent} overlap${method}</span></div>`;
 }
 const html = `<!doctype html><html lang="en"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">

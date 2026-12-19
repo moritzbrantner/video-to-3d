@@ -7,7 +7,11 @@ import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
 type Mode = "mesh" | "splat" | "off";
 type Point = [number, number, number];
 type Region = { metric?: "silhouette" | "inset" | "box"; id: string; label: string; layer: "shell" | "object"; held_iou?: number; held_frame?: number };
-type Diagnostic = { label: string; track: string; reason: string; held_iou?: number };
+type Diagnostic = {
+  label: string; track: string; reason: string; held_iou?: number;
+  plane?: { landmarks: number; back_landmarks: number };
+  partial_frames?: number[];
+};
 type Camera = { id: number; position: Point; forward: Point };
 type Layer = {
   id: string;
@@ -31,10 +35,10 @@ async function start() {
   el("title").textContent = recipe.scene + " / review";
   el("notes").textContent = recipe.assumption;
   el("source").textContent = recipe.source;
-  if (recipe.diagnostics) {
+  const diagnostics: Diagnostic[] = recipe.diagnostics ?? [];
+  if (diagnostics.length) {
     const details = document.createElement("details");
     const summary = document.createElement("summary");
-    const diagnostics: Diagnostic[] = recipe.diagnostics;
     const omitted = diagnostics.filter(d => d.reason !== "proposed" && d.reason !== "opening");
     summary.textContent = omitted.length + " tracks without a separate model";
     details.append(summary);
@@ -222,7 +226,15 @@ async function start() {
       if (extent === "inset") {
         desc.textContent += " · Only the inset was measured";
       } else if (extent === "silhouette") {
-        desc.textContent += " · Shape from masks";
+        const info = diagnostics.find(d => d.track === id);
+        const plane = info?.plane;
+        desc.textContent += plane
+          ? " · Flat face from " + plane.landmarks + " landmarks" +
+            (plane.back_landmarks ? " · Depth inferred from a nearby plane" : " · Depth uncertain")
+          : " · Carved from masks";
+        if (info?.partial_frames?.length) {
+          desc.textContent += " · Partial views omitted " + info.partial_frames.join(", ");
+        }
       }
     }
     for (const [value, name] of Object.entries(options)) {

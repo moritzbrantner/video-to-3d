@@ -11,6 +11,7 @@ def check_scene(recipe, bare):
     scene = bpy.context.scene
     shell = {s['id'] for s in recipe['objects'] if s['layer'] == 'shell'}
     objects = {s['id'] for s in recipe['objects'] if s['layer'] == 'object'}
+    textured = {s['id'] for s in recipe['objects'] if (s.get('params') or {}).get('atlas')}
     for key in shell | objects:
         obj = scene.objects.get(key)
         if bare and key in objects:
@@ -21,6 +22,13 @@ def check_scene(recipe, bare):
             raise ValueError(f'Missing assembly or provenance for {key}')
         if any(m.type != 'MESH' or not m.data.materials for m in obj.children):
             raise ValueError(f'Missing geometry or materials under {key}')
+        if key in textured:
+            for child in obj.children:
+                nodes = child.data.materials[0].node_tree.nodes
+                if not child.data.uv_layers or not any(
+                    n.type == 'TEX_IMAGE' and n.image and n.image.packed_file for n in nodes
+                ):
+                    raise ValueError(f'Missing packed face texture or UVs under {key}')
     if bare:
         return
     for key in sorted(objects):

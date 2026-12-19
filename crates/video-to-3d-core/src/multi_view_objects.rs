@@ -73,9 +73,70 @@ impl<'a> View<'a> {
         Some(v as usize * self.width + u as usize)
     }
 
-    fn contains(&self, xyz: [f64; 3]) -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn surface_depth(&self, vertices: &[[f64; 3]], faces: &[[u32; 3]]) -> Vec<f64> {
+        let mut depth = vec![f64::INFINITY; self.mask.len()];
+        rasterize(
+            self,
+            vertices.iter().copied(),
+            faces.iter().copied(),
+            |i, z| depth[i] = depth[i].min(z),
+        );
+        depth
+    }
+
+    /// Camera-depth disagreement on supported mask pixels. Misses are
+    /// infinite so a smaller candidate cannot win by hiding bad samples.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn depth_errors(&self, mesh: &HullMesh, points: &[[f64; 3]], errors: &mut Vec<f64>) {
+        let depth = self.surface_depth(&mesh.vertices, &mesh.triangles);
+        for &p in points {
+            if let Some(i) = self.pixel(p).filter(|&i| self.mask[i]) {
+                if let Some((_, z)) = project(self.cam, p) {
+                    errors.push((depth[i] - z).abs());
+                }
+            }
+        }
+    }
+
+    pub(crate) fn contains(&self, xyz: [f64; 3]) -> bool {
         self.pixel(xyz).is_some_and(|i| self.mask[i])
     }
+}
+
+/// Compare equally spaced visible pixels for closed surfaces. This prevents
+/// back faces and arbitrary differences in tessellation from getting votes.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn validate_surface(
+    placed: &PlacedMesh,
+    triangles: &[[u32; 3]],
+    views: &[View<'_>],
+    checked: &[(&SemanticObservation, &FrameCamera)],
+    points: &[[f64; 3]],
+    support: &[[f64; 3]],
+) -> PlacementValidation {
+    use crate::placement_validation::{validate_projections, MAX_VALIDATION_VERTICES};
+    validate_projections(placed, checked, points, support, |_, camera| {
+        let view = views
+            .iter()
+            .find(|v| v.cam.frame_index == camera.frame_index)
+            .unwrap();
+        let depth = view.surface_depth(placed.vertices, triangles);
+        let covered = depth.iter().filter(|z| z.is_finite()).count();
+        let step = covered.div_ceil(MAX_VALIDATION_VERTICES).max(1);
+        depth
+            .into_iter()
+            .enumerate()
+            .filter(|(_, z)| z.is_finite())
+            .step_by(step)
+            .map(|(i, z)| {
+                (
+                    [(i % view.width) as f64 + 0.5, (i / view.width) as f64 + 0.5],
+                    z,
+                )
+            })
+            .collect()
+    })
 }
 
 fn camera_axes(cam: &FrameCamera) -> [Vector3<f64>; 3] {
@@ -182,6 +243,28 @@ fn ray_at(camera: &FrameCamera, pixel: [f64; 2]) -> Vector3<f64> {
         + down * ((pixel[1] - camera.principal_point[1]) / camera.focal_pixels)
 }
 
+pub(crate) fn camera_separation(
+    center: Vector3<f64>,
+    eyes: impl IntoIterator<Item = Vector3<f64>>,
+) -> Result<f64, &'static str> {
+    let rays: Vec<_> = eyes
+        .into_iter()
+        .map(|eye| (center - eye).normalize())
+        .collect();
+    let min_cos = rays
+        .iter()
+        .enumerate()
+        .flat_map(|(i, a)| rays[..i].iter().map(move |b| a.dot(b)))
+        .fold(1.0, f64::min);
+    let separation = min_cos.clamp(-1., 1.).acos().to_degrees();
+    if separation < 2. {
+        return Err(
+            "The registered cameras have too little angular separation to constrain shape.",
+        );
+    }
+    Ok(separation)
+}
+
 // When SfM misses a thin or untextured object, intersect its measured silhouette
 // centre rays. An ill-conditioned or visibly inconsistent intersection supplies no depth.
 fn triangulated_depth(views: &[&View<'_>], reference: &FrameCamera) -> Option<f64> {
@@ -222,7 +305,9 @@ fn triangulated_depth(views: &[&View<'_>], reference: &FrameCamera) -> Option<f6
 pub(crate) enum Carving {
     Consensus,
     #[cfg(not(target_arch = "wasm32"))]
-    Intersection,
+    Intersection {
+        floor: Option<f64>,
+    },
 }
 
 pub(crate) fn reconstruct_one(
@@ -304,21 +389,7 @@ pub(crate) fn reconstruct_one(
                 * (forward
                     + right * ((x0 + x1) * 0.5 - cx) / f
                     + down * ((y0 + y1) * 0.5 - cy) / f);
-        let rays: Vec<_> = fit
-            .iter()
-            .map(|v| (center - camera_center(v.cam)).normalize())
-            .collect();
-        let min_cos = rays
-            .iter()
-            .enumerate()
-            .flat_map(|(i, a)| rays[..i].iter().map(move |b| a.dot(b)))
-            .fold(1.0, f64::min);
-        let separation = min_cos.clamp(-1., 1.).acos().to_degrees();
-        if separation < 2. {
-            return Err(
-                "The registered cameras have too little angular separation to constrain shape.",
-            );
-        }
+        let separation = camera_separation(center, fit.iter().map(|v| camera_center(v.cam)))?;
         // A monocular arc may leave the cone intersection unbounded behind the object.
         // Restrict depth to a region around the corroborated landmarks and apparent size.
         // A fixed coarse grid can discard a thin leg that spans several camera pixels.
@@ -359,14 +430,16 @@ pub(crate) fn reconstruct_one(
                         && match carving {
                             Carving::Consensus => inside * 5 >= available * 4,
                             #[cfg(not(target_arch = "wasm32"))]
-                            Carving::Intersection => inside == available,
+                            Carving::Intersection { floor } => {
+                                inside == available && floor.is_none_or(|z| point[2] >= z)
+                            }
                         };
                 }
             }
         }
         let (vertices, triangles) = surface_nets(&occupied, resolution, world);
         #[cfg(not(target_arch = "wasm32"))]
-        let vertices = if matches!(carving, Carving::Intersection) {
+        let vertices = if matches!(carving, Carving::Intersection { .. }) {
             relax(vertices, &triangles, step)
         } else {
             vertices
@@ -390,7 +463,13 @@ pub(crate) fn reconstruct_one(
         vertices: &vertices,
         reference_frame: reference.cam.frame_index,
     };
-    let mut validation = validate_placement(&placed, &checked, points);
+    let mut validation = match carving {
+        Carving::Consensus => validate_placement(&placed, &checked, points),
+        #[cfg(not(target_arch = "wasm32"))]
+        Carving::Intersection { .. } => {
+            validate_surface(&placed, &triangles, views, &checked, points, points)
+        }
+    };
     if let Some(index) = holdout {
         let test = &views[index];
         let iou = heldout_mesh_iou(test.cam, test.obs, &vertices, &triangles)

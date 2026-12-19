@@ -12,6 +12,7 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
 mod axes;
+mod ground;
 mod hull;
 mod profile;
 mod relations;
@@ -39,6 +40,7 @@ struct Track<'a> {
     views: Vec<View>,
     masks: BTreeMap<usize, &'a SemanticMask>,
     held: View,
+    partial_frames: Vec<usize>,
     model: V,
     free: Fit,
 }
@@ -136,7 +138,7 @@ pub fn infer_with_catalog(
     }
     // This checks the exact frame bytes, pose gauge and feature tracks and
     // passes the resulting cameras through ReconstructionEvidenceView.
-    let sparse = registration.sparse(request)?;
+    let (sparse, regions) = registration.sparse_with_support(request)?;
     let cameras: Vec<_> = sparse
         .final_cameras
         .iter()
@@ -179,6 +181,11 @@ pub fn infer_with_catalog(
             diagnostics.push(json!({"track":t.id,"label":t.label,"reason":"need three registered masks and a check view"}));
             continue;
         }
+        let partial_frames = if spec.fit == Mode::Hull {
+            hull::trim_partial_ends(&mut views)
+        } else {
+            vec![]
+        };
         let middle = views.len() / 2;
         let mut masks = BTreeMap::new();
         let (held, free) = if spec.fit == Mode::Hull {
@@ -195,7 +202,7 @@ pub fn infer_with_catalog(
                     .map(|p| (axes * V::new(p.x as f64, p.y as f64, p.z as f64)).into())
                     .collect::<Vec<[f64; 3]>>()
             });
-            match hull::carve(&views, &observations, points, request) {
+            match hull::carve(&views, &observations, points, &regions, request, None) {
                 Ok((fit, surface)) => {
                     for v in &views {
                         if v.frame != views[middle].frame {
@@ -208,7 +215,7 @@ pub fn infer_with_catalog(
                     (views.remove(middle), fit)
                 }
                 Err(reason) => {
-                    diagnostics.push(json!({"track":t.id,"label":t.label,"reason":reason}));
+                    diagnostics.push(json!({"track":t.id,"label":t.label,"reason":reason,"partial_frames":partial_frames}));
                     continue;
                 }
             }
@@ -232,11 +239,65 @@ pub fn infer_with_catalog(
             masks,
             views,
             held,
+            partial_frames,
             model,
             free,
         });
     }
+    let mut grounded = false;
+    if tracks.iter().all(|t| t.spec.fit == Mode::Hull) {
+        let bases: Vec<_> = tracks
+            .iter()
+            .filter(|t| surfaces[t.id].plane.is_some())
+            .map(|t| t.free.center.z - t.free.size.z * 0.5)
+            .collect();
+        let points = landmarks.as_deref().unwrap_or_default();
+        if let Some(floor) = ground::estimate(points, &bases) {
+            grounded = true;
+            let mut candidates = BTreeMap::new();
+            for track in &inventory.tracks {
+                candidates.insert(track.id.as_str(), track);
+            }
+            tracks.retain_mut(|t| {
+                let below = |fit: &Fit| fit.center.z - fit.size.z * 0.5 < floor - fit.size.z * 0.1;
+                if !below(&t.free) {
+                    return true;
+                }
+                // Validate the new surface, including its original check frame.
+                let mut views = t.views.clone();
+                views.insert(views.len().div_ceil(2), t.held.clone());
+                let observations = candidates[t.id]
+                    .observations
+                    .iter()
+                    .map(|id| obs[id])
+                    .map(|o| (o.frame_index, o))
+                    .collect();
+                let result = hull::carve(
+                    &views,
+                    &observations,
+                    points,
+                    &regions,
+                    request,
+                    Some(floor),
+                );
+                let reason = match result {
+                    Ok((fit, surface)) if !below(&fit) => {
+                        t.free = fit;
+                        surfaces.insert(t.id, surface);
+                        return true;
+                    }
+                    Ok(_) => "shape still extends below the floor".to_string(),
+                    Err(reason) => reason,
+                };
+                surfaces.remove(t.id);
+                diagnostics.push(json!({"track":t.id,"label":t.label,
+                    "reason":format!("Floor constraint failed. {reason}")}));
+                false
+            });
+        }
+    }
     let scene = recipe::Scene {
+        grounded,
         axes,
         basis: &basis,
         cameras: &cameras,

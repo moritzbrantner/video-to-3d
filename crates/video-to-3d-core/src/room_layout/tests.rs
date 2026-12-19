@@ -45,6 +45,7 @@ fn fixture(label: &'static str, center: V, d: V) -> Track<'static> {
     let model = dimensions(label).unwrap();
     let free = fit::fit(&views, model, None, 0.15).unwrap();
     Track {
+        partial_frames: vec![],
         id: "track-test",
         masks: BTreeMap::new(),
         label,
@@ -367,7 +368,7 @@ fn template_free_shape_uses_masks_and_rejects_a_disagreeing_reserved_view() {
     };
     let run = |obs: &[crate::semantic_inventory::SemanticObservation]| {
         let map = obs.iter().map(|o| (o.frame_index, o)).collect();
-        hull::carve(&views, &map, &[], &request)
+        hull::carve(&views, &map, &[], &[], &request, None)
     };
     let (_, first) = run(&observations).unwrap();
     assert!(first.check > 0.75 && first.faces.len() > 100);
