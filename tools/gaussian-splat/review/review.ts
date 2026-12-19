@@ -9,12 +9,15 @@ type Point = [number, number, number];
 type Region = { metric?: "silhouette" | "inset" | "box"; id: string; label: string; layer: "shell" | "object"; held_iou?: number; held_frame?: number };
 type Diagnostic = {
   label: string; track: string; reason: string; held_iou?: number;
+  removed_vertices?: number;
+  inferred_finish?: boolean;
+  uprights?: { check_frame: number }[];
   axial?: boolean;
   swept?: boolean;
   attached?: boolean;
   recess?: { insert?: string; host?: string; exposed_iou?: number; landmarks?: number };
   reduced_glare?: { face: number; before: number; after: number }[];
-  plane?: { landmarks: number; back_landmarks: number; contour?: boolean; floor_contact?: boolean; occluded_frames?: number[] };
+  plane?: { span?: { check: number; coverage: number }; landmarks: number; back_landmarks: number; contour?: boolean; floor_contact?: boolean; occluded_frames?: number[] };
   backing?: { front_iou?: number; reason?: string; neighbors?: number; matching?: number; checked?: number; floor_contact?: boolean };
   partial_frames?: number[];
 };
@@ -239,6 +242,17 @@ async function start() {
             (plane.back_landmarks ? " · Depth inferred from a nearby plane" : info?.backing?.neighbors ? "" : " · Depth uncertain")
           : info?.axial ? " · Rotation inferred from upright outlines"
           : info?.swept ? " · Round section inferred along a curved outline" : " · Carved from masks";
+        if (plane?.span) {
+          desc.textContent += " · Inferred horizontal surface · " + Math.round(100 * plane.span.coverage) +
+            "% of mask covered · " + Math.round(100 * plane.span.check) +
+            "% overlap for the top after accounting for possible obstructions · Thickness uncertain";
+          desc.textContent += info?.uprights?.length
+            ? " · " + info.uprights.length + " inferred uprights checked on frames " +
+              info.uprights.map(p => p.check_frame).join(", ")
+            : " · No supports confirmed";
+        }
+        if (info?.inferred_finish) desc.textContent += " · Inferred finish from the dominant surface color";
+        if (info?.removed_vertices) desc.textContent += " · Discarded disconnected fragments (" + info.removed_vertices + " vertices)";
         if (info?.swept) desc.textContent += info.attached ? " · Fitted to support" : " · Contact uncertain";
         for (const change of info?.reduced_glare ?? []) {
           desc.textContent += " · Reduced glare on face " + (change.face + 1) + " · Color error " +
