@@ -36,6 +36,8 @@ VIDEO_TO_3D_LEARNED_DEPTH=da3-base heavy --gpu bun run reconstruct room.mp4 ./ex
 
 The example uses this workstation's `heavy --gpu` lock. On another machine without that utility, omit the wrapper. The first use downloads the selected weights. All pixels and inference stay local. The runtime needs CUDA and BF16 support. Disable learned inference with `VIDEO_TO_3D_LEARNED_DEPTH=0`. The browser-only site keeps the existing WASM path.
 
+Set `VIDEO_TO_3D_LEARNED_WINDOWS=1` to try overlapping batches for learned estimates with more than 36 samples and an available camera registration. Studio reports the batch and frame counts. Every frame needs reliable landmark scale or the estimate fails. Without registration, Studio uses one batch. See [capture tests and local Gaussian splatting](docs/capture-and-splats-2026-12-19.md) for the depth accuracy tradeoff and a separate offline viewer workflow.
+
 In Studio choose **Inspect AI estimate** or **Export AI estimate GLB**. The converter writes `room.learned.glb` beside any observed or completed result. Set `VIDEO_TO_3D_BLENDER` to a Blender executable to also write `room.learned.blend` with packed textures, object pivots and a keyframed source camera. Use a fresh output directory. Surfaces may be incomplete, mislabeled or misplaced. See [measurements, limitations and setup](docs/learned-depth-results-2026-12-19.md) for the three test videos.
 
 ### Extract editable 3D outlines

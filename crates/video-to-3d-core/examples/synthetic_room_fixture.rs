@@ -19,6 +19,8 @@
 //! pipeline's registered cameras against the truth. The report records evidence only;
 //! it is not a quality gate. The last stdout line is a one-line summary.
 
+#[path = "synthetic_room_fixture/capture.rs"]
+mod capture;
 mod common;
 
 use std::{env, fs, path::Path};
@@ -667,6 +669,10 @@ impl Pose {
             ((time - DURATION_SECONDS * 0.05) / (DURATION_SECONDS * 0.9)).clamp(0.0, 1.0);
         let start = Vector3::from(PATH_START);
         let center = start + (Vector3::from(PATH_END) - start) * progress;
+        Self::looking_at_scene(center)
+    }
+
+    fn looking_at_scene(center: Vector3<f64>) -> Self {
         let forward = (Vector3::from(LOOK_AT) - center).normalize();
         let right = Vector3::y().cross(&forward).normalize();
         let down = forward.cross(&right);
@@ -1193,6 +1199,14 @@ fn camera_stage_report(fixture: &Fixture) -> Value {
 fn main() {
     let output_dir = env::args().nth(1).filter(|value| value != "-");
     let case = env::args().nth(2).unwrap_or_else(|| CASE.to_owned());
+    if case == "capture-study" {
+        capture::write(Path::new(
+            output_dir
+                .as_deref()
+                .expect("provide a new capture directory"),
+        ));
+        return;
+    }
     assert_eq!(case, CASE, "unknown synthetic scene fixture: {case}");
     let fixture = generate(SUPERSAMPLE);
     let cameras = camera_stage_report(&fixture);

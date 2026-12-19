@@ -82,6 +82,8 @@ pub struct Preview {
 /// Stage funnel for one export. Counts are deterministic for identical inputs.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct SurfaceDiagnostics {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub learned_windows: Option<WindowDiagnostics>,
     /// Reference-grid depth samples checked against each supporting source view.
     pub verification: VerificationFunnel,
     pub meshing: MeshingFunnel,
@@ -89,6 +91,13 @@ pub struct SurfaceDiagnostics {
     pub fusion: FusionDiagnostics,
     /// The verification check that rejected the most reference samples.
     pub dominant_rejection: Option<&'static str>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct WindowDiagnostics {
+    pub batches: usize,
+    pub predictions: usize,
+    pub unique_frames: usize,
 }
 
 /// One reference sample is counted once per source view that attempted to verify it.
@@ -420,6 +429,17 @@ pub fn export(
     export_grids(request, cameras, focal, grids, inventory, Source::Stereo)
 }
 
+fn reference_slots(count: usize, origin: EvidenceOrigin) -> Vec<usize> {
+    const LIMIT: usize = 36;
+    if count > LIMIT && origin == EvidenceOrigin::LearnedMultiView {
+        // Match the single-pass provider's uniform selection, including both endpoints.
+        return (0..LIMIT)
+            .map(|i| ((i * (count - 1)) as f64 / (LIMIT - 1) as f64).round_ties_even() as usize)
+            .collect();
+    }
+    (0..count).step_by(count.div_ceil(LIMIT).max(1)).collect()
+}
+
 fn export_grids(
     request: &ReconstructionRequest,
     cameras: Vec<RegisteredCamera>,
@@ -528,8 +548,9 @@ fn export_grids(
     diagnostics.meshing.depth_views = views.len();
     // Keep the export bounded while covering the camera path. The adjacent views still
     // supply depth validation even when their own reference grid is not meshed.
-    let step = views.len().div_ceil(36).max(1);
-    for reference in views.values().step_by(step) {
+    let references_by_index: Vec<_> = views.values().collect();
+    for index in reference_slots(views.len(), origin) {
+        let reference = references_by_index[index];
         diagnostics.meshing.reference_sites += (width as usize).div_ceil(reference_stride)
             * (height as usize).div_ceil(reference_stride);
         let mut candidates = Vec::new();

@@ -128,7 +128,11 @@ async function learnedSurface(request: Request, scratch: string) {
   const label = profile === "da3-base" ? "Depth Anything 3 Base" : "MapAnything " + profile.toUpperCase();
   const calibration = report.preview.anchored ? " used COLMAP cameras and landmark scale." :
     " estimated its own cameras and scale.";
-  const summary = label + calibration + " " +
+  const windows = report.diagnostics.learned_windows;
+  const context = windows
+    ? ` ${windows.batches} overlapping batches supplied ${windows.predictions} predictions for ${windows.unique_frames} distinct frames.`
+    : process.env.VIDEO_TO_3D_LEARNED_WINDOWS === "1" ? " Used a single batch." : "";
+  const summary = label + calibration + context + " " +
     report.reference_views + " views contributed " + report.textured_triangles + " textured triangles and " +
     report.object_surfaces + " editable groups. The largest connected piece contains " +
     Math.round(100 * report.diagnostics.topology.largest_island_triangles / report.triangles) +
