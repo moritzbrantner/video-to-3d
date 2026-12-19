@@ -9,7 +9,9 @@ type Point = [number, number, number];
 type Region = { metric?: "silhouette" | "inset" | "box"; id: string; label: string; layer: "shell" | "object"; held_iou?: number; held_frame?: number };
 type Diagnostic = {
   label: string; track: string; reason: string; held_iou?: number;
+  axial?: boolean;
   plane?: { landmarks: number; back_landmarks: number; contour?: boolean; floor_contact?: boolean; occluded_frames?: number[] };
+  backing?: { front_iou?: number; reason?: string; neighbors?: number; matching?: number; checked?: number; floor_contact?: boolean };
   partial_frames?: number[];
 };
 type Camera = { id: number; position: Point; forward: Point };
@@ -230,9 +232,16 @@ async function start() {
         const plane = info?.plane;
         desc.textContent += plane
           ? (plane.contour ? " · Fitted from outlines · " : " · Flat face from ") + plane.landmarks + " landmarks" +
-            (plane.back_landmarks ? " · Depth inferred from a nearby plane" : " · Depth uncertain")
-          : " · Carved from masks";
-        if (plane?.floor_contact) desc.textContent += " · Inferred floor contact";
+            (plane.back_landmarks ? " · Depth inferred from a nearby plane" : info?.backing?.neighbors ? "" : " · Depth uncertain")
+          : info?.axial ? " · Rotation inferred from upright outlines" : " · Carved from masks";
+        const backing = info?.backing;
+        if (backing?.reason) {
+          desc.textContent += " · " + backing.reason;
+        } else if (backing?.front_iou !== undefined) {
+          desc.textContent += " · Front alone " + Math.round(100 * backing.front_iou) + "% · Backing inferred from " + backing.neighbors +
+            " aligned objects · " + backing.matching + "/" + backing.checked + " color samples matched";
+        }
+        if (plane?.floor_contact || backing?.floor_contact) desc.textContent += " · Inferred floor contact";
         if (plane?.occluded_frames?.length) {
           desc.textContent += " · Partial occlusion in frames " + plane.occluded_frames.join(", ");
         }
