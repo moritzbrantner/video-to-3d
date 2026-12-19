@@ -49,6 +49,12 @@ A camera-based similarity alignment maps each export to the TUM trajectory solel
 
 Stereo still has the lowest median error on hits. The anchored DA3 office mesh contains 3,360 disconnected pieces and 62,314 boundary edges. It captures more of this scene, with visible gaps and inaccurate edges. The local converter also produced both an observed GLB and a separate DA3 GLB from the 120-sample airport video with the native camera and detection services deliberately unavailable. That run had 470 observed triangles and 194,658 textured learned triangles with no separately detected objects.
 
+## Blender checks
+
+The offline airport conversion with the same two services disabled also produced the observed GLB, a MapAnything int8 GLB and a packed Blender file. The latter had 148,128 faces and no object groups. Blender 5.3 reopened that file and the six separate test exports in the table. The checks compared face totals, verified packed images, tested all 36 camera positions and viewing directions per file, and rendered a source view. For each of the 28 object groups across the six exports, moving the group and editing a vertex left the other meshes unchanged. This tests edit isolation only. One airport suitcase group had just two faces. Glare, moving people and thin structures remain visibly problematic.
+
+The GPU trials used a development checkout that also included earlier TripoSR work. After separating the changes from that work, replaying the saved proposals for the anchored DA3 office, int8 hotel and DA3 airport gave byte-identical GLBs and diagnostics. The other three combinations were not replayed on the isolated branch.
+
 Source credits for these local, transformed test outputs are the TUM RGB-D benchmark, Freiburg 3 long office household ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)), Andrew Mason's Porto Santo Maria hotel-room tour and Obakeneko's Waiting room of Noi Bai International Airport on Wikimedia Commons (both [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/)). See [the fixture identities and source records](DECISION-ATLAS.md) and [the approved clips](https://github.com/moritzbrantner/video-to-3d/issues/74).
 
 ## Reproduce or extend
