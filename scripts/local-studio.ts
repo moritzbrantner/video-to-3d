@@ -59,6 +59,32 @@ async function registerCameras(request: Request, scratch: string, registrations:
   return new Response(await Bun.file(output).arrayBuffer(), { headers });
 }
 
+// A caller that requests a review bundle receives the original plus any
+// separate suggestions. Read both before the request scratch directory closes.
+export async function surfaceResponse(request: Request, output: string, headers: Headers,
+  report: { catalog?: { proposed: boolean }[]; catalog_error?: string }) {
+  const base = await Bun.file(output).arrayBuffer();
+  if (!request.headers.get("Accept")?.includes("multipart/form-data") || !report.catalog?.length) {
+    return new Response(base, { headers });
+  }
+  const form = new FormData();
+  const type = "model/gltf-binary";
+  form.set("surface", new Blob([base], { type }), "surface.glb");
+  form.set("matches", JSON.stringify(report.catalog));
+  if (report.catalog_error) {
+    form.set("error", report.catalog_error);
+  } else if (report.catalog.some(match => match.proposed)) {
+    try {
+      const variant = await Bun.file(output.replace(/\.glb$/, ".catalog.glb")).arrayBuffer();
+      form.set("catalog", new Blob([variant], { type }), "catalog.glb");
+    } catch {
+      form.set("error", "Could not read the catalog export.");
+    }
+  }
+  headers.delete("Content-Type");
+  return new Response(form, { headers });
+}
+
 async function learnedSurface(request: Request, scratch: string) {
   const profile = process.env.VIDEO_TO_3D_LEARNED_DEPTH ?? "int8";
   if (profile === "0") { throw new Error("Local learned reconstruction is disabled."); }
@@ -97,11 +123,11 @@ async function learnedSurface(request: Request, scratch: string) {
     report.object_surfaces + " editable groups. The largest connected piece contains " +
     Math.round(100 * report.diagnostics.topology.largest_island_triangles / report.triangles) +
     "% of the faces. Most frequent rejection: " + (report.diagnostics.dominant_rejection ?? "none").replaceAll("_", " ") + ".";
-  return new Response(await Bun.file(output).arrayBuffer(), { headers: {
+  return surfaceResponse(request, output, new Headers({
     "Content-Type": "model/gltf-binary",
     "X-Video-To-3D-Learned-Report": summary,
     "X-Video-To-3D-Preview": JSON.stringify(report.preview),
-  } });
+  }), report);
 }
 
 async function detect(request: Request, scratch: string, savedInventory?: string): Promise<Response> {
@@ -329,7 +355,7 @@ export async function startLocalStudio(savedInventory?: string) {
               `${report.textured_triangles} textured triangles and ${report.object_surfaces} observed object surfaces.`
               + (diagnostics ? " " + diagnostics : ""));
           }
-          return new Response(await Bun.file(output).arrayBuffer(), { headers });
+          return surfaceResponse(request, output, headers, report);
         });
         pending = run.then(() => {}, () => {});
         try { return await run; }

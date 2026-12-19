@@ -57,3 +57,47 @@ test("escalates missing or one-reference surfaces and poorly registered clips on
   expect(needsLearnedSurface(87, 87, 32, 0.52)).toBe(true);
   expect(needsLearnedSurface(87, 87, 32, 0.85)).toBe(false);
 });
+
+test("Studio bundles suggestions separately and keeps the original on failure or legacy requests", async () => {
+  const { mkdtemp, rm } = await import("node:fs/promises");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { surfaceResponse } = await import("./local-studio");
+  const { readSurface } = await import("../apps/web/src/localObjects");
+  const scratch = await mkdtemp(join(tmpdir(), "catalog-"));
+  try {
+    const base = join(scratch, "surface.glb");
+    await Bun.write(base, "original");
+    await Bun.write(join(scratch, "surface.catalog.glb"), "review");
+    const roundTrip = async (accept: string, proposed: boolean, catalog_error?: string) => {
+      const request = new Request("http://127.0.0.1", { headers: { Accept: accept } });
+      const headers = new Headers({ "Content-Type": "model/gltf-binary", "X-Test": "surface" });
+      const response = await surfaceResponse(request, base, headers, { catalog: [{ proposed }], catalog_error });
+      expect(response.headers.get("X-Test")).toBe("surface");
+      const result = await readSurface(response);
+      expect(await result.blob.text()).toBe("original");
+      return result.catalog;
+    };
+    expect(await roundTrip("*/*", true)).toBeUndefined();
+    expect((await roundTrip("multipart/form-data", false))?.blob).toBeNull();
+    expect(await (await roundTrip("multipart/form-data", true))?.blob?.text()).toBe("review");
+    const error = await roundTrip("multipart/form-data", true, "Export failed");
+    expect(error?.blob).toBeNull();
+    expect(error?.error).toBe("Export failed");
+  } finally {
+    await rm(scratch, { recursive: true, force: true });
+  }
+});
+
+test("the review orbit keeps an off-axis object centered in the original camera frame", async () => {
+  const { catalogCameraView } = await import("../apps/web/src/sourceView");
+  const camera = {
+    frame_index: 2, authority: "provider_estimated" as const, rotation: [1, 0, 0, 0, 1, 0, 0, 0, 1],
+    translation: [1, 2, 3], confidence: null, median_reprojection_error_pixels: null,
+  };
+  const view = catalogCameraView({ camera, bbox: [130, 30, 170, 70], depth: 4, focal_pixels: 100 },
+    { width: 200, height: 100 });
+  expect(view.target).toBe("1m 2m -1m");
+  expect(view.orbit.endsWith(`${Math.sqrt(20)}m`)).toBe(true);
+  expect(view.fov).toBe(`${2 * Math.atan(0.5)}rad`);
+});
