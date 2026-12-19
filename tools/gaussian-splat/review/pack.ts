@@ -29,10 +29,10 @@ for (const [id, count] of Object.entries(layers.counts)) {
 }
 // The GLB already carries every mesh and material. Avoid embedding sampled
 // surfaces a second time in the offline viewer's JSON.
-const objects = recipe.objects.map(({ id, label, layer, metric, held_iou, held_frame, illustrative, inferred_from_panel }: {
-  illustrative?: boolean; inferred_from_panel?: string;
+const objects = recipe.objects.map(({ id, label, layer, metric, held_iou, held_frame, illustrative, clearance, inferred_from_panel }: {
+  illustrative?: boolean; clearance?: { cleared: number; checked: number }; inferred_from_panel?: string;
   id: string; label: string; layer: string; metric?: string; held_iou?: number; held_frame?: number;
-}) => ({ id, label, layer, metric, held_iou, held_frame, illustrative, inferred_from_panel }));
+}) => ({ id, label, layer, metric, held_iou, held_frame, illustrative, clearance, inferred_from_panel }));
 const data = { recipe: { ...recipe, objects }, layers, blobs, glb: (await readFile(meshPath)).toString("base64") };
 const bundle = await Bun.build({
   entrypoints: [join(import.meta.dir, "review.ts")],

@@ -1,5 +1,6 @@
 //! Complete an open architectural section around the inferred contents.
 use super::*;
+mod clearance;
 mod outline;
 mod passage;
 
@@ -76,7 +77,7 @@ pub(super) fn build(
     objects: &mut Vec<Value>,
     diagnostics: &mut Vec<Value>,
     wall_evidence: Option<WallEvidence<'_>>,
-    projection: Option<wall_patch::Projection<'_>>,
+    projection: wall_patch::Projection<'_>,
 ) -> Result<(Value, Value), String> {
     let grounded = wall_evidence.is_some();
     let mut lo = V::repeat(f64::INFINITY);
@@ -131,6 +132,8 @@ pub(super) fn build(
             openings.insert(a.angle, a);
         }
     }
+    let initial = outline::Rect { lo: min, hi: max };
+    let mut clearances = BTreeMap::new();
     let mut walls = vec![];
     for angle in [0, 90, -90, 180].into_iter().filter(|_| !small) {
         let y = depth(angle);
@@ -160,7 +163,19 @@ pub(super) fn build(
         } else if back {
             edge + 0.012
         } else if angle == 0 || angle == 90 {
-            min.dot(&y).max(max.dot(&y))
+            let guess = min.dot(&y).max(max.dot(&y));
+            // Test the initial span, independent of the order in which
+            // neighboring edges are extended. Preserve fitted contacts.
+            let (origin, width) = outline::segment(initial, angle, guess, &[]);
+            if let Some(info) = clearance::find(&projection, origin, angle, width, height)
+                .filter(|c| c.shift + initial.size().dot(&y).abs() <= 22.)
+            {
+                let plane = guess + info.shift;
+                clearances.insert(angle, info);
+                plane
+            } else {
+                guess
+            }
         } else {
             continue;
         };
@@ -177,6 +192,7 @@ pub(super) fn build(
         let illustrative = !inferred && !fitted_wall && !back && !openings.contains_key(&angle);
         walls.push((angle, plane, inferred, illustrative));
     }
+    let projection = grounded.then_some(projection);
     min.z = 0.;
     max.z = 0.;
     let mid = (min + max) * 0.5;
@@ -270,6 +286,9 @@ pub(super) fn build(
         }
         if illustrative {
             wall["illustrative"] = json!(true);
+            if let Some(info) = clearances.get(&angle) {
+                wall["clearance"] = json!({"shift":info.shift,"fit":info.fitted,"checked":info.checked,"cleared":info.cleared});
+            }
         }
         objects.push(wall);
     }

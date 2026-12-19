@@ -566,6 +566,10 @@ pub(super) fn assemble(
     let origin = basis.origin + rotation.transpose() * offset * scale * basis.baseline;
     let transform = json!({"origin":origin.as_slice(),"rotation":[[rotation[(0,0)],rotation[(0,1)],rotation[(0,2)]],
         [rotation[(1,0)],rotation[(1,1)],rotation[(1,2)]],[rotation[(2,0)],rotation[(2,1)],rotation[(2,2)]]],"scale":1./(scale*basis.baseline)});
+    let eyes = cameras
+        .iter()
+        .map(|c| (c.frame_index, axes * c.camera_center() / scale - offset))
+        .collect();
     let cameras: Vec<_> = cameras
         .iter()
         .map(|c| {
@@ -590,11 +594,12 @@ pub(super) fn assemble(
             scale,
             floor,
         }),
-        grounded.then_some(wall_patch::Projection {
+        wall_patch::Projection {
+            eyes,
             evidence: &evidence,
             barriers: &completion.barriers,
             views,
-        }),
+        },
     )?;
     if objects.iter().any(|o| o["aligned_tops"] == true) {
         assumption.push_str(" Ceiling height inferred from matching tops of suspended objects.");
@@ -615,6 +620,10 @@ pub(super) fn assemble(
             " Illustrative wall positions without measured support include {}.",
             illustrative.join(", ")
         ));
+    }
+    for wall in objects.iter().filter(|o| o["clearance"].is_object()) {
+        let c = &wall["clearance"];
+        assumption.push_str(&format!(" Moved {} outward to clear sightlines to {} of {} reserved landmarks. The wall itself remains unmeasured.", wall["id"].as_str().unwrap_or_default(),c["cleared"],c["checked"]));
     }
     let turns = objects
         .iter()

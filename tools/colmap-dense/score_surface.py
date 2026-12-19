@@ -62,59 +62,78 @@ def load_surface(path, learned=False, catalog=False, outlines=False):
     return mesh, asset["accepted_camera_evidence"]
 
 
-def score(glb, dataset, frames, evaluation_frames=None, learned=False, catalog=False, outlines=False):
-    mesh, cameras = load_surface(glb, learned, catalog, outlines)
-    receipt = json.loads(frames.read_text())["frames"]
-    rgb = timestamped_files(dataset / "rgb.txt")
-    depth = timestamped_files(dataset / "depth.txt")
-    rgb_times = np.asarray([float(r[0]) for r in rgb])
-    depth_times = np.asarray([float(r[0]) for r in depth])
-    trajectory = np.loadtxt(dataset / "groundtruth.txt")
-    sample_ordinals = np.asarray([
-        round(30 * f.get("presented_time", f.get("timestamp_seconds"))) for f in receipt
-    ])
-    if np.any((sample_ordinals < 0) | (sample_ordinals >= len(rgb))):
-        raise ValueError("timestamps outside the TUM RGB movie")
-    pose_indices = [np.argmin(abs(trajectory[:, 0] - rgb_times[sample_ordinals[c["frame_index"]]])) for c in cameras]
-    gt = trajectory[pose_indices, 1:4]
-    centers = np.asarray([-np.reshape(c["rotation"], (3, 3)).T @ c["translation"] for c in cameras])
-    alignment = pycolmap.estimate_sim3d(centers, gt)
-    if alignment is None or alignment.scale.item() <= 0:
-        raise ValueError("could not determine a positive metric alignment from registered cameras")
-    # The GLB exporter maps the solver's CV basis to glTF with a half-turn about X.
-    mesh.vertices = alignment * (mesh.vertices * np.array([1.0, -1.0, -1.0]))
-    intersector = RayMeshIntersector(mesh)
-    # Native TUM Freiburg 3 rectified color/depth intrinsics; use integer source pixel centers.
-    y, x = np.mgrid[3:480:8, 3:640:8]
-    rays = np.column_stack(((x.ravel() - 320.1) / 535.4, (y.ravel() - 247.6) / 539.2, np.ones(x.size)))
-    report = {}
-    if evaluation_frames is None:
-        evaluation_ordinals = sample_ordinals
-    else:
-        evaluation = json.loads(evaluation_frames.read_text())["frames"]
-        evaluation_ordinals = np.asarray([round(30 * f.get("presented_time", f.get("timestamp_seconds"))) for f in evaluation])
-        if np.any((evaluation_ordinals < 0) | (evaluation_ordinals >= len(rgb))):
-            raise ValueError("evaluation timestamps outside the TUM RGB movie")
-    middle = np.unique((evaluation_ordinals[:-1] + evaluation_ordinals[1:]) // 2)
-    for group, ordinals in (("sampled", np.unique(evaluation_ordinals)), ("between_sampled", np.setdiff1d(middle, np.union1d(evaluation_ordinals, sample_ordinals)))):
-        errors = []
-        valid = 0
-        considered = 0
+class Freiburg3:
+    """Shared alignment and source pixels for registered surfaces and room exports."""
+
+    def __init__(self, dataset, frames, evaluation_frames=None):
+        self.dataset = dataset
+        self.rgb = np.array([float(t) for t, _ in timestamped_files(dataset / "rgb.txt")])
+        self.depth = timestamped_files(dataset / "depth.txt")
+        self.depth_times = np.array([float(t) for t, _ in self.depth])
+        self.trajectory = np.loadtxt(dataset / "groundtruth.txt")
+        self.samples = self.ordinals(frames)
+        self.evaluation = self.ordinals(evaluation_frames) if evaluation_frames else self.samples
+
+    def ordinals(self, path):
+        records = json.loads(path.read_text())["frames"]
+        indices = np.array([round(30 * f.get("presented_time", f.get("timestamp_seconds"))) for f in records])
+        if not len(indices) or np.any((indices < 0) | (indices >= len(self.rgb))):
+            raise ValueError("need timestamps within the TUM RGB movie")
+        return indices
+
+    def pose(self, time):
+        return self.trajectory[np.argmin(abs(self.trajectory[:, 0] - time))]
+
+    def align(self, frames, centers):
+        if len(frames) < 3 or any(i < 0 or i >= len(self.samples) for i in frames):
+            raise ValueError("need at least three registered cameras in the source movie")
+        gt = np.array([self.pose(self.rgb[self.samples[i]])[1:4] for i in frames])
+        alignment = pycolmap.estimate_sim3d(centers, gt)
+        if alignment is None or not np.isfinite(alignment.scale) or alignment.scale <= 0:
+            raise ValueError("could not determine a positive metric alignment from registered cameras")
+        rmse = float(np.sqrt(np.mean(np.sum((alignment * centers - gt) ** 2, axis=1))))
+        return alignment, rmse
+
+    def between(self):
+        middle = (self.evaluation[:-1] + self.evaluation[1:]) // 2
+        return np.setdiff1d(middle, np.union1d(self.evaluation, self.samples))
+
+    def views(self, ordinals):
+        # Native TUM Freiburg 3 rectified color/depth intrinsics; use integer source pixel centers.
+        y, x = np.mgrid[3:480:8, 3:640:8]
+        rays = np.column_stack(((x.ravel() - 320.1) / 535.4, (y.ravel() - 247.6) / 539.2, np.ones(x.size)))
         for ordinal in ordinals:
-            time = rgb_times[ordinal]
-            index = np.argmin(abs(depth_times - time))
-            pose = trajectory[np.argmin(abs(trajectory[:, 0] - time))]
-            if abs(depth_times[index] - time) > 0.03 or abs(pose[0] - time) > 0.03:
+            time = self.rgb[ordinal]
+            index = np.argmin(abs(self.depth_times - time))
+            pose = self.pose(time)
+            if abs(self.depth_times[index] - time) > 0.03 or abs(pose[0] - time) > 0.03:
                 continue
-            with Image.open(dataset / depth[index][1]) as image:
+            with Image.open(self.dataset / self.depth[index][1]) as image:
                 distances = np.asarray(image)[y, x].ravel() / 5000.0
-            valid += int((distances > 0).sum())
-            considered += 1
             orientation = Rotation.from_quat(pose[4:]).as_matrix()
             directions = rays @ orientation.T
             origins = np.broadcast_to(pose[1:4], directions.shape)
+            yield origins, directions, orientation[:, 2], distances
+
+
+def score(glb, dataset, frames, evaluation_frames=None, learned=False, catalog=False, outlines=False):
+    mesh, cameras = load_surface(glb, learned, catalog, outlines)
+    reference = Freiburg3(dataset, frames, evaluation_frames)
+    centers = np.asarray([-np.reshape(c["rotation"], (3, 3)).T @ c["translation"] for c in cameras])
+    alignment, rmse = reference.align([c["frame_index"] for c in cameras], centers)
+    # The GLB exporter maps the solver's CV basis to glTF with a half-turn about X.
+    mesh.vertices = alignment * (mesh.vertices * np.array([1.0, -1.0, -1.0]))
+    intersector = RayMeshIntersector(mesh)
+    report = {}
+    for group, ordinals in (("sampled", np.unique(reference.evaluation)), ("between_sampled", reference.between())):
+        errors = []
+        valid = 0
+        considered = 0
+        for origins, directions, forward, distances in reference.views(ordinals):
+            valid += int((distances > 0).sum())
+            considered += 1
             hits, ids, _ = intersector.intersects_location(origins, directions, multiple_hits=False)
-            depths = (hits - origins[ids]) @ orientation[:, 2]
+            depths = (hits - origins[ids]) @ forward
             keep = distances[ids] > 0
             errors.append(abs(depths[keep] - distances[ids[keep]]))
         error = np.concatenate(errors) if errors else np.empty(0)
@@ -129,7 +148,7 @@ def score(glb, dataset, frames, evaluation_frames=None, learned=False, catalog=F
         report["inferred_outlines_only"] = True
     if catalog:
         report["includes_generated_catalog_shapes"] = True
-    return {"surface_triangles": len(mesh.faces), "registered_cameras": len(cameras), "camera_center_rmse_m": float(np.sqrt(np.mean(np.sum((alignment * centers - gt) ** 2, axis=1)))), **report}
+    return {"surface_triangles": len(mesh.faces), "registered_cameras": len(cameras), "camera_center_rmse_m": rmse, **report}
 
 
 if __name__ == "__main__":

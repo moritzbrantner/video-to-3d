@@ -6,7 +6,7 @@ import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
 
 type Mode = "mesh" | "splat" | "off";
 type Point = [number, number, number];
-type Region = { illustrative?: boolean; inferred_from_panel?: string; metric?: "silhouette" | "inset" | "box"; id: string; label: string; layer: "shell" | "object"; held_iou?: number; held_frame?: number };
+type Region = { illustrative?: boolean; clearance?: { cleared: number; checked: number }; inferred_from_panel?: string; metric?: "silhouette" | "inset" | "box"; id: string; label: string; layer: "shell" | "object"; held_iou?: number; held_frame?: number };
 type Panel = {
   other_track: string;
   other_frame: number;
@@ -261,6 +261,10 @@ async function start() {
     if (id === "environment") {
       for (const wall of regions) {
         if (wall.illustrative) desc.textContent += " · " + wall.id + " is illustrative";
+        if (wall.clearance) {
+          const { cleared, checked } = wall.clearance;
+          desc.textContent += " · Moved outward to clear " + cleared + " of " + checked + " reserved landmarks";
+        }
         if (wall.inferred_from_panel) desc.textContent += " · " + wall.id + " inferred from " + wall.inferred_from_panel;
       }
     }

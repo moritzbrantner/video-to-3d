@@ -79,6 +79,7 @@ function check(o: Assembly) {
 const plan = roomPlan(recipe.objects);
 if (plan) await writeFile(join(delivery, "plan.svg"), plan);
 const legend = [
+  recipe.objects.some((o: {clearance?: unknown}) => o.clearance) ? "Blue dashes mark walls moved outward to preserve camera sightlines. Their distances remain uncertain." : "",
   "Shading shows approximate object bounds, including overlap between layers.",
   recipe.objects.some((o: {return_landmarks?: number}) => o.return_landmarks) ? "Orange marks inferred wall returns." : "",
   recipe.objects.some((o: {illustrative?: boolean}) => o.illustrative) ? "Dashed walls are illustrative." : "",
