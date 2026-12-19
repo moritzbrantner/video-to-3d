@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Room review</title>
+<style>
+*{box-sizing:border-box}body{margin:0;color:#e8e8e4;background:#171b20;font:14px/1.45 system-ui,sans-serif}
+main{display:grid;grid-template-columns:1fr 315px;height:100dvh}
+#stage{min-width:0;min-height:0;position:relative;background:#272b31}canvas{display:block;width:100%;height:100%;touch-action:none}
+aside{overflow:auto;padding:20px;box-shadow:-1px 0 #ffffff17}
+h1{font-size:23px;margin:0 0 16px;font-weight:600;letter-spacing:-.6px}
+h2{font-size:11px;color:#99aaa8;letter-spacing:1.55px;font-weight:600;text-transform:uppercase;margin:21px 0 8px}
+p{font-size:12px;color:#b1b8c0;margin:10px 0}
+button,select{font:inherit;color:inherit;background:#262c32;border:1px solid #ffffff24;border-radius:7px;cursor:pointer;min-height:35px;padding:5px 9px}
+button:hover,select:hover{background:#374048}button:focus-visible,select:focus-visible{outline:2px solid #9af4c9}
+button[aria-pressed=true]{color:#102c23;background:#a5e8ca}button:disabled{opacity:.42;cursor:default}
+nav{display:flex;gap:4px}nav button{flex:1;font-size:13px}
+#items>div{display:grid;grid-template-columns:1fr 76px;gap:4px;padding:3px 0}
+#items button{text-align:left;font-size:13px;border-color:transparent;background:transparent;padding-left:4px}
+#items button:hover{background:#2c3137}#items button[aria-pressed=true]{color:#9df2c9;background:#223c35}
+select{font-size:12px;width:100%;padding:4px}#items small{display:block;color:#a6acb4;font-size:11px}
+#hint{position:absolute;bottom:15px;left:15px;max-width:90%;font-size:12px;padding:7px 11px;background:#11171ad9;border-radius:6px;pointer-events:none}
+#view{font-size:14px}#reset{flex:none}
+@media(max-width:780px){main{grid-template-columns:1fr;grid-template-rows:55dvh 1fr}aside{padding:14px 18px}h1{font-size:18px;margin-bottom:8px}h2{margin-top:13px}}
+</style>
+<main><section id="stage" aria-label="Interactive reconstruction"><div id="hint" role="status">Opening the local scene…</div></section>
+<aside>
+<h1 id="title">Room review</h1>
+<nav id="presets" aria-label="Display"><button data-mode="splat">Capture</button><button data-mode="mesh">Furnished</button><button data-mode="off">Empty</button></nav>
+<h2>Viewpoint</h2><nav><select aria-label="Camera" id="view"></select><button id="reset">Reset</button></nav>
+<p>Drag to orbit · Scroll to zoom · Right-drag to pan</p>
+<h2>Layers</h2>
+<p>Select a name to isolate it. Select it again to return. Change a layer without moving the camera.</p>
+<div id="items"></div>
+<h2>Evidence</h2><p id="status"></p><p id="notes"></p><p id="source"></p>
+</aside></main>
