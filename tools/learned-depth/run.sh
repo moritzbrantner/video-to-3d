@@ -19,7 +19,13 @@ if [ ! -x "$binary" ]; then
   echo 'Build the native CLI with cargo build --release -p video-to-3d-cli first.' >&2
   exit 1
 fi
-if [ "$profile" = da3-base ]; then
+if [ "$profile" = dvlt ]; then
+  export PYTHONPATH="$cache/dvlt-d9f1c0c4${PYTHONPATH:+:$PYTHONPATH}"
+  if [ ! -d "$cache/dvlt-d9f1c0c4/dvlt" ]; then
+    echo "Déjà View needs tools/learned-depth/setup-dvlt.sh." >&2
+    exit 1
+  fi
+elif [ "$profile" = da3-base ]; then
   export PYTHONPATH="$cache/da3-3d835ec1${PYTHONPATH:+:$PYTHONPATH}"
   if [ ! -d "$cache/da3-3d835ec1/depth_anything_3" ]; then
     echo 'Depth Anything 3 Base needs tools/learned-depth/setup-da3.sh.' >&2

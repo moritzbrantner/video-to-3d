@@ -83,6 +83,30 @@ class LearnedGridTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 grids.sampled_grids([record], [], 2)
 
+    def test_dvlt_uses_unit_rgb_and_the_same_source_checks(self):
+        import hashlib
+        from unittest.mock import patch
+        try:
+            import torch
+            from PIL import Image
+        except ImportError:
+            self.skipTest("torch and Pillow are available in the local inference environment")
+        spec = importlib.util.spec_from_file_location("infer", Path(grids.__file__).with_name("infer.py"))
+        infer = importlib.util.module_from_spec(spec)
+        with patch.dict("sys.modules", grids=grids):
+            spec.loader.exec_module(infer)
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "0.rgba"
+            pixels = Image.new("RGBA", (2, 2), (255, 0, 51, 255)).tobytes()
+            path.write_bytes(pixels)
+            frame = dict(width=2, height=2, pixels=path.name,
+                         content_hash="sha256:" + hashlib.sha256(pixels).hexdigest())
+            image = infer.load_images(path.parent / "frames.json", [frame], (2, 2), normalize=False)
+            self.assertTrue(torch.allclose(image[0, :, 0, 0], torch.tensor([1., 0., .2])))
+            path.write_bytes(b"edited")
+            with self.assertRaisesRegex(ValueError, "pixels changed"):
+                infer.load_images(path.parent / "frames.json", [frame], (2, 2), normalize=False)
+
     def test_int8_preserves_zero_rows_and_per_output_scale(self):
         from unittest.mock import patch
         try:

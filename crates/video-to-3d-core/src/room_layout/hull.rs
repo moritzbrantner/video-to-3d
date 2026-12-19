@@ -16,10 +16,10 @@ mod planar;
 mod prism;
 mod span;
 mod sweep;
-type Mesh = (Vec<[f64; 3]>, Vec<[u32; 3]>);
-pub(super) use atlas::tile_uv;
+pub(super) type Mesh = (Vec<[f64; 3]>, Vec<[u32; 3]>);
+pub(super) use atlas::{separate, tile_uv};
 pub(super) use planar::Solid;
-pub(super) use sweep::attach;
+pub(super) use sweep::{attach, tube};
 #[cfg(test)]
 mod tests;
 use crate::{

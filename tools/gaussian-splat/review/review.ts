@@ -24,6 +24,7 @@ type Diagnostic = {
   inferred_finish?: boolean;
   uprights?: { check_frame: number }[];
   outline?: { sides: number | null; box_fit: number; box_check: number };
+  relief?: { parallax_fit?: { held_gain: number } | null; fit_frames: number[]; held_support: number; held_frame: number }[];
   axial?: boolean;
   swept?: boolean;
   attached?: boolean;
@@ -109,6 +110,23 @@ async function start() {
     } else {
       objects.set(spec.id, mesh);
     }
+  }
+  const details: THREE.Object3D[] = [];
+  for (const mesh of objects.values()) {
+    mesh.traverse(child => {
+      if (child.userData.component === "relief") details.push(child);
+    });
+  }
+  if (details.length) {
+    const label = document.createElement("label");
+    const toggle = document.createElement("input");
+    toggle.type = "checkbox";
+    toggle.checked = true;
+    toggle.onchange = () => {
+      for (const detail of details) detail.visible = toggle.checked;
+    };
+    label.append(toggle, " Show inferred raised details (" + details.length + ")");
+    el("presets").after(label);
   }
   objects.set("environment", shell);
   const spark = new SparkRenderer({ renderer });
@@ -262,6 +280,15 @@ async function start() {
           : info?.depth_fit?.slab ? " · Inferred rectangular top and thickness"
           : info?.supported ? "" : info?.axial ? " · Rotation inferred from upright outlines"
           : info?.swept ? " · Round section inferred along a curved outline" : " · Carved from masks";
+        if (info?.relief?.length) {
+          const parts = info.relief;
+          const min = Math.min(...parts.map(p => p.fit_frames.length));
+          const support = Math.min(...parts.map(p => p.held_support));
+          const fitted = parts.filter(p => p.parallax_fit).length;
+          desc.textContent += " · " + parts.length + " raised details · " + fitted +
+            " profiles fit from parallax · " + (parts.length - fitted) + " depths inferred from proportions · At least " + min +
+            " fitting views each · " + Math.round(100 * support) + "% minimum line support on frame " + parts[0].held_frame;
+        }
         if (info?.outline) {
           desc.textContent += " · Before outline refinement " + (100 * info.outline.box_check).toFixed(1) +
             "% overlap on the same frame";

@@ -19,7 +19,7 @@ def projected_image(mesh, tree, atlas):
     return node
 
 
-def sampled(w, vertices, faces, colors, smooth=False, atlas=None, backing=None, uprights=()):
+def sampled(w, vertices, faces, colors, smooth=False, atlas=None, backing=None, uprights=(), relief=()):
     mesh = bpy.data.meshes.new('Sampled surface')
     mesh.from_pydata(vertices, [], faces)
     mesh.update()
@@ -41,6 +41,30 @@ def sampled(w, vertices, faces, colors, smooth=False, atlas=None, backing=None, 
     obj = bpy.data.objects.new('Sampled shape', mesh)
     obj.parent = w.root
     bpy.context.scene.collection.objects.link(obj)
+    for index, part in enumerate(relief):
+        detail = sampled(w, part['vertices'], part['faces'], part['colors'], smooth=True)
+        detail.name = f'{w.root.name} raised detail {index + 1}'
+        detail['component'] = 'relief'
+        detail['detail_index'] = index
+        detail['geometry_origin'] = part['origin']
+        detail['held_frame'] = part['held_frame']
+        detail['fit_frames'] = part['fit_frames']
+        detail['held_support'] = part['held_support']
+        detail['depth_inferred'] = True
+        detail['profile'] = part['profile']
+        detail['centerline_rise'] = part['rise']
+        detail['contact_span'] = part['contact_span']
+        detail['section_radius'] = part['radius']
+        fit = part.get('parallax_fit')
+        detail['profile_method'] = 'parallax' if fit else 'proportions'
+        if fit:
+            detail['profile_frames'] = fit['frames']
+            detail['contrast_gain'] = fit['gain']
+            detail['held_contrast_gain'] = fit['held_gain']
+            detail['cross_shift_cells'] = fit['cross_shift_cells']
+        shader = detail.data.materials[0].node_tree.nodes['Principled BSDF']
+        shader.inputs['Roughness'].default_value = .29
+        shader.inputs['Metallic'].default_value = .45
     for part in uprights:
         upright = sampled(w, part['vertices'], part['faces'], part['colors'])
         upright.name = 'Inferred upright'
