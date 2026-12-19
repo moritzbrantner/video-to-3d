@@ -1,3 +1,4 @@
+import { sourceCameraView } from "./sourceView";
 import { reconstructFrames, type ReconstructionResult, type SampledFrame } from "./reconstruction";
 
 export const localStudio = () => document.querySelector('meta[name="video-to-3d-local-studio"]') !== null &&
@@ -20,6 +21,28 @@ async function post(path: string, body: BodyInit) {
   return response;
 }
 
+/** Preserve every observed export. Only request a separate estimate for weak coverage. */
+export function needsLearnedSurface(sampled: number, registered: number, meshReferences: number, coverage = 1) {
+  return sampled >= 3 && (registered * 3 < sampled || meshReferences < 2 || coverage < 2 / 3);
+}
+
+export async function estimateStudioSurface(frames: SampledFrame[], inventory?: string, registration?: string) {
+  const form = sampledFramesForm(frames);
+  if (registration) { form.append("registration", new Blob([registration], { type: "application/json" })); }
+  if (inventory) { form.append("inventory", new Blob([inventory], { type: "application/json" })); }
+  const response = await post("/local/learned-surface", form);
+  const summary = response.headers.get("X-Video-To-3D-Learned-Report");
+  const preview = JSON.parse(response.headers.get("X-Video-To-3D-Preview") ?? "null");
+  const camera = preview?.camera;
+  if (!summary || camera?.authority !== "provider_estimated" || !frames[camera.frame_index] ||
+      !Number.isFinite(preview.depth) || preview.depth <= 0 ||
+      !Number.isFinite(preview.focal_pixels) || preview.focal_pixels <= 0) {
+    throw new Error("Missing learned camera or surface diagnostics.");
+  }
+  const view = sourceCameraView(camera, preview.depth, frames[camera.frame_index].height, preview.focal_pixels);
+  return { blob: await response.blob(), summary, view };
+}
+
 export async function reconstructStudioFrames(
   frames: SampledFrame[],
   onStatus: (message: string) => void,
@@ -30,15 +53,24 @@ export async function reconstructStudioFrames(
   onStatus("Registering cameras with local COLMAP…");
   let result: ReconstructionResult;
   let registration: string | null;
+  let calibration: string;
   let incrementalViews: number | undefined;
+  let removedViews = 0;
   try {
     const response = await post("/local/register-cameras", sampledFramesForm(frames));
     registration = response.headers.get("X-Video-To-3D-Registration");
-    const evidence: unknown = await response.json();
+    calibration = await response.text();
+    const evidence: unknown = JSON.parse(calibration);
     result = await reconstructFrames(frames, evidence);
     if (!result.sparse_camera_provider) { throw new Error("Missing validated sparse camera provenance"); }
     if (evidence && typeof evidence === "object" && "registration_diagnostics" in evidence) {
       const diagnostics = evidence.registration_diagnostics;
+      if (diagnostics && typeof diagnostics === "object" && "removed_unsupported_frames" in diagnostics) {
+        const removed = diagnostics.removed_unsupported_frames;
+        if (typeof removed === "number" && Number.isSafeInteger(removed) && removed > 0) {
+          removedViews = removed;
+        }
+      }
       if (diagnostics && typeof diagnostics === "object" &&
           "mapper" in diagnostics && diagnostics.mapper === "global" &&
           "incremental_registered_frames" in diagnostics) {
@@ -55,9 +87,12 @@ export async function reconstructStudioFrames(
     return { result: await reconstructFrames(frames), nativeSurface: null };
   }
   const acceptedViews = result.accepted_camera_evidence.length;
-  const status = incrementalViews === undefined
+  let status = incrementalViews === undefined
     ? `Local COLMAP registered ${acceptedViews} of ${frames.length} cameras.`
     : `Global COLMAP registration increased coverage from ${incrementalViews} to ${acceptedViews} of ${frames.length} cameras.`;
+  if (removedViews) {
+    status += ` Excluded ${removedViews} cameras with too few unambiguous landmarks.`;
+  }
   if (registration) {
     onRegistered(result);
     try {
@@ -68,20 +103,27 @@ export async function reconstructStudioFrames(
       if (!Number.isSafeInteger(denseTriangles) || denseTriangles <= 0) {
         throw new Error("COLMAP did not report a validated dense surface.");
       }
-      if (denseTriangles < result.mesh_triangles.length) {
-        throw new Error(`COLMAP recovered ${denseTriangles} triangles. Rust recovered ${result.mesh_triangles.length} triangles from the same registered cameras.`);
+      // Deduplication can remove most overlapping faces without reducing scene coverage.
+      const verified = Number(response.headers.get("X-Video-To-3D-Dense-Verified-Triangles") ?? denseTriangles);
+      if (!Number.isSafeInteger(verified) || verified < result.mesh_triangles.length) {
+        throw new Error(`COLMAP verified ${verified} triangles before merging views. Rust recovered ${result.mesh_triangles.length} triangles from the same registered cameras.`);
       }
       const nativeSurface = await response.blob();
       const report = response.headers.get("X-Video-To-3D-Dense-Report");
       onStatus(status + " COLMAP dense geometry passed Rust validation." + (report ? " " + report : ""));
-      return { result, nativeSurface };
+      const referenceViews = Number(response.headers.get("X-Video-To-3D-Dense-References"));
+      if (!Number.isSafeInteger(referenceViews) || referenceViews < 1) {
+        throw new Error("Missing COLMAP surface reference count.");
+      }
+      const coverage = Number(response.headers.get("X-Video-To-3D-Dense-Coverage") ?? 1);
+      return { result, nativeSurface, referenceViews, coverage, calibration };
     } catch (cause) {
       onStatus(status + " Using Rust surfaces. " + (cause instanceof Error ? cause.message : String(cause)));
-      return { result, nativeSurface: null };
+      return { result, nativeSurface: null, calibration };
     }
   }
   onStatus(status);
-  return { result, nativeSurface: null };
+  return { result, nativeSurface: null, calibration };
 }
 
 /** Only the loopback Studio host advertises the on-device inference service. */

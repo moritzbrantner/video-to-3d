@@ -147,7 +147,7 @@ pub(super) fn estimate_depth_points(
 }
 
 pub(super) fn estimate_depth_points_with_control(
-    frames: &[FrameInput],
+    frames: &[impl std::borrow::Borrow<FrameInput>],
     cameras: &[RegisteredCamera],
     sparse_points: &[Vector3<f64>],
     focal: f64,
@@ -166,8 +166,8 @@ pub(super) fn estimate_depth_points_with_control(
         ));
     }
 
-    let width = frames[0].width;
-    let height = frames[0].height;
+    let width = frames[0].borrow().width;
+    let height = frames[0].borrow().height;
     if width < 16 || height < 16 {
         return DenseAnalysis::skipped("sampled frames are too small for coarse depth estimation");
     }
@@ -202,7 +202,7 @@ pub(super) fn estimate_depth_points_with_control(
     let search_max_depth = (upper * 1.25).max(search_min_depth * 1.2);
     let median_depth = quantile(&visible_depths, 0.50);
 
-    let Some(reference_frame) = frames.get(reference.frame_index) else {
+    let Some(reference_frame) = frames.get(reference.frame_index).map(std::borrow::Borrow::borrow) else {
         return DenseAnalysis::skipped("the selected reference camera has no sampled frame");
     };
 
@@ -210,7 +210,7 @@ pub(super) fn estimate_depth_points_with_control(
         .iter()
         .filter(|camera| camera.frame_index != reference.frame_index)
         .filter_map(|camera| {
-            let frame = frames.get(camera.frame_index)?;
+            let frame = frames.get(camera.frame_index)?.borrow();
             let baseline = (camera.camera_center() - reference.camera_center()).norm();
             if baseline < median_depth * 0.005
                 || !projects_reference_center(reference, camera, median_depth, width, height, focal)

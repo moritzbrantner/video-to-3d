@@ -8,7 +8,7 @@ from tracks import choose_exportable_seed, unambiguous_tracks
 
 
 def remove_unsupported_frames(model):
-    # A rotation estimate alone may register a GLOMAP camera without enough
+    # A mapper can register a camera without enough
     # unique landmarks to constrain translation. Deregistration also removes
     # its observations, so check again if another track lost its second view.
     changed = False
@@ -21,6 +21,25 @@ def remove_unsupported_frames(model):
         for frame_id in weak:
             model.deregister_frame(frame_id)
         changed = True
+
+
+def supported_component(models, *, global_mapper):
+    """Rank the actual exportable cameras after weak tracks have been removed."""
+    candidates = []
+    for key, model in models.items():
+        before = model.num_reg_images()
+        remove_unsupported_frames(model)
+        if model.num_reg_images() >= 3:
+            candidates.append((key, model, before - model.num_reg_images()))
+    candidates.sort(key=lambda item: (-item[1].num_reg_images(), -item[1].num_points3D(), item[0]))
+    for key, model, removed in candidates:
+        registered = sorted((model.images[i] for i in model.reg_image_ids()), key=lambda image: image.name)
+        try:
+            seed = choose_exportable_seed(model, registered, check_global_parallax=global_mapper)
+        except ValueError:
+            continue
+        return key, model, removed, registered, seed
+    raise ValueError("no component has three supported cameras and an unambiguous triangulated seed")
 
 
 def recover_globally(database, images, destination, initial):

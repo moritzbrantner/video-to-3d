@@ -55,8 +55,12 @@ pub(crate) fn reconstruct_sparse_with_control(
     {
         return Ok(best);
     }
-    let mut retry =
-        reconstruct_once_with_control(request, FeatureSpacing::RecoverScarceCorners, control)?;
+    let mut retry = reconstruct_once_with_control(
+        request,
+        request.options,
+        FeatureSpacing::RecoverScarceCorners,
+        control,
+    )?;
     let scope = best.track_scope.primary;
     if retry.calibrated_pair.is_some()
         && reconstruction_score(&retry, scope) > reconstruction_score(&best, scope)
@@ -75,7 +79,12 @@ fn solve_with_registration_recovery(
     control: &mut ReconstructionControl<'_>,
 ) -> Result<SparseReconstruction, String> {
     control.check()?;
-    let initial = reconstruct_once_with_control(request, FeatureSpacing::Requested, control)?;
+    let initial = reconstruct_once_with_control(
+        request,
+        request.options,
+        FeatureSpacing::Requested,
+        control,
+    )?;
     if !needs_registration_recovery(request, &initial) {
         return Ok(initial);
     }
@@ -93,47 +102,48 @@ fn solve_with_registration_recovery(
     let mut selected_recovery = None;
 
     if retry_radius > request.options.match_radius {
-        let mut pan_request = request.clone();
-        pan_request.options.match_radius = retry_radius;
-        pan_request.options.ratio_threshold = pan_request
-            .options
+        let mut pan_options = request.options;
+        pan_options.match_radius = retry_radius;
+        pan_options.ratio_threshold = pan_options
             .ratio_threshold
             .min(PAN_RECOVERY_RATIO_THRESHOLD);
-        let pan_retry =
-            reconstruct_once_with_control(&pan_request, FeatureSpacing::Requested, control)?;
+        let pan_retry = reconstruct_once_with_control(
+            request,
+            pan_options,
+            FeatureSpacing::Requested,
+            control,
+        )?;
         if score(&pan_retry) > score(&best) {
             best = pan_retry;
             selected_recovery = Some("bounded displacement-informed match-radius recovery");
         }
     }
 
-    let registration_request = needs_registration_recovery(request, &best).then(|| {
-        let mut registration_request = request.clone();
-        registration_request.options.match_radius = retry_radius;
-        registration_request.options.max_features = registration_request
-            .options
+    let registration_options = needs_registration_recovery(request, &best).then(|| {
+        let mut registration_options = request.options;
+        registration_options.match_radius = retry_radius;
+        registration_options.max_features = registration_options
             .max_features
             .max(REGISTRATION_RECOVERY_MAX_FEATURES);
-        registration_request.options.min_feature_distance = registration_request
-            .options
+        registration_options.min_feature_distance = registration_options
             .min_feature_distance
             .min(REGISTRATION_RECOVERY_MIN_FEATURE_DISTANCE);
-        registration_request.options.ratio_threshold = registration_request
-            .options
+        registration_options.ratio_threshold = registration_options
             .ratio_threshold
             .min(REGISTRATION_RECOVERY_RATIO_THRESHOLD);
-        registration_request
+        registration_options
     });
 
     // A request already at the recovery settings would rerun the same deterministic solve.
-    if let Some(registration_request) = registration_request.filter(|retry| {
-        let (a, b) = (&retry.options, &request.options);
+    if let Some(registration_options) = registration_options.filter(|retry| {
+        let (a, b) = (retry, &request.options);
         (a.match_radius, a.max_features, a.min_feature_distance)
             != (b.match_radius, b.max_features, b.min_feature_distance)
             || a.ratio_threshold != b.ratio_threshold
     }) {
         let registration_retry = reconstruct_once_with_control(
-            &registration_request,
+            request,
+            registration_options,
             FeatureSpacing::Requested,
             control,
         )?;

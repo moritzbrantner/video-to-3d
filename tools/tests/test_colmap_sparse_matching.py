@@ -115,6 +115,31 @@ class PartialGlobalRecoveryTests(unittest.TestCase):
         self.assertTrue(recovery.remove_unsupported_frames(model))
         self.assertEqual(model.reg_image_ids(), [0, 1])
 
+    def test_selects_by_surviving_support_and_skips_a_component_without_a_seed(self):
+        recovery, _ = self.load_recovery()
+
+        def component(count):
+            model = MagicMock()
+            model.images = {i: SimpleNamespace(name=str(i)) for i in range(count)}
+            model.reg_image_ids.side_effect = lambda: list(model.images)
+            model.num_reg_images.side_effect = lambda: len(model.images)
+            model.num_points3D.return_value = 40
+            return model
+
+        models = {0: component(8), 1: component(6), 2: component(5)}
+
+        def prune(model):
+            while len(model.images) > (3 if model is models[0] else 5 if model is models[1] else 4):
+                model.images.popitem()
+
+        with patch.object(recovery, "remove_unsupported_frames", side_effect=prune), patch.object(
+            recovery, "choose_exportable_seed", side_effect=[ValueError("weak pair"), "accepted"]
+        ) as choose:
+            key, model, removed, registered, seed = recovery.supported_component(models, global_mapper=False)
+        self.assertEqual((key, removed, len(registered), seed), (2, 1, 4, "accepted"))
+        self.assertIs(model, models[2])
+        self.assertEqual([call.args[0] for call in choose.call_args_list], [models[1], models[2]])
+
     def test_calibrated_retry_keeps_only_an_expanded_supported_component(self):
         recovery, api = self.load_recovery()
 

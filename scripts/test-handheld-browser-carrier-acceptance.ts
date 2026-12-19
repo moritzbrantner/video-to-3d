@@ -55,27 +55,29 @@ try {
   await page.goto(`http://127.0.0.1:${server.port}`);
   for (const item of expectations.cases) {
     try {
-      const observed = await page.evaluate(async (id: string) => {
+      const observed = await page.evaluate(async ({ id, plan }) => {
         const { sampleVideoWithInfo } = await import("/video.js");
         const response = await fetch(`/${id}`);
         if (!response.ok) {
           throw new Error(`actual carrier response ${response.status}`);
         }
         const bytes = await response.blob();
-        const result = await sampleVideoWithInfo(new File([bytes], id));
+        const result = await sampleVideoWithInfo(new File([bytes], id), plan);
         return { info: result.info, frames: result.frames.map((frame: { width: number; height: number; rgba: Uint8Array; time: number; presentedTime: number; presentedTimeDecoded: boolean }) => ({
           width: frame.width, height: frame.height,
           nonempty: frame.rgba.some((value) => value !== 0),
           time: frame.time, presentedTime: frame.presentedTime,
           presentedTimeDecoded: frame.presentedTimeDecoded,
         })) };
-      }, item.id);
+      }, { id: item.id, plan: item.preparation.plan });
       const wantedDuration = item.preparation.trim.end_seconds - item.preparation.trim.start_seconds;
       assert(Math.abs(observed.info.duration - wantedDuration) <= 1 / 30, "browser carrier duration differs from approved interval");
       assert.equal(observed.info.displayWidth, 640);
       assert.equal(observed.info.displayHeight, 480);
-      assert.equal(observed.frames.length, 18);
-      for (const frame of observed.frames) {
+      const plan = item.preparation.plan;
+      assert.equal(observed.frames.length, plan.sampleCount);
+      for (const [index, frame] of observed.frames.entries()) {
+        assert(Math.abs(frame.time - plan.times[index]) <= 1 / 30, "requested time differs from approved plan");
         assert.equal(frame.width, 360);
         assert.equal(frame.height, 270);
         assert(frame.nonempty, "actual browser canvas frame has no decoded pixels");

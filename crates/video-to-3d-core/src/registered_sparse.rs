@@ -106,6 +106,13 @@ impl RegisteredSparseInput {
         self,
         request: &ReconstructionRequest,
     ) -> Result<SparseReconstruction, String> {
+        self.sparse_with_support(request).map(|(sparse, _)| sparse)
+    }
+
+    pub(crate) fn sparse_with_support(
+        self,
+        request: &ReconstructionRequest,
+    ) -> Result<(SparseReconstruction, Vec<SurfaceEvidenceRegion>), String> {
         self.validate_frames(request)?;
         let mut lookup = BTreeMap::new();
         let mut poses = Vec::new();
@@ -397,34 +404,38 @@ impl RegisteredSparseInput {
             .map(|p| [p.x, p.y, p.z].map(f64::from))
             .collect();
         let dense_cameras: Vec<_> = poses.iter().map(StageCamera::from).collect();
-        Ok(SparseReconstruction {
-            options: request.options,
-            image_width: self.width,
-            image_height: self.height,
-            focal_length_pixels: self.focal_pixels as f32,
-            cameras,
-            points,
-            pairs: vec![],
-            calibrated_pair: Some(seed),
-            multi_view,
-            revisits: Default::default(),
-            registered_views,
-            seed_candidates: vec![seed_candidate],
-            bootstrap: BootstrapDiagnosis {
-                decisive_gate: None,
-                decisive_pair: None,
-                escalation: None,
-                rejections: vec![],
-                summary: diagnostic.clone(),
+        let support = evidence.regions;
+        Ok((
+            SparseReconstruction {
+                options: request.options,
+                image_width: self.width,
+                image_height: self.height,
+                focal_length_pixels: self.focal_pixels as f32,
+                cameras,
+                points,
+                pairs: vec![],
+                calibrated_pair: Some(seed),
+                multi_view,
+                revisits: Default::default(),
+                registered_views,
+                seed_candidates: vec![seed_candidate],
+                bootstrap: BootstrapDiagnosis {
+                    decisive_gate: None,
+                    decisive_pair: None,
+                    escalation: None,
+                    rejections: vec![],
+                    summary: diagnostic.clone(),
+                },
+                final_cameras: dense_cameras.clone(),
+                dense_cameras,
+                dense_sparse_points,
+                track_scope: Default::default(),
+                expanded_views: 0,
+                warnings_before_dense: vec![diagnostic],
+                warnings_after_mesh: vec![],
             },
-            final_cameras: dense_cameras.clone(),
-            dense_cameras,
-            dense_sparse_points,
-            track_scope: Default::default(),
-            expanded_views: 0,
-            warnings_before_dense: vec![diagnostic],
-            warnings_after_mesh: vec![],
-        })
+            support,
+        ))
     }
 }
 
@@ -506,6 +517,62 @@ mod tests {
                 landmarks,
             },
         )
+    }
+
+    #[test]
+    fn overlapping_stereo_views_export_one_connected_textured_plane() {
+        let (request, input) = fixture();
+        let maps: Vec<_> = (0..3)
+            .map(|frame| {
+                serde_json::json!({
+                    "frame":frame, "sources":[(frame+1)%3, (frame+2)%3],
+                    "depth":vec![5.0;30*23]
+                })
+            })
+            .collect();
+        let grids = serde_json::from_value(serde_json::json!({
+            "version":1,"stride":4,"maps":maps
+        }))
+        .unwrap();
+        let (_, report) = crate::colmap_surface::export(&request, input, grids, None).unwrap();
+        assert_eq!(report.diagnostics.topology.islands, 1);
+        assert!(report.diagnostics.fusion.fused_pairs > 0);
+        assert!(report.diagnostics.fusion.removed_duplicate_triangles > 0);
+        assert_eq!(report.diagnostics.fusion.recovered_samples, 0);
+        assert!(report.textured_triangles > 0);
+        assert_eq!(
+            report.diagnostics.topology.largest_island_triangles,
+            report.triangles
+        );
+    }
+
+    #[test]
+    fn photometric_depth_needs_two_distinct_corroborating_sources() {
+        let run = |sources: &[usize], other_depth: f32, length: usize| {
+            let (request, input) = fixture();
+            let maps: Vec<_> = (0..3)
+                .map(|frame| {
+                    serde_json::json!({
+                        "frame":frame, "sources":if frame==0 {sources} else {&[]},
+                        "depth":vec![0.0;30*23],
+                        "photometric":vec![if frame==2 {other_depth} else {5.};length]
+                    })
+                })
+                .collect();
+            let grids = serde_json::from_value(serde_json::json!({
+                "version":1,"stride":4,"maps":maps
+            }))
+            .unwrap();
+            crate::colmap_surface::export(&request, input, grids, None)
+        };
+        let (_, report) = run(&[1, 2], 5., 30 * 23).unwrap();
+        assert!(report.diagnostics.fusion.recovered_samples > 0);
+        assert!(report.diagnostics.fusion.rejected_single_source > 0);
+        assert!(run(&[1], 5., 30 * 23).is_err());
+        assert!(run(&[1, 1], 5., 30 * 23).is_err());
+        assert!(run(&[1, 2], 8., 30 * 23).is_err());
+        assert!(run(&[1, 2], 5., 30 * 23 - 1).is_err());
+        assert!(run(&[1, 2], -1., 30 * 23).is_err());
     }
 
     #[test]

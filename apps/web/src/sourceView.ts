@@ -32,9 +32,14 @@ export function sceneCameraView(result: ViewSource, frames: {height: number}[], 
   if (!depths.length) { return undefined; }
   // An orbit around a point on the reference camera's optical axis starts at the
   // filmer's viewpoint, even when distant reconstruction outliers expand the bounds.
-  const radius = depths[Math.floor(depths.length / 2)];
+  return sourceCameraView(camera, depths[Math.floor(depths.length / 2)], frames[camera.frame_index].height,
+    result.calibrated_pair.focal_pixels);
+}
+
+export function sourceCameraView(camera: EvidenceCamera, radius: number, height: number, focal: number): CameraView {
+  const r = camera.rotation, t = camera.translation;
   const forward = direction(camera, 0, 0);
   const center = [0,1,2].map(k => (k === 0 ? -1 : 1) * (r[k] * t[0] + r[k+3] * t[1] + r[k+6] * t[2]));
   return { orbit: orbit(forward, `${radius}m`), target: center.map((c,k) => `${c + radius * forward[k]}m`).join(" "),
-    fov: `${2 * Math.atan(frames[camera.frame_index].height / (2 * result.calibrated_pair.focal_pixels))}rad` };
+    fov: `${2 * Math.atan(height / (2 * focal))}rad` };
 }

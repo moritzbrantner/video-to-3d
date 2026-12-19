@@ -59,6 +59,20 @@ function nextPresentedMediaTime(video: FrameCallbackVideo): Promise<number | nul
   });
 }
 
+/** Read the decoded frame directly when a paused seek does not trigger a compositor callback. */
+function decodedFrameTime(video: HTMLVideoElement): number | null {
+  if (typeof VideoFrame === "undefined") return null;
+  try {
+    const frame = new VideoFrame(video);
+    const timestamp = frame.timestamp;
+    frame.close();
+    return Number.isFinite(timestamp) ? timestamp / 1_000_000 : null;
+  } catch {
+    // Older implementations can expose VideoFrame without supporting a video element source.
+    return null;
+  }
+}
+
 export async function sampleVideo(
   file: File,
   options: VideoSamplingOptions = {},
@@ -102,7 +116,7 @@ export async function sampleVideoWithInfo(
         const presented = nextPresentedMediaTime(video as FrameCallbackVideo);
         video.currentTime = time;
         await waitFor(video, "seeked");
-        decodedTime = await presented;
+        decodedTime = (await presented) ?? decodedFrameTime(video);
       }
 
       context.drawImage(video, 0, 0, plan.analysisWidth, plan.analysisHeight);

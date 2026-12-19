@@ -156,18 +156,14 @@ pub(crate) fn consolidate_surface_recording_with_control(
         };
         let evidence =
             ReconstructionEvidenceView::from_classic_parts_with_cancel(&parts, || control.check())?;
-        let (membership, count) =
-            evidence_support_membership(&evidence.regions, evidence.points.len());
-        let (frames, cameras) = support_group_references(&evidence, count);
-        let mut origins = vec![None; evidence.points.len()];
-        for region in &evidence.regions {
-            control.check()?;
-            let end = region.points.start.saturating_add(region.points.count);
-            if let Some(range) = origins.get_mut(region.points.start..end) {
-                range.fill(Some(region.origin));
-            }
-        }
-        (membership, count, frames, cameras, origins)
+        let groups = PatchGroups::from_evidence(&evidence, control)?;
+        (
+            groups.membership,
+            groups.frames.len(),
+            groups.frames,
+            groups.cameras,
+            groups.origins,
+        )
     };
     if support_group_count < 2 {
         return Ok(Vec::new());
@@ -226,6 +222,71 @@ pub(crate) fn consolidate_surface_recording_with_control(
     );
     warnings.push(merge.diagnostic(support_group_count));
     Ok(moved_indices)
+}
+
+pub(crate) struct PatchGroups {
+    membership: Vec<Option<usize>>,
+    frames: Vec<Option<usize>>,
+    cameras: Vec<Option<crate::surface_merge::ReferenceCamera>>,
+    origins: Vec<Option<crate::EvidenceOrigin>>,
+}
+
+impl PatchGroups {
+    pub(crate) fn from_evidence(
+        evidence: &ReconstructionEvidenceView<'_>,
+        control: &mut ReconstructionControl<'_>,
+    ) -> Result<Self, String> {
+        let (membership, count) =
+            evidence_support_membership(&evidence.regions, evidence.points.len());
+        let (frames, cameras) = support_group_references(evidence, count);
+        let mut origins = vec![None; evidence.points.len()];
+        for region in &evidence.regions {
+            control.check()?;
+            let start = region.points.start;
+            origins[start..start + region.points.count].fill(Some(region.origin));
+        }
+        Ok(Self {
+            membership,
+            frames,
+            cameras,
+            origins,
+        })
+    }
+
+    /// Keep reference-grid sites and point indices intact. Partial overlaps stay in the
+    /// mesh so every corner can still address a measured pixel and a semantic mask.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn merge_grid_patches(
+        self,
+        points: &mut [Point3],
+        triangles: &mut Vec<MeshTriangle>,
+        control: &mut ReconstructionControl<'_>,
+    ) -> Result<crate::surface_merge::MergeStats, String> {
+        if self.frames.len() < 2 {
+            return Ok(Default::default());
+        }
+        let outcome = fuse_mutually_supported_vertices_with_control(
+            points,
+            triangles,
+            &self.membership,
+            control,
+        );
+        control.check()?;
+        if outcome.pairs.is_empty() {
+            return Ok(Default::default());
+        }
+        let result = crate::surface_merge::merge_fused_patches_with_control(
+            points,
+            triangles,
+            &self.membership,
+            &outcome.pairs,
+            &self.cameras,
+            &self.origins,
+            control,
+        );
+        control.check()?;
+        Ok(result)
+    }
 }
 
 /// The mesh diagnostic was rendered before the merge: bring the aggregate and

@@ -1,4 +1,4 @@
-//! Attribute existing observed surface triangles to stationary, mask-supported identities.
+//! Attribute existing multi-view surface triangles to stationary, mask-supported identities.
 use crate::object_identity::{
     identify_objects, inside, project, FrameCamera, MotionClass, FRONT_DEPTH_BAND,
 };
@@ -128,9 +128,16 @@ pub fn partition_object_surfaces(
             principal_point: dimensions.map(|d| d as f64 / 2.),
         })
         .collect();
-    let observed = |index| {
+    let allowed_origin = match evidence.provider.class {
+        crate::ReconstructionProviderClass::GeometricMultiView => {
+            EvidenceOrigin::GeometricMultiView
+        }
+        crate::ReconstructionProviderClass::LearnedMultiView => EvidenceOrigin::LearnedMultiView,
+        crate::ReconstructionProviderClass::GenerativeCompletion => return Ok(partition),
+    };
+    let eligible_point = |index| {
         evidence.regions.iter().any(|r| {
-            r.origin == EvidenceOrigin::GeometricMultiView
+            r.origin == allowed_origin
                 && (r.points.start..r.points.start + r.points.count).contains(&index)
         })
     };
@@ -139,7 +146,7 @@ pub fn partition_object_surfaces(
         [p.x, p.y, p.z].map(f64::from)
     };
     let points: Vec<_> = (0..evidence.points.len())
-        .filter(|i| observed(*i))
+        .filter(|i| eligible_point(*i))
         .map(xyz)
         .collect();
     let identities = identify_objects(
@@ -206,7 +213,7 @@ pub fn partition_object_surfaces(
         partition.objects.push((obj.id.clone(), obj.label.clone()));
         for (index, face) in evidence.triangles.iter().enumerate() {
             let indices = [face.a, face.b, face.c];
-            if !indices.iter().all(|i| observed(*i)) {
+            if !indices.iter().all(|i| eligible_point(*i)) {
                 continue;
             }
             let corners = indices.map(xyz);

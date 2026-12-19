@@ -1556,6 +1556,7 @@ fn bake_parsed(
         &mesh.grid_sites,
         &shapes,
         None,
+        crate::surface_materials::GridAppearance::Observed,
         |frame| {
             keyframes
                 .load_pixels_with_cancel(root, frame, || cancel.is_canceled())

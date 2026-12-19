@@ -12,7 +12,8 @@
 //!   created, moved, repaired, or dropped.
 //! - A triangle is textured by the same-reference rule only when all three
 //!   vertices belong to observed geometry (geometric multi-view or revalidated
-//!   completion) of the same reference view, the reference image is
+//!   completion) or a pixel-verified learned grid in a separate learned export
+//!   of the same reference view, the reference image is
 //!   available, and the triangle has a non-degenerate footprint inside that
 //!   image.
 //! - A mixed-reference (seam) triangle with three observed vertices is
@@ -469,6 +470,7 @@ pub fn bake_surface_materials_with_seams(
         grid_sites,
         reference_images,
         seam_projection,
+        GridAppearance::Observed,
         || false,
     )
 }
@@ -484,7 +486,39 @@ pub(crate) fn bake_surface_materials_with_cancel(
     reference_images: &[ReferenceImage<'_>],
     is_canceled: impl FnMut() -> bool,
 ) -> Result<SurfaceMaterialBake, String> {
-    bake_with_cancel(evidence, grid_sites, reference_images, None, is_canceled)
+    bake_with_cancel(
+        evidence,
+        grid_sites,
+        reference_images,
+        None,
+        GridAppearance::Observed,
+        is_canceled,
+    )
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum GridAppearance {
+    Observed,
+    CrossViewVerified,
+}
+
+/// Only the depth-grid verifier can supply this path with learned grid sites.
+/// Texture provenance and camera authority remain those of the provider.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn bake_verified_grids(
+    evidence: &ReconstructionEvidenceView<'_>,
+    sites: &[DenseGridSite],
+    images: &[ReferenceImage<'_>],
+    projection: Option<SeamProjection>,
+) -> Result<SurfaceMaterialBake, String> {
+    bake_with_cancel(
+        evidence,
+        sites,
+        images,
+        projection,
+        GridAppearance::CrossViewVerified,
+        || false,
+    )
 }
 
 fn bake_with_cancel(
@@ -492,6 +526,7 @@ fn bake_with_cancel(
     grid_sites: &[DenseGridSite],
     reference_images: &[ReferenceImage<'_>],
     seam_projection: Option<SeamProjection>,
+    appearance: GridAppearance,
     is_canceled: impl FnMut() -> bool,
 ) -> Result<SurfaceMaterialBake, String> {
     let shapes: Vec<ReferenceShape> = reference_images
@@ -508,6 +543,7 @@ fn bake_with_cancel(
         grid_sites,
         &shapes,
         seam_projection,
+        appearance,
         |frame| {
             reference_images
                 .iter()
@@ -533,6 +569,7 @@ pub(crate) fn bake_incremental<'p>(
     grid_sites: &[DenseGridSite],
     shapes: &[ReferenceShape],
     seam_projection: Option<SeamProjection>,
+    appearance: GridAppearance,
     mut load: impl FnMut(usize) -> Result<Cow<'p, [u8]>, String>,
     mut is_canceled: impl FnMut() -> bool,
 ) -> Result<SurfaceMaterialBake, String> {
@@ -578,11 +615,12 @@ pub(crate) fn bake_incremental<'p>(
         if region_index % 64 == 0 {
             check_canceled()?;
         }
-        let observed = matches!(
+        let eligible = matches!(
             region.origin,
             EvidenceOrigin::GeometricMultiView | EvidenceOrigin::RevalidatedCompletion
-        );
-        let (true, Some(reference)) = (observed, region.reference_frame) else {
+        ) || (appearance == GridAppearance::CrossViewVerified
+            && region.origin == EvidenceOrigin::LearnedMultiView);
+        let (true, Some(reference)) = (eligible, region.reference_frame) else {
             continue;
         };
         let end = region.points.start + region.points.count;

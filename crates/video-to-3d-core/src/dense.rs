@@ -455,11 +455,12 @@ fn estimate_working_set(
     // all current mesh passes.
     let max_mesh_triangles = max_grid_samples.saturating_mul(8);
 
-    // Recovery can hold one owned request clone alongside the caller's request.
-    let retry_frame_bytes = frame_bytes;
-    // Multi-reference dense processing clones every registered frame into reference-first order.
-    // Charging all input frames is conservative when only a subset registered successfully.
-    let remapped_frame_bytes = frame_bytes;
+    // Recovery copies only the options. Reference-first order borrows the same RGBA
+    // buffers and allocates a pointer, camera pose and ordering indices per view.
+    let retry_frame_bytes = 0;
+    let remapped_frame_bytes = frames.len().saturating_mul(
+        size_of::<&FrameInput>() + size_of::<RegisteredCamera>() + 2 * size_of::<usize>(),
+    );
     // Sparse feature extraction keeps one luminance copy per frame. A dense reference attempt
     // adds one reference plus up to four source luminance buffers at peak.
     let luminance_bytes = luminance_pixels
@@ -717,7 +718,7 @@ fn reconstruct_reference_patch(
             return None;
         }
         let camera = cameras.get(camera_index)?;
-        remapped_frames.push(frames.get(camera.frame_index)?.clone());
+        remapped_frames.push(frames.get(camera.frame_index)?);
         let mut remapped_camera = camera.clone();
         remapped_camera.frame_index = remapped_index;
         remapped_cameras.push(remapped_camera);
@@ -1412,18 +1413,29 @@ mod multi_reference_tests {
                 .saturating_add(budgeted.stats.working_set_estimate.retained_candidate_bytes,)
                 .saturating_add(budgeted.stats.working_set_estimate.packed_output_bytes)
         );
-        assert_eq!(
-            budgeted.stats.working_set_estimate.retry_frame_bytes,
-            budgeted.stats.working_set_estimate.frame_bytes
-        );
-        assert_eq!(
-            budgeted.stats.working_set_estimate.remapped_frame_bytes,
-            budgeted.stats.working_set_estimate.frame_bytes
-        );
+        let estimate = &budgeted.stats.working_set_estimate;
+        assert_eq!(estimate.retry_frame_bytes, 0);
+        assert!(estimate.remapped_frame_bytes > 0);
+        assert!(estimate.remapped_frame_bytes < estimate.frame_bytes);
         assert!(budgeted.stats.working_set_estimate.retained_candidate_bytes > 0);
         assert!(budgeted.stats.working_set_estimate.mesh_builder_bytes > 0);
         assert!(budgeted.stats.working_set_estimate.surface_fusion_bytes > 0);
         assert!(budgeted.stats.working_set_estimate.sparse_pipeline_bytes > 0);
+    }
+
+    #[test]
+    fn portrait_video_fits_one_reference_without_duplicate_pixel_buffers() {
+        let frames = vec![
+            FrameInput {
+                width: 360,
+                height: 640,
+                rgba: vec![0; 360 * 640 * 4]
+            };
+            87
+        ];
+        let estimate = estimate_working_set(&frames, 640, 3, 1, false);
+        assert_eq!(estimate.frame_bytes, 87 * 360 * 640 * 4);
+        assert!(estimate.total_bytes <= 256 * 1024 * 1024, "{estimate:?}");
     }
 
     #[test]

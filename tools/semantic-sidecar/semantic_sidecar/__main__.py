@@ -84,6 +84,28 @@ def mask_iou(first, second) -> float:
     return float((first & second).sum() / union) if union else 0.0
 
 
+def cache_frames(frame_count: int) -> int:
+    """Budget at most half the available host RAM for SAM's CPU feature cache."""
+    try:
+        for line in Path("/proc/meminfo").read_text().splitlines():
+            if line.startswith("MemAvailable:"):
+                # Allow 128 MiB per frame for the pinned float32 feature pyramid.
+                return min(frame_count, max(1, int(line.split()[1]) // (2 * 128 * 1024)))
+    except OSError:
+        pass
+    return min(frame_count, 18)
+
+
+def tracking_targets(seed, detections, order, track_of):
+    """Only unassigned masks of the same class in another frame can link."""
+    position, label, _, _ = detections[seed]
+    return [
+        other for other in order
+        if track_of[other] is None and detections[other][1] == label
+        and detections[other][0] != position
+    ]
+
+
 def main(request_path: str, response_path: str) -> None:
     request = json.loads(Path(request_path).read_text())
     if request.get("protocol") != PROTOCOL:
@@ -166,7 +188,7 @@ def main(request_path: str, response_path: str) -> None:
     del segmenter
     torch.cuda.empty_cache()
 
-    # Tracks: propagate every unassigned candidate's mask through all frames
+    # Tracks: propagate every unassigned candidate's mask through eligible spans
     # with the SAM 2.1 video predictor and link same-label detections it covers.
     video_processor = transformers.Sam2VideoProcessor.from_pretrained(SEGMENTER, revision=SEGMENTER_REVISION)
     video_model = transformers.Sam2VideoModel.from_pretrained(SEGMENTER, revision=SEGMENTER_REVISION).to(device)
@@ -177,19 +199,23 @@ def main(request_path: str, response_path: str) -> None:
         key=lambda index: -detections[index][3],
     )
     with torch.inference_mode():
-        # Encode each image once on ordinary 18-view clips. The image features
+        # Reuse frame features across tracks when host memory permits. The image features
         # depend only on the frame; tracks retain separate prompts and memory.
         session = video_processor.init_video_session(
             video=images, inference_device=device, inference_state_device="cpu",
             # Transformers otherwise normalizes the entire video on CUDA before
             # moving it to CPU storage. Long clips can exhaust VRAM before tracking starts.
             processing_device="cpu", video_storage_device="cpu",
-            max_vision_features_cache_size=min(len(images), 18), dtype=torch.float32,
+            max_vision_features_cache_size=cache_frames(len(images)), dtype=torch.float32,
         ) if order else None
         for seed in order:
             if track_of[seed] is not None:
                 continue
             position, label, _, _ = detections[seed]
+            targets = tracking_targets(seed, detections, order, track_of)
+            if not targets:
+                continue
+            positions = {detections[other][0] for other in targets}
             session.reset_tracking_data()
             video_processor.add_inputs_to_inference_session(
                 inference_session=session, frame_idx=position, obj_ids=1, input_masks=masks[seed]
@@ -197,20 +223,21 @@ def main(request_path: str, response_path: str) -> None:
             video_model(inference_session=session, frame_idx=position)
             propagated = {}
             for reverse in (False, True):
+                distance = position - min(positions) if reverse else max(positions) - position
+                if distance <= 0:
+                    continue
                 for output in video_model.propagate_in_video_iterator(
-                    session, start_frame_idx=position, reverse=reverse
+                    session, start_frame_idx=position, reverse=reverse, max_frame_num_to_track=distance
                 ):
+                    if output.frame_idx not in positions:
+                        continue
                     mask = video_processor.post_process_masks(
                         [output.pred_masks], original_sizes=[[images[0].size[1], images[0].size[0]]], binarize=True
                     )[0]
                     propagated[output.frame_idx] = mask[0, 0].cpu().numpy().astype(bool)
             strongest = {}
-            for other in order:
-                if other == seed or track_of[other] is not None:
-                    continue
-                other_position, other_label, _, _ = detections[other]
-                if other_label != label or other_position == position:
-                    continue
+            for other in targets:
+                other_position = detections[other][0]
                 candidate = propagated.get(other_position)
                 if candidate is None:
                     continue

@@ -1,0 +1,158 @@
+"""Bounded local multi-view inference on browser keyframes. Rust owns geometry."""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import sys
+import time
+
+from grids import model_size, select_frames, write_grids
+
+MAP = "facebook/map-anything-apache"
+DA3 = "depth-anything/DA3-BASE"
+REVISIONS = {MAP: "00f9c245bbcb60522d1ed7f9e9d88462c6e3f38a",
+             DA3: "f4a6c9b3c95e41c82048423d3493a81ec3fa810e"}
+
+
+def compress_linear_weights(module, precision):
+    """Quantize only linear weights. Keep normalization, calibration and output heads in fp32."""
+    import torch
+
+    class PackedLinear(torch.nn.Module):
+        def __init__(self, layer):
+            super().__init__()
+            weight = layer.weight.detach()
+            scale = weight.abs().amax(dim=1, keepdim=True).clamp(min=1e-10) / 127
+            self.register_buffer("packed", (weight / scale).round().to(torch.int8))
+            self.register_buffer("scale", scale.bfloat16())
+            self.bias = layer.bias
+
+        def forward(self, features):
+            # One ephemeral weight matrix, using ordinary BF16 matmul on Ampere.
+            return torch.nn.functional.linear(features, self.packed * self.scale, self.bias)
+
+    def visit(parent):
+        for name, child in list(parent.named_children()):
+            if type(child) is torch.nn.Linear:
+                if precision == "int8":
+                    setattr(parent, name, PackedLinear(child))
+                else:
+                    child.bfloat16()
+            else:
+                visit(child)
+    visit(module)
+
+
+def map_anything(snapshot, precision):
+    from mapanything.models import MapAnything
+    network = MapAnything.from_pretrained(str(snapshot)).eval()
+    for part in (network.encoder, network.info_sharing):
+        compress_linear_weights(part, precision)
+    network.cuda()
+
+    def predict(images):
+        views = [dict(img=image[None], data_norm_type=["dinov2"]) for image in images]
+        results = network.infer(views, memory_efficient_inference=True, minibatch_size=1,
+                                use_amp=True, amp_dtype="bf16", apply_mask=True, mask_edges=True)
+        for result in results:
+            yield tuple(result[key][0].squeeze().cpu().numpy()
+                        for key in ("camera_poses", "intrinsics", "depth_z", "mask"))
+    return predict
+
+
+def depth_anything(snapshot):
+    import numpy as np
+    import torch
+    from depth_anything_3.cfg import create_object
+    from omegaconf import OmegaConf
+    from safetensors.torch import load_model
+
+    wrapper = torch.nn.Module()
+    wrapper.model = create_object(OmegaConf.load(snapshot / "config.json").config)
+    load_model(wrapper, snapshot / "model.safetensors")
+    wrapper.eval().cuda()
+
+    def predict(images):
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            output = wrapper.model(images[None].cuda())
+        for pose, intrinsic, depth in zip(*(output[key][0].float().cpu().numpy()
+                                            for key in ("extrinsics", "intrinsics", "depth")), strict=True):
+            transform = np.eye(4)
+            transform[:3] = pose[:3]
+            yield np.linalg.inv(transform), intrinsic, depth, np.ones_like(depth, dtype=bool)
+    return predict
+
+
+def load_images(manifest, records, size):
+    import numpy as np
+    import torch
+    from PIL import Image
+    images = []
+    root = manifest.parent.resolve()
+    for record in records:
+        path = (root / record["pixels"]).resolve()
+        if not path.is_relative_to(root):
+            raise ValueError("keyframe path outside capture")
+        rgba = path.read_bytes()
+        if "sha256:" + hashlib.sha256(rgba).hexdigest() != record["content_hash"]:
+            raise ValueError("keyframe pixels changed")
+        image = Image.frombytes("RGBA", (record["width"], record["height"]), rgba).convert("RGB")
+        images.append(np.asarray(image.resize(size, Image.Resampling.BICUBIC)))
+    rgb = torch.tensor(np.stack(images)).float() / 255
+    rgb = (rgb - torch.tensor([.485, .456, .406])) / torch.tensor([.229, .224, .225])
+    return rgb.permute(0, 3, 1, 2)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("manifest", type=Path)
+    parser.add_argument("output", type=Path)
+    parser.add_argument("--profile", choices=["int8", "bf16", "da3-base"], default="int8")
+    parser.add_argument("--views", type=int, default=36)
+    args = parser.parse_args()
+    records = select_frames(json.loads(args.manifest.read_text())["frames"], args.views)
+    width, height = records[0]["width"], records[0]["height"]
+    size = model_size(width, height)
+    os.environ.setdefault("PYTORCH_ALLOC_CONF", "expandable_segments:True")
+    import torch
+    from huggingface_hub import snapshot_download
+    if not torch.cuda.is_available() or not torch.cuda.is_bf16_supported():
+        raise RuntimeError("learned preview requires a CUDA device with BF16 support")
+    torch.manual_seed(0)
+    torch.set_num_threads(min(os.cpu_count() or 1, 5))
+    free, total = torch.cuda.mem_get_info()
+    budget = min(free - 512 * 2**20, int(.78 * total))
+    if budget <= 0:
+        raise RuntimeError("insufficient free GPU memory for learned reconstruction")
+    torch.cuda.set_per_process_memory_fraction(budget / total)
+    model = DA3 if args.profile == "da3-base" else MAP
+    revision = REVISIONS[model]
+    try:
+        snapshot = snapshot_download(model, revision=revision, local_files_only=True)
+        for name in ("config.json", "model.safetensors"):
+            if not (Path(snapshot) / name).is_file():
+                raise FileNotFoundError(name)
+    except FileNotFoundError:
+        snapshot = snapshot_download(model, revision=revision, allow_patterns=["config.json", "model.safetensors"])
+    started = time.monotonic()
+    predict = depth_anything(Path(snapshot)) if model == DA3 else map_anything(snapshot, args.profile)
+    images = load_images(args.manifest, records, size)
+    torch.cuda.synchronize()
+    loaded = time.monotonic()
+    with torch.inference_mode():
+        predictions = list(predict(images))
+    elapsed = time.monotonic() - loaded
+    stride = max(2, round(max(width, height) / 120))
+    write_grids(args.output, records, model, revision + "-" + args.profile, predictions, stride)
+    print(json.dumps(dict(model=model, revision=revision, profile=args.profile, views=len(records),
+                          input_size=size, device=torch.cuda.get_device_name(), torch=torch.__version__,
+                          load_seconds=round(loaded-started, 3), inference_seconds=round(elapsed, 3),
+                          peak_allocated_bytes=torch.cuda.max_memory_allocated(),
+                          peak_reserved_bytes=torch.cuda.max_memory_reserved())), file=sys.stderr)
+
+
+if __name__ == "__main__":
+    main()
