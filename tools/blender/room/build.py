@@ -11,12 +11,13 @@ sys.path.insert(0, str(Path(__file__).parent.resolve()))
 import appliances
 import envelope
 import millwork
+from sampled import sampled
 from check_assets import check_assets
 from parts import Workshop
 
 CATALOG = {f.__name__: f for f in [
     appliances.microwave, appliances.range_cooker, appliances.refrigerator,
-    millwork.bank, millwork.island, millwork.pendant, millwork.sideboard, millwork.bridge,
+    sampled, millwork.counter, millwork.bank, millwork.island, millwork.pendant, millwork.sideboard, millwork.bridge,
     envelope.floor, envelope.slab, envelope.wall, envelope.casing, envelope.downlight,
 ]}
 
@@ -33,7 +34,7 @@ def build(recipe, identity):
         if not key.isascii() or not key.replace('-', '').isalnum() or key in roots:
             raise ValueError(f'Bad or repeated identifier {key}')
         root = shop.assembly(key, spec['position'], radians(spec['angle']), spec['label'],
-                             'Reviewed catalog completion • inferred')
+                             recipe.get('provenance', 'Reviewed catalog completion • inferred'))
         root['layer'] = spec['layer']
         root['recipe_hash'] = identity
         root['source'] = recipe['source']

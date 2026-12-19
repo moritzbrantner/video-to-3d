@@ -165,3 +165,12 @@ def island(w):
     b('Maple preparation surface', (1.342, .634, .738), (.667, 1.17, .039), 'maple', .005)
     for x in [1.066, 1.599]:
         b('Return stile', (x, .082, .394), (.069, .034, .67), 'trim')
+
+
+def counter(w, width):
+    """A continuous run of base units, including a worktop and backsplash."""
+    count = max(1, round(width / .72))
+    for index in range(count):
+        base(w, width/count, .635, index % 2 == 0, x=((index+.5)/count-.5)*width)
+    w.box('Stone worktop', (0, .30, .902), (width, .68, .03), 'stone', .005)
+    backsplash(w, 0, width)

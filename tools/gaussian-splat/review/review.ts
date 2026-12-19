@@ -6,7 +6,8 @@ import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
 
 type Mode = "mesh" | "splat" | "off";
 type Point = [number, number, number];
-type Region = { id: string; label: string; layer: "shell" | "object" };
+type Region = { id: string; label: string; layer: "shell" | "object"; held_iou?: number; held_frame?: number };
+type Diagnostic = { label: string; track: string; reason: string; held_iou?: number };
 type Camera = { id: number; position: Point; forward: Point };
 type Layer = {
   id: string;
@@ -30,6 +31,21 @@ async function start() {
   el("title").textContent = recipe.scene + " / review";
   el("notes").textContent = recipe.assumption;
   el("source").textContent = recipe.source;
+  if (recipe.diagnostics) {
+    const details = document.createElement("details");
+    const summary = document.createElement("summary");
+    const diagnostics: Diagnostic[] = recipe.diagnostics;
+    const omitted = diagnostics.filter(d => d.reason !== "proposed" && d.reason !== "opening");
+    summary.textContent = omitted.length + " tracks without a separate model";
+    details.append(summary);
+    for (const d of omitted) {
+      const row = document.createElement("p");
+      row.textContent = d.track + " · " + d.label + " · " + d.reason +
+        (d.held_iou === undefined ? "" : " · check overlap " + Math.round(100 * d.held_iou) + "%");
+      details.append(row);
+    }
+    el("notes").after(details);
+  }
   const stage = el("stage");
   const scene = new THREE.Scene();
   scene.background = new THREE.Color(0x30363c);
@@ -176,7 +192,8 @@ async function start() {
   }
   const warnings: string[] = [];
   for (const [id, mesh] of objects) {
-    const label = regions.find(r => r.id === id)?.label ?? "Room shell";
+    const region = regions.find(r => r.id === id);
+    const label = region?.label ?? "Room shell";
     const line = document.createElement("div");
     const focusButton = document.createElement("button");
     focusButton.textContent = label;
@@ -198,6 +215,9 @@ async function start() {
       }
     }
     desc.textContent = layer.splat ? layers.counts[id].toLocaleString() + " splats" : "Mesh only";
+    if (region?.held_iou !== undefined) {
+      desc.textContent += " · " + id + " · " + Math.round(100 * region.held_iou) + "% box overlap on frame " + region.held_frame;
+    }
     for (const [value, name] of Object.entries(options)) {
       const option = new Option(name, value);
       option.disabled = value === "splat" && !layer.splat;
