@@ -13,6 +13,7 @@
     "tauri:dev": "bun run build && bun scripts/desktop-dev.ts",
     "test": "cargo test --workspace",
     "studio": "bun scripts/local-studio.ts",
+    "room": "python3 tools/gaussian-splat/automatic/run.py",
     "reconstruct": "bun scripts/video-to-scene.ts",
     "test:browser-contract": "bun scripts/test-browser-contract.ts",
     "test:learned-provider-contract": "bun scripts/test-learned-provider-contract.ts",

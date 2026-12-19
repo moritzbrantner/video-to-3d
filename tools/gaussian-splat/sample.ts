@@ -5,11 +5,12 @@ import { join } from "node:path";
 import { chromium } from "playwright-core";
 
 const [file, output, ...parameters] = process.argv.slice(2);
-const [start, fps, count, width, height] = parameters.map(Number);
-if (!file || !output || parameters.length !== 5 || !parameters.every(p => p && Number.isFinite(Number(p))) ||
+const [start, fps, count, cropWidth, cropHeight] = parameters.map(Number);
+const autoSize = parameters.length === 3;
+if (!file || !output || (!autoSize && parameters.length !== 5) || !parameters.every(p => p && Number.isFinite(Number(p))) ||
     start < 0 || fps <= 0 || !Number.isInteger(count) || count < 3 || count > 120 ||
-    ![width, height].every(n => Number.isInteger(n) && n > 0 && n <= 2048)) {
-  throw new Error("Usage: sample.ts VIDEO NEW_DIRECTORY START_SECONDS FPS COUNT(3–120) WIDTH HEIGHT");
+    (!autoSize && ![cropWidth, cropHeight].every(n => Number.isInteger(n) && n > 0 && n <= 2048))) {
+  throw new Error("Usage: sample.ts VIDEO NEW_DIRECTORY START_SECONDS FPS COUNT(3–120) [WIDTH HEIGHT]");
 }
 
 const browser = await chromium.launch();
@@ -17,6 +18,24 @@ try {
   const page = await browser.newPage();
   await page.setContent('<input type="file"><video muted playsinline></video>');
   await page.locator("input").setInputFiles(file);
+  const native = await page.evaluate(async () => {
+    const video = document.querySelector("video")!;
+    const ready = new Promise<void>((resolve, reject) => {
+      video.onloadeddata = () => resolve();
+      video.onerror = () => reject(new Error("Cannot decode this video"));
+    });
+    video.src = URL.createObjectURL(document.querySelector("input")!.files![0]);
+    await ready;
+    return { width: video.videoWidth, height: video.videoHeight, duration: video.duration };
+  });
+  const factor = Math.min(1, 1024 / Math.max(native.width, native.height));
+  const width = autoSize ? Math.round(native.width * factor) : cropWidth;
+  const height = autoSize ? Math.round(native.height * factor) : cropHeight;
+  const available = Math.floor((native.duration - start) * fps);
+  const samples = autoSize ? Math.min(count, available) : count;
+  if (samples < 3 || !width || !height) {
+    throw new Error("Too few frames or invalid video dimensions");
+  }
   await mkdir(output);
   const frames: { frame_index: number; timestamp_seconds: number; pixels: string;
     content_hash: string; width: number; height: number }[] = [];
@@ -37,9 +56,6 @@ try {
       video.addEventListener(event, () => resolve(), { once: true });
       video.onerror = () => reject(new Error("Cannot decode this video"));
     });
-    const ready = wait("loadeddata");
-    video.src = URL.createObjectURL(document.querySelector("input")!.files![0]);
-    await ready;
     if (start + (count - 1) / fps >= video.duration) throw new Error("Shot extends past the video");
     const scale = Math.min(video.videoWidth / width, video.videoHeight / height);
     const w = width * scale, h = height * scale;
@@ -62,7 +78,7 @@ try {
       frame.close();
       await saveFrame(time, new Uint8Array(image.data.buffer).toBase64());
     }
-  }, { start, fps, count, width, height });
+  }, { start, fps, count: samples, width, height });
   await writeFile(join(output, "keyframes.json"), JSON.stringify({ schema_version: 1, frames }));
 } finally {
   await browser.close();
