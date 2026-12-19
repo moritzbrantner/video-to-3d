@@ -1,7 +1,6 @@
 //! Recover a surface of revolution from narrow, upright silhouettes. Wide
 //! depth uncertainty along the viewing rays can otherwise split a thin stem.
 use super::*;
-use crate::placement_validation::PlacedMesh;
 use nalgebra::{Matrix2, Vector2};
 type Horizontal = Vector2<f64>;
 
@@ -180,32 +179,7 @@ pub(super) fn fit(
     )
     .ok()?;
     let (vertices, triangles) = revolve(axis, &profile);
-    let score = training_iou(masks, &vertices, &triangles);
-    let placed = PlacedMesh {
-        rotation: [1., 0., 0., 0., 1., 0., 0., 0., 1.],
-        translation: [0.; 3],
-        scale: 1.,
-        vertices: &vertices,
-        reference_frame: views[0].frame,
-    };
-    let validation = mv::validate_surface(&placed, &triangles, masks, checked, points, points);
-    let check = mv::mask_iou(&masks[held], &vertices, &triangles);
-    if score < 0.7
-        || score < baseline
-        || check < 0.55
-        || validation.verdict != PlacementVerdict::Accepted
-    {
-        return None;
-    }
-    Some((
-        mv::HullMesh {
-            vertices,
-            triangles,
-            validation,
-        },
-        score,
-        check,
-    ))
+    validate_profile(views, masks, checked, points, baseline, vertices, triangles)
 }
 
 #[cfg(test)]

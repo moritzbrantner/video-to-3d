@@ -69,17 +69,18 @@ pub(super) fn paint(
     masks: &[mv::View<'_>],
     request: &ReconstructionRequest,
 ) -> Result<Value, String> {
-    let sources: Vec<_> = views
-        .iter()
-        .enumerate()
-        .filter(|(i, _)| *i != views.len() / 2)
-        .map(|(i, view)| Source {
-            view,
-            camera: &cameras[i],
-            mask: &masks[i],
-            image: &request.frames[view.frame],
-        })
+    let source = |i: usize| Source {
+        view: &views[i],
+        camera: &cameras[i],
+        mask: &masks[i],
+        image: &request.frames[views[i].frame],
+    };
+    let held = source(views.len() / 2);
+    let sources: Vec<_> = (0..views.len())
+        .filter(|&i| i != views.len() / 2)
+        .map(source)
         .collect();
+    let mut corrections = vec![];
     let mut pixels = vec![[0u8; 4]; WIDTH * HEIGHT];
     let mut uv = vec![];
     let mut source_frames = vec![];
@@ -105,17 +106,58 @@ pub(super) fn paint(
             continue;
         }
         let coord = |i: usize| ((i as f64 + 0.5 - BORDER as f64) / side).clamp(0.001, 0.999);
+        let glancing = |s: &Source<'_>| {
+            let ray = s.view.eye - (a + (u + v) * 0.5);
+            u.cross(&v).normalize().dot(&ray.normalize()) < 0.4
+        };
+        let compare = u.cross(&v).normalize().z > 0.95
+            && ranked.len() >= 3
+            && glancing(ranked[0].1)
+            && held.quality(a, u, v) > 0.;
+        let mut comparison = Comparison::default();
+        let mut samples = Vec::new();
+        let mut tile_pixels = vec![];
         for y in 0..TILE {
             for x in 0..TILE {
                 let p = a + u * coord(x) + v * coord(y);
-                if let Some(rgb) = ranked.iter().find_map(|(_, s)| s.color(p)) {
-                    pixels[(y0 + y) * WIDTH + x0 + x] = [rgb[0], rgb[1], rgb[2], 255];
-                    for i in 0..3 {
-                        sums[i] += usize::from(rgb[i]);
+                samples.clear();
+                for &(_, s) in &ranked {
+                    if let Some(rgb) = s.color(p) {
+                        samples.push(rgb);
+                        if !compare {
+                            break;
+                        }
                     }
-                    observed += 1;
                 }
+                let Some(&original) = samples.first() else {
+                    continue;
+                };
+                let mut proposed = original;
+                if samples.len() >= 2 {
+                    proposed = diffuse(&mut samples);
+                    if (BORDER..TILE - BORDER).contains(&x) && (BORDER..TILE - BORDER).contains(&y)
+                    {
+                        if let Some(check) = held.color(p) {
+                            comparison.record(original, proposed, check);
+                        }
+                    }
+                }
+                tile_pixels.push(((y0 + y) * WIDTH + x0 + x, original, proposed));
             }
+        }
+        let improve = comparison.improves();
+        if improve {
+            corrections.push(json!({"face":tile,"checked":comparison.checked,
+                "before":comparison.before as f64/(3*comparison.checked) as f64,
+                "after":comparison.after as f64/(3*comparison.checked) as f64}));
+        }
+        for (index, original, proposed) in tile_pixels {
+            let rgb = if improve { proposed } else { original };
+            pixels[index] = [rgb[0], rgb[1], rgb[2], 255];
+            for i in 0..3 {
+                sums[i] += usize::from(rgb[i]);
+            }
+            observed += 1;
         }
     }
     if observed == 0 {
@@ -129,5 +171,67 @@ pub(super) fn paint(
     }
     let png =
         crate::textured_glb::encode_png_rgb(WIDTH as u32, HEIGHT as u32, pixels.as_flattened())?;
-    Ok(json!({"uv":uv,"png":png,"primary_frames":source_frames}))
+    Ok(json!({"uv":uv,"png":png,"primary_frames":source_frames,"reduced_glare":corrections}))
+}
+
+// A reflected window moves across a polished face as the camera moves.
+// Estimate the diffuse color from the darker fitting samples, keeping RGB
+// together. The reserved image may veto the candidate but never paints it.
+fn diffuse(samples: &mut [[u8; 3]]) -> [u8; 3] {
+    samples.sort_by_key(|rgb| rgb.iter().map(|&x| u16::from(x)).sum::<u16>());
+    samples[samples.len() / 5]
+}
+
+#[derive(Default)]
+struct Comparison {
+    checked: usize,
+    before: u64,
+    after: u64,
+}
+
+impl Comparison {
+    fn record(&mut self, original: [u8; 3], proposed: [u8; 3], reference: [u8; 3]) {
+        let error = |rgb: [u8; 3]| {
+            (0..3)
+                .map(|i| u64::from(rgb[i].abs_diff(reference[i])))
+                .sum::<u64>()
+        };
+        self.checked += 1;
+        self.before += error(original);
+        self.after += error(proposed);
+    }
+    fn improves(&self) -> bool {
+        self.checked >= TILE * TILE / 5
+            && self.after * 10 < self.before * 9
+            && self.after + 3 * (self.checked as u64) < self.before
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn changing_highlights_need_independent_improvement_over_enough_area() {
+        let mut samples = [
+            [250, 245, 240],
+            [40, 30, 20],
+            [55, 38, 33],
+            [43, 37, 35],
+            [210, 202, 240],
+        ];
+        let original = samples[0];
+        let proposed = diffuse(&mut samples);
+        assert_eq!(proposed, [43, 37, 35]);
+        let mut comparison = Comparison::default();
+        comparison.record(original, proposed, [44, 35, 34]);
+        assert!(!comparison.improves());
+        for _ in 0..TILE * TILE / 5 {
+            comparison.record(original, proposed, [44, 35, 34]);
+        }
+        assert!(comparison.improves());
+        for _ in 0..TILE * TILE / 2 {
+            comparison.record(original, proposed, original);
+        }
+        assert!(!comparison.improves());
+    }
 }

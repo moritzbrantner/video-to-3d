@@ -321,6 +321,30 @@ pub fn infer_with_catalog(
                     "reason":format!("Floor constraint failed. {reason}")}));
                 false
             });
+            let supports = tracks
+                .iter()
+                .filter(|t| {
+                    surfaces[t.id]
+                        .plane
+                        .as_ref()
+                        .is_some_and(|p| p.axis == 2 && p.front_sign > 0.)
+                })
+                .map(|t| t.free.clone())
+                .collect::<Vec<_>>();
+            for t in &mut tracks {
+                if let Some(surface) = surfaces
+                    .get_mut(t.id)
+                    .filter(|s| matches!(s.profile, Some(hull::Profile::Sweep { .. })))
+                {
+                    let observations = candidates[t.id]
+                        .observations
+                        .iter()
+                        .map(|id| obs[id])
+                        .map(|o| (o.frame_index, o))
+                        .collect();
+                    hull::attach(t, surface, &supports, points, &observations);
+                }
+            }
         }
     }
     let scene = recipe::Scene {

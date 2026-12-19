@@ -1,13 +1,16 @@
 //! No family or nominal dimensions required. Reuse the shared carving,
 //! placement validation and held-out silhouette test in the registered gauge.
 use super::*;
+use crate::placement_validation::PlacedMesh;
 mod atlas;
 mod axial;
 mod contour;
 mod occlusion;
 mod planar;
+mod sweep;
 pub(super) use atlas::tile_uv;
 pub(super) use planar::Solid;
+pub(super) use sweep::attach;
 #[cfg(test)]
 mod tests;
 use crate::{
@@ -26,6 +29,12 @@ pub(super) struct Plane {
     pub floor_contact: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Profile {
+    Axial,
+    Sweep { attached: bool },
+}
+
 pub(super) struct Surface {
     pub vertices: Vec<[f64; 3]>,
     pub faces: Vec<[u32; 3]>,
@@ -33,7 +42,7 @@ pub(super) struct Surface {
     pub colors: Vec<[u8; 3]>,
     pub atlas: Option<Value>,
     pub plane: Option<Plane>,
-    pub axial: bool,
+    pub profile: Option<Profile>,
     pub origin: crate::EvidenceOrigin,
 }
 
@@ -207,7 +216,7 @@ pub(super) fn carve(
             atlas::paint(&candidate.mesh.vertices, views, &cameras, &masks, request).ok()?;
         Some((candidate, atlas))
     });
-    let mut axial = false;
+    let mut profile = None;
     let (mesh, score, plane, atlas) = if let Some((candidate, atlas)) = textured {
         result.holdout_frame = Some(views[views.len() / 2].frame);
         result.holdout_mask_iou = Some(candidate.check);
@@ -231,7 +240,14 @@ pub(super) fn carve(
         })
         .flatten()
     {
-        axial = true;
+        profile = Some(Profile::Axial);
+        result.holdout_frame = Some(views[views.len() / 2].frame);
+        result.holdout_mask_iou = Some(check);
+        (mesh, score, None, None)
+    } else if let Some((mesh, score, check)) =
+        baseline.and_then(|b| sweep::fit(views, &masks, &checked, points, b))
+    {
+        profile = Some(Profile::Sweep { attached: false });
         result.holdout_frame = Some(views[views.len() / 2].frame);
         result.holdout_mask_iou = Some(check);
         (mesh, score, None, None)
@@ -295,7 +311,7 @@ pub(super) fn carve(
             faces,
             colors,
             plane,
-            axial,
+            profile,
             atlas,
             origin,
             check,
@@ -311,4 +327,42 @@ fn training_iou(masks: &[mv::View<'_>], vertices: &[[f64; 3]], faces: &[[u32; 3]
         .map(|(_, m)| mv::mask_iou(m, vertices, faces))
         .sum::<f64>()
         / (masks.len() - 1) as f64
+}
+
+fn validate_profile(
+    views: &[View],
+    masks: &[mv::View<'_>],
+    checked: &[(&SemanticObservation, &FrameCamera)],
+    points: &[[f64; 3]],
+    baseline: f64,
+    vertices: Vec<[f64; 3]>,
+    triangles: Vec<[u32; 3]>,
+) -> Option<(mv::HullMesh, f64, f64)> {
+    let held = views.len() / 2;
+    let score = training_iou(masks, &vertices, &triangles);
+    let placed = PlacedMesh {
+        rotation: [1., 0., 0., 0., 1., 0., 0., 0., 1.],
+        translation: [0.; 3],
+        scale: 1.,
+        vertices: &vertices,
+        reference_frame: views[0].frame,
+    };
+    let validation = mv::validate_surface(&placed, &triangles, masks, checked, points, points);
+    let check = mv::mask_iou(&masks[held], &vertices, &triangles);
+    if score < 0.7
+        || score < baseline
+        || check < 0.55
+        || validation.verdict != PlacementVerdict::Accepted
+    {
+        return None;
+    }
+    Some((
+        mv::HullMesh {
+            vertices,
+            triangles,
+            validation,
+        },
+        score,
+        check,
+    ))
 }

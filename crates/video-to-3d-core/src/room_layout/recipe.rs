@@ -4,6 +4,7 @@ use catalog::{depth, right, Candidate};
 
 mod backing;
 mod paint;
+mod recess;
 mod shell;
 mod wall_patch;
 
@@ -239,6 +240,16 @@ pub(super) fn assemble(
         floor,
         request,
     };
+    let cuts = if grounded {
+        recess::infer(&accepted, &surfaces, &evidence, inventory)
+    } else {
+        Default::default()
+    };
+    if !cuts.is_empty() {
+        assumption.push_str(
+            " Recesses use visible depth only. Hidden bottoms and rim thickness are inferred.",
+        );
+    }
     let mut completion = if grounded {
         backing::infer(&accepted, &surfaces, &evidence, inventory)
     } else {
@@ -268,12 +279,33 @@ pub(super) fn assemble(
                 ));
             }
         }
-        if surfaces.get(a.track.id).is_some_and(|s| s.axial) {
-            row["axial"] = json!(true);
-            profiles.push((a.base.z, a.base.z + a.dims.z));
+        match surfaces.get(a.track.id).and_then(|s| s.profile) {
+            Some(hull::Profile::Axial) => {
+                row["axial"] = json!(true);
+                profiles.push((a.base.z, a.base.z + a.dims.z));
+            }
+            Some(hull::Profile::Sweep { attached }) => {
+                row["attached"] = json!(attached);
+                row["swept"] = json!(true);
+            }
+            None => {}
+        }
+        if let Some(corrections) = surfaces
+            .get(a.track.id)
+            .and_then(|s| s.atlas.as_ref())
+            .and_then(|atlas| atlas["reduced_glare"].as_array())
+            .filter(|items| !items.is_empty())
+        {
+            row["reduced_glare"] = json!(corrections);
         }
         let backing = completion.additions.remove(a.track.id);
-        let overlap = backing.as_ref().map_or(a.held, |b| b.overlap);
+        let cut = cuts.get(a.track.id);
+        if let Some(cut) = cut {
+            row["recess"] = cut.info.clone();
+        }
+        let overlap = cut
+            .and_then(|c| c.score)
+            .unwrap_or_else(|| backing.as_ref().map_or(a.held, |b| b.overlap));
         row["held_iou"] = json!(overlap);
         if let Some(info) = completion.diagnostics.remove(a.track.id) {
             row["backing"] = info;
@@ -293,6 +325,10 @@ pub(super) fn assemble(
         let origin = if let Some(mut surface) = surfaces.remove(a.track.id) {
             for p in &mut surface.vertices {
                 *p = (V::from(*p).component_mul(&a.dims) + V::z() * a.dims.z * 0.5).into();
+            }
+            if let Some(cut) = cut {
+                cut.apply(&mut surface, a.dims);
+                bounds[0][2] += cut.bottom();
             }
             params = json!({"vertices":surface.vertices,"faces":surface.faces,"colors":surface.colors,"smooth":surface.plane.is_none()});
             if let Some(atlas) = surface.atlas {
