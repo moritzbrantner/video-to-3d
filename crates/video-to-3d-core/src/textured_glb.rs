@@ -220,6 +220,7 @@ pub fn encode_textured_glb_with_camera_provider(
         collider,
         partition,
         camera_provider,
+        None,
         &mut crate::ReconstructionControl::new(&mut || false),
     )
 }
@@ -236,16 +237,25 @@ pub(crate) fn encode_textured_glb_with_cancel(
         None,
         None,
         None,
+        None,
         &mut crate::ReconstructionControl::new(&mut is_canceled),
     )
 }
 
-fn encode_textured_glb_controlled(
+/// Shared centered pinhole calibration, also for exports without seam materials.
+#[derive(serde::Serialize)]
+pub(crate) struct GridCalibration {
+    pub source_image_size: [u32; 2],
+    pub focal_pixels: f64,
+}
+
+pub(crate) fn encode_textured_glb_controlled(
     evidence: &ReconstructionEvidenceView<'_>,
     bake: &SurfaceMaterialBake,
     collider: Option<&CoarseCollider>,
     partition: Option<&ObjectSurfacePartition>,
     camera_provider: Option<&CameraProviderMetadata>,
+    calibration: Option<GridCalibration>,
     control: &mut crate::ReconstructionControl<'_>,
 ) -> Result<Vec<u8>, String> {
     control.check()?;
@@ -465,18 +475,32 @@ fn encode_textured_glb_controlled(
     }
     let mut meshes = Vec::new();
     let mut nodes = Vec::new();
+    let learned = evidence.provider.class == crate::ReconstructionProviderClass::LearnedMultiView;
     for (group, primitives) in primitives {
         let object = group.and_then(|i| partition.and_then(|p| p.objects.get(i)));
         let name = object.map_or_else(
-            || "accepted-surface".to_string(),
+            || {
+                if learned {
+                    "learned-surface".to_string()
+                } else {
+                    "accepted-surface".to_string()
+                }
+            },
             |(id, label)| format!("{label} {id}"),
         );
         let mut node = json!({ "name": name, "mesh": meshes.len() });
         if let (Some((id, label)), Some(partition)) = (object, partition) {
+            let (role, origin) = if learned {
+                ("learned_object_surface", "learned_multi_view")
+            } else {
+                ("observed_object_surface", "geometric_multi_view")
+            };
             node["extras"] = json!({ "video_to_3d": {
-                "role":"observed_object_surface", "object_id": id, "label":label, "semantic_inventory": partition.inventory_hash,
-                "association":"cross_view_consistent_masks", "geometry_origin":"geometric_multi_view"
+                "role":role, "object_id": id, "label":label, "semantic_inventory": partition.inventory_hash,
+                "association":"cross_view_consistent_masks", "geometry_origin":origin
             }});
+        } else if learned {
+            node["extras"] = json!({"video_to_3d": {"role":"learned_surface", "geometry_origin":"learned_multi_view"}});
         }
         meshes.push(json!({ "name": name, "primitives": primitives }));
         nodes.push(node);
@@ -554,6 +578,9 @@ fn encode_textured_glb_controlled(
             "wrapS": CLAMP_TO_EDGE,
             "wrapT": CLAMP_TO_EDGE,
         }]);
+    }
+    if let Some(calibration) = calibration {
+        document["asset"]["extras"]["video_to_3d"]["calibration"] = json!(calibration);
     }
     if let Some(provider) = camera_provider {
         document["asset"]["extras"]["video_to_3d"]["camera_provider"] = serde_json::json!(provider);

@@ -45,6 +45,7 @@ enum Exit {
 const USAGE: &str = "usage:
   video-to-3d build <project.json> [--jobs <n>]
   video-to-3d detect <keyframes.json> [object labels...]
+  video-to-3d learned-surface <keyframes.json> <predictions.json> <output.glb> [--registration registered.json] [inventory.json]
   video-to-3d object-library <object-directory> <output.glb>
   video-to-3d complete-scene <observed.glb> <object-directory> <completed.glb>
   video-to-3d generate-objects <keyframes.json> <inventory.json> <geometry.json> <output-dir>
@@ -150,11 +151,24 @@ fn dispatch(args: &[String]) -> Outcome {
                 .map(|report|(report,Exit::Success)).map_err(|e|(e,Exit::OperationFailure)),
             _ => usage("complete-scene requires <observed.glb> <object-directory> <completed.glb>"),
         },
+        "learned-surface" => match options {
+            [grids, output, rest @ ..] => {
+                let (registration, inventory) = match rest {
+                    [flag, path, inventory @ ..] if flag == "--registration" && inventory.len() <= 1 => (Some(path.as_ref()), inventory),
+                    inventory if inventory.len() <= 1 => (None, inventory),
+                    _ => return usage("expected [--registration registered.json] [inventory.json]"),
+                };
+                colmap_surface::run(&manifest, colmap_surface::Input::Learned(registration), grids.as_ref(), output.as_ref(), inventory.first().map(|path| path.as_ref()))
+                    .map(|report| (report, Exit::Success))
+                    .map_err(|e| (e, Exit::OperationFailure))
+            }
+            _ => usage("learned-surface needs keyframes.json, learned grids, a GLB destination and optionally an inventory"),
+        },
         "colmap-surface" => match options {
             [registered, grids, output, inventory @ ..] if inventory.len() <= 1 => {
                 colmap_surface::run(
                     &manifest,
-                    registered.as_ref(),
+                    colmap_surface::Input::Stereo(registered.as_ref()),
                     grids.as_ref(),
                     output.as_ref(),
                     inventory.first().map(|path| path.as_ref()),

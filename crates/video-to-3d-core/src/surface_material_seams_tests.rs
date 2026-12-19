@@ -728,6 +728,7 @@ fn polled_bake(fixture: &Seams, width: u32, height: u32) -> (SurfaceMaterialBake
         fixture
             .focal
             .map(|focal_pixels| SeamProjection { focal_pixels }),
+        crate::surface_materials::GridAppearance::Observed,
         || {
             polls += 1;
             false

@@ -2,9 +2,14 @@ use serde_json::Value;
 use std::{fs, io::Write, path::Path};
 use video_to_3d_core::{scene_artifacts::KeyframesArtifact, FrameInput, ReconstructionRequest};
 
+pub(super) enum Input<'a> {
+    Stereo(&'a Path),
+    Learned(Option<&'a Path>),
+}
+
 pub(super) fn run(
     manifest: &Path,
-    registration: &Path,
+    input: Input<'_>,
     grids: &Path,
     output: &Path,
     inventory_path: Option<&Path>,
@@ -36,16 +41,29 @@ pub(super) fn run(
             .collect::<Result<Vec<_>, String>>()?,
         options: Default::default(),
     };
-    let registration = serde_json::from_str(&read(registration)?).map_err(|e| e.to_string())?;
-    let grids = serde_json::from_str(&read(grids)?).map_err(|e| e.to_string())?;
-    let (glb, report) = video_to_3d_core::colmap_surface::export(
-        &request,
-        registration,
-        grids,
-        inventory
-            .as_ref()
-            .map(|(inventory, hash)| (inventory, hash.clone())),
-    )?;
+    let inventory = inventory
+        .as_ref()
+        .map(|(inventory, hash)| (inventory, hash.clone()));
+    let (glb, report) = match input {
+        Input::Stereo(registration) => {
+            let registration =
+                serde_json::from_str(&read(registration)?).map_err(|e| e.to_string())?;
+            let grids = serde_json::from_str(&read(grids)?).map_err(|e| e.to_string())?;
+            video_to_3d_core::colmap_surface::export(&request, registration, grids, inventory)?
+        }
+        Input::Learned(path) => {
+            let registration = path
+                .map(|p| serde_json::from_str(&read(p)?).map_err(|e| e.to_string()))
+                .transpose()?;
+            let learned = serde_json::from_str(&read(grids)?).map_err(|e| e.to_string())?;
+            video_to_3d_core::colmap_surface::export_learned(
+                &request,
+                learned,
+                registration,
+                inventory,
+            )?
+        }
+    };
     let mut partial = output.as_os_str().to_owned();
     partial.push(format!(".partial-{}", std::process::id()));
     let partial = std::path::PathBuf::from(partial);

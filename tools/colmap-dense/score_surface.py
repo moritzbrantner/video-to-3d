@@ -4,7 +4,7 @@
 #   "pycolmap==4.2.1", "Pillow==12.1.0", "scipy==1.18.1", "trimesh==5.2.1", "embreex==4.4.0.post1",
 # ]
 # ///
-"""Raycast the observed GLB in official TUM camera poses against held-out Kinect depth."""
+"""Raycast a reconstructed GLB in official TUM camera poses against held-out Kinect depth."""
 import argparse
 import json
 import struct
@@ -20,31 +20,36 @@ from trimesh.ray.ray_pyembree import RayMeshIntersector
 from score_tum import timestamped_files
 
 
-def load_surface(path):
+def load_surface(path, learned=False):
     with path.open("rb") as stream:
         magic, version, _, length, kind = struct.unpack("<4s4I", stream.read(20))
         if (magic, version, kind) != (b"glTF", 2, 0x4E4F534A):
             raise ValueError("expected a GLB with a JSON chunk")
         gltf = json.loads(stream.read(length))
-    observed = {
-        node["name"] for node in gltf["nodes"] if node.get("name") == "accepted-surface"
-        or node.get("extras", {}).get("video_to_3d", {}).get("role") == "observed_object_surface"
+    asset = gltf["asset"]["extras"]["video_to_3d"]
+    if (asset["provider"]["class"] == "learned_multi_view") != learned:
+        raise ValueError("use --learned only for a learned multi-view surface")
+    environment = "learned-surface" if learned else "accepted-surface"
+    role = "learned_object_surface" if learned else "observed_object_surface"
+    surfaces = {
+        node["name"] for node in gltf["nodes"] if node.get("name") == environment
+        or node.get("extras", {}).get("video_to_3d", {}).get("role") == role
     }
     scene = trimesh.load_scene(path, process=False, merge_primitives=True, skip_materials=True)
     geometry = []
     for node in scene.graph.nodes_geometry:
-        if node in observed:
+        if node in surfaces:
             transform, key = scene.graph[node]
             mesh = scene.geometry[key].copy()
             mesh.apply_transform(transform)
             geometry.append(mesh)
     if not geometry:
-        raise ValueError("no observed surface mesh in GLB")
-    return trimesh.util.concatenate(geometry), gltf["asset"]["extras"]["video_to_3d"]["accepted_camera_evidence"]
+        raise ValueError("no matching surface mesh in GLB")
+    return trimesh.util.concatenate(geometry), asset["accepted_camera_evidence"]
 
 
-def score(glb, dataset, frames, evaluation_frames=None):
-    mesh, cameras = load_surface(glb)
+def score(glb, dataset, frames, evaluation_frames=None, learned=False):
+    mesh, cameras = load_surface(glb, learned)
     receipt = json.loads(frames.read_text())["frames"]
     rgb = timestamped_files(dataset / "rgb.txt")
     depth = timestamped_files(dataset / "depth.txt")
@@ -113,5 +118,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     for arg in ("glb", "dataset", "frames"):
         parser.add_argument(arg, type=Path)
+    parser.add_argument("--learned", action="store_true", help="score learned environment and object meshes")
     parser.add_argument("--evaluation-frames", type=Path, help="score the same camera times across different sampling profiles")
     print(json.dumps(score(**vars(parser.parse_args())), indent=2, allow_nan=False))

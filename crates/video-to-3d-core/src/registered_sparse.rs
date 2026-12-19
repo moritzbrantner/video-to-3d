@@ -106,6 +106,13 @@ impl RegisteredSparseInput {
         self,
         request: &ReconstructionRequest,
     ) -> Result<SparseReconstruction, String> {
+        self.sparse_with_support(request).map(|(sparse, _)| sparse)
+    }
+
+    pub(crate) fn sparse_with_support(
+        self,
+        request: &ReconstructionRequest,
+    ) -> Result<(SparseReconstruction, Vec<SurfaceEvidenceRegion>), String> {
         self.validate_frames(request)?;
         let mut lookup = BTreeMap::new();
         let mut poses = Vec::new();
@@ -397,34 +404,38 @@ impl RegisteredSparseInput {
             .map(|p| [p.x, p.y, p.z].map(f64::from))
             .collect();
         let dense_cameras: Vec<_> = poses.iter().map(StageCamera::from).collect();
-        Ok(SparseReconstruction {
-            options: request.options,
-            image_width: self.width,
-            image_height: self.height,
-            focal_length_pixels: self.focal_pixels as f32,
-            cameras,
-            points,
-            pairs: vec![],
-            calibrated_pair: Some(seed),
-            multi_view,
-            revisits: Default::default(),
-            registered_views,
-            seed_candidates: vec![seed_candidate],
-            bootstrap: BootstrapDiagnosis {
-                decisive_gate: None,
-                decisive_pair: None,
-                escalation: None,
-                rejections: vec![],
-                summary: diagnostic.clone(),
+        let support = evidence.regions;
+        Ok((
+            SparseReconstruction {
+                options: request.options,
+                image_width: self.width,
+                image_height: self.height,
+                focal_length_pixels: self.focal_pixels as f32,
+                cameras,
+                points,
+                pairs: vec![],
+                calibrated_pair: Some(seed),
+                multi_view,
+                revisits: Default::default(),
+                registered_views,
+                seed_candidates: vec![seed_candidate],
+                bootstrap: BootstrapDiagnosis {
+                    decisive_gate: None,
+                    decisive_pair: None,
+                    escalation: None,
+                    rejections: vec![],
+                    summary: diagnostic.clone(),
+                },
+                final_cameras: dense_cameras.clone(),
+                dense_cameras,
+                dense_sparse_points,
+                track_scope: Default::default(),
+                expanded_views: 0,
+                warnings_before_dense: vec![diagnostic],
+                warnings_after_mesh: vec![],
             },
-            final_cameras: dense_cameras.clone(),
-            dense_cameras,
-            dense_sparse_points,
-            track_scope: Default::default(),
-            expanded_views: 0,
-            warnings_before_dense: vec![diagnostic],
-            warnings_after_mesh: vec![],
-        })
+            support,
+        ))
     }
 }
 

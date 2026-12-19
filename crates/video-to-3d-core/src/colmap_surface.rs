@@ -1,13 +1,18 @@
-//! Verify external geometric depth against another registered view, then pass the retained
+//! Verify external geometric or learned depth against another registered view, then pass the retained
 //! reference grids to the shared topology, provenance, material and GLB exporters.
 use crate::multi_view::RegisteredCamera;
 use crate::registered_sparse::RegisteredSparseInput;
-use crate::surface_materials::{bake_surface_materials_with_seams, ReferenceImage, SeamProjection};
-use crate::textured_glb::{encode_textured_glb_with_camera_provider, CameraProviderMetadata};
+use crate::surface_materials::{bake_verified_grids, ReferenceImage, SeamProjection};
+use crate::textured_glb::{
+    encode_textured_glb_controlled, CameraProviderMetadata, GridCalibration,
+};
 use crate::*;
+pub use learned::{export_learned, LearnedDepth};
 use nalgebra::Vector3;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+
+mod learned;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -41,6 +46,9 @@ impl Grid {
 
 #[derive(Serialize)]
 pub struct SurfaceReport {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preview: Option<Preview>,
+
     pub registered_views: usize,
     pub reference_views: usize,
     pub verified_points: usize,
@@ -50,6 +58,15 @@ pub struct SurfaceReport {
     pub object_triangles: usize,
     /// Where accepted geometry was lost on its way from depth samples to the exported surface.
     pub diagnostics: SurfaceDiagnostics,
+}
+
+/// Initial camera for a standalone learned preview in its own coordinate system.
+#[derive(Serialize)]
+pub struct Preview {
+    anchored: bool,
+    camera: EvidenceCamera,
+    focal_pixels: f64,
+    depth: f64,
 }
 
 /// Stage funnel for one export. Counts are deterministic for identical inputs.
@@ -113,6 +130,8 @@ pub struct MeshingFunnel {
     /// Depth maps available for validation, and how many were meshed as references.
     pub depth_views: usize,
     pub meshed_reference_views: usize,
+    /// Unique sites tested for meshing, counted once regardless of source count.
+    pub reference_sites: usize,
     pub candidate_cells: usize,
     pub rejected_discontinuities: usize,
     pub rejected_degenerate: usize,
@@ -201,6 +220,7 @@ fn verify_patch(
     stride: usize,
     reference_stride: usize,
     focal: f64,
+    origin: EvidenceOrigin,
     funnel: &mut VerificationFunnel,
 ) -> Vec<(Point3, DenseGridSite)> {
     let width = reference.image.width as usize;
@@ -212,7 +232,14 @@ fn verify_patch(
     let mut points = Vec::new();
     let source_center = source.camera.camera_center();
     let ref_center = reference.camera.camera_center();
-    let min_parallax_cos = 0.5_f64.to_radians().cos();
+    let learned = origin == EvidenceOrigin::LearnedMultiView;
+    // The learned preview only needs resolvable image displacement to test
+    // consistency. Stereo still needs its stronger triangulation baseline.
+    let min_parallax_cos = if learned {
+        (1. / focal).atan().cos()
+    } else {
+        0.5_f64.to_radians().cos()
+    };
     for i in 0..reference.grid.depth.len() {
         let x = (i % cols) * stride;
         let y = (i / cols) * stride;
@@ -262,7 +289,20 @@ fn verify_patch(
             funnel.missing_source_depth += 1;
             continue;
         }
-        if (other - q.z).abs() > 0.02 * q.z {
+        let disagreement = (other - q.z).abs() / q.z;
+        // Estimates share a network, so depth agreement cannot prove geometry.
+        // For the separate learned preview, bound the effect of depth error in
+        // image space as well. Following the source ray back at its predicted
+        // depth must return to the same grid footprint, even at wide baselines.
+        let consistent = if learned {
+            let at_source_depth = source_center + from_source * (other / q.z);
+            let back = reference.camera.rotation * at_source_depth + reference.camera.translation;
+            let error = (back.xy() / back.z - ray.xy()).norm() * focal;
+            disagreement <= 0.08 && back.z > 0. && error <= reference_stride as f64
+        } else {
+            disagreement <= 0.02
+        };
+        if !consistent {
             funnel.depth_disagreement += 1;
             continue;
         }
@@ -287,7 +327,11 @@ fn verify_patch(
                 r,
                 g,
                 b,
-                confidence: (1. - (other - q.z).abs() / q.z) as f32,
+                confidence: if learned {
+                    (0.5 * (1. - disagreement / 0.08)) as f32
+                } else {
+                    (1. - disagreement) as f32
+                },
             },
             DenseGridSite {
                 x: x as u32,
@@ -337,24 +381,69 @@ fn verified_union(candidates: Vec<(usize, Vec<(Point3, DenseGridSite)>)>) -> Vec
         .collect()
 }
 
+type Inventory<'a> = Option<(
+    &'a crate::semantic_inventory::SemanticInventoryArtifact,
+    crate::scene_project::ContentHash,
+)>;
+
+enum Source {
+    Stereo,
+    Learned {
+        provider: ReconstructionProviderDescriptor,
+        anchored: bool,
+    },
+}
+
 pub fn export(
     request: &ReconstructionRequest,
     registration: RegisteredSparseInput,
     grids: DepthGrids,
-    inventory: Option<(
-        &crate::semantic_inventory::SemanticInventoryArtifact,
-        crate::scene_project::ContentHash,
-    )>,
+    inventory: Inventory<'_>,
 ) -> Result<(Vec<u8>, SurfaceReport), String> {
     let sparse = registration.sparse(request)?;
-    let width = sparse.image_width;
-    let height = sparse.image_height;
     let focal = f64::from(sparse.focal_length_pixels);
     let cameras: Vec<_> = sparse
         .dense_cameras
         .iter()
         .map(|c| c.registered())
         .collect();
+    export_grids(request, cameras, focal, grids, inventory, Source::Stereo)
+}
+
+fn export_grids(
+    request: &ReconstructionRequest,
+    cameras: Vec<RegisteredCamera>,
+    focal: f64,
+    grids: DepthGrids,
+    inventory: Inventory<'_>,
+    source: Source,
+) -> Result<(Vec<u8>, SurfaceReport), String> {
+    let width = request.frames[0].width;
+    let height = request.frames[0].height;
+    let (provider, origin, authority, camera_provider) = match source {
+        Source::Stereo => (
+            ReconstructionProviderDescriptor::new(
+                "colmap-patch-match",
+                ReconstructionProviderClass::GeometricMultiView,
+                Some("4.2.1".into()),
+            )?,
+            EvidenceOrigin::GeometricMultiView,
+            EvidenceCameraAuthority::RegisteredGeometry,
+            Some(CameraProviderMetadata {
+                id: "colmap".into(),
+                version: "4.2.1".into(),
+            }),
+        ),
+        Source::Learned { provider, anchored } => (
+            provider,
+            EvidenceOrigin::LearnedMultiView,
+            EvidenceCameraAuthority::ProviderEstimated,
+            anchored.then(|| CameraProviderMetadata {
+                id: "colmap".into(),
+                version: "4.2.1".into(),
+            }),
+        ),
+    };
     let reference_stride = grids.reference_stride.unwrap_or(grids.stride);
     if grids.version != 1
         || !(2..=64).contains(&grids.stride)
@@ -363,17 +452,39 @@ pub fn export(
         || grids.maps.len() < 3
         || grids.maps.len() > cameras.len()
     {
-        return Err(
-            "incompatible geometric depth grid version, spacing or registered camera count".into(),
-        );
+        return Err("incompatible depth grid version, spacing or registered camera count".into());
     }
+    let evidence_cameras = cameras
+        .iter()
+        .map(|c| EvidenceCamera {
+            frame_index: c.frame_index,
+            authority,
+            rotation: std::array::from_fn(|i| c.rotation[(i / 3, i % 3)] as f32),
+            translation: [
+                c.translation.x as f32,
+                c.translation.y as f32,
+                c.translation.z as f32,
+            ],
+            confidence: None,
+            median_reprojection_error_pixels: None,
+        })
+        .collect();
+    // Bind the estimated poses to their provider before any cross-view tests.
+    let poses = ReconstructionEvidenceView::new(
+        provider,
+        EvidenceScale::ArbitraryMonocular,
+        evidence_cameras,
+        vec![],
+        &[],
+        &[],
+    )?;
     let length = (width as usize).div_ceil(grids.stride) * (height as usize).div_ceil(grids.stride);
     let mut views = BTreeMap::new();
     for grid in &grids.maps {
         let camera = cameras
             .iter()
             .find(|c| c.frame_index == grid.frame)
-            .ok_or("unregistered geometric depth map")?;
+            .ok_or("unregistered depth map")?;
         if grid.depth.len() != length
             || grid.depth.iter().any(|z| !z.is_finite() || *z < 0.)
             || grid
@@ -393,7 +504,7 @@ pub fn export(
                 )
                 .is_some()
         {
-            return Err("invalid geometric depth map or reference view".into());
+            return Err("invalid depth map or reference view".into());
         }
     }
     let mut points = Vec::new();
@@ -409,11 +520,11 @@ pub fn export(
     // supply depth validation even when their own reference grid is not meshed.
     let step = views.len().div_ceil(36).max(1);
     for reference in views.values().step_by(step) {
+        diagnostics.meshing.reference_sites += (width as usize).div_ceil(reference_stride)
+            * (height as usize).div_ceil(reference_stride);
         let mut candidates = Vec::new();
         for &source in &reference.grid.sources {
-            let other = views
-                .get(&source)
-                .ok_or("geometric depth source is unregistered")?;
+            let other = views.get(&source).ok_or("depth source is unregistered")?;
             let mut funnel = VerificationFunnel::default();
             let patch = verify_patch(
                 reference,
@@ -421,6 +532,7 @@ pub fn export(
                 grids.stride,
                 reference_stride,
                 focal,
+                origin,
                 &mut funnel,
             );
             diagnostics.verification.add(&funnel);
@@ -490,7 +602,7 @@ pub fn export(
             }
             if points.len() > start {
                 regions.push(SurfaceEvidenceRegion {
-                    origin: EvidenceOrigin::GeometricMultiView,
+                    origin,
                     reference_frame: Some(reference.grid.frame),
                     source_frames: sources.into_iter().collect(),
                     points: EvidenceRange::new(start, points.len() - start),
@@ -508,34 +620,15 @@ pub fn export(
         });
     }
     if triangles.is_empty() {
-        return Err("COLMAP stereo produced no cross-view verified surface triangles".into());
+        return Err("Depth provider produced no cross-view verified surface triangles".into());
     }
     diagnostics.meshing.meshed_reference_views = references.len();
     diagnostics.fusion.input_triangles = triangles.len();
     diagnostics.dominant_rejection = diagnostics.verification.dominant_rejection();
-    let evidence_cameras = cameras
-        .iter()
-        .map(|c| EvidenceCamera {
-            frame_index: c.frame_index,
-            authority: EvidenceCameraAuthority::RegisteredGeometry,
-            rotation: std::array::from_fn(|i| c.rotation[(i / 3, i % 3)] as f32),
-            translation: [
-                c.translation.x as f32,
-                c.translation.y as f32,
-                c.translation.z as f32,
-            ],
-            confidence: None,
-            median_reprojection_error_pixels: None,
-        })
-        .collect();
     let evidence = ReconstructionEvidenceView::new(
-        ReconstructionProviderDescriptor::new(
-            "colmap-patch-match",
-            ReconstructionProviderClass::GeometricMultiView,
-            Some("4.2.1".into()),
-        )?,
-        EvidenceScale::ArbitraryMonocular,
-        evidence_cameras,
+        poses.provider,
+        poses.scale,
+        poses.cameras,
         regions,
         &points,
         &triangles,
@@ -564,7 +657,7 @@ pub fn export(
         &triangles,
     )?
     .with_triangle_sources(&merge.triangle_sources)?;
-    let bake = bake_surface_materials_with_seams(
+    let bake = bake_verified_grids(
         &evidence,
         &sites,
         &references,
@@ -583,17 +676,50 @@ pub fn export(
             )
         })
         .transpose()?;
-    let bytes = encode_textured_glb_with_camera_provider(
+    let bytes = encode_textured_glb_controlled(
         &evidence,
         &bake,
         None,
         partition.as_ref(),
-        Some(&CameraProviderMetadata {
-            id: "colmap".into(),
-            version: "4.2.1".into(),
+        camera_provider.as_ref(),
+        Some(GridCalibration {
+            source_image_size: [width, height],
+            focal_pixels: focal,
         }),
+        &mut control,
     )?;
+    let preview = if origin == EvidenceOrigin::LearnedMultiView {
+        let region = evidence
+            .regions
+            .iter()
+            .max_by_key(|r| r.points.count)
+            .ok_or("learned preview lacks a supported reference")?;
+        let camera = evidence
+            .cameras
+            .iter()
+            .find(|c| Some(c.frame_index) == region.reference_frame)
+            .ok_or("learned preview lacks a camera")?;
+        let r = camera.rotation;
+        let mut depths: Vec<_> = points[region.points.start..][..region.points.count]
+            .iter()
+            .map(|p| r[6] * p.x + r[7] * p.y + r[8] * p.z + camera.translation[2])
+            .filter(|z| z.is_finite() && *z > 0.)
+            .collect();
+        depths.sort_by(f32::total_cmp);
+        let depth = *depths
+            .get(depths.len() / 2)
+            .ok_or("learned surface is behind its camera")?;
+        Some(Preview {
+            anchored: camera_provider.is_some(),
+            camera: camera.clone(),
+            focal_pixels: focal,
+            depth: f64::from(depth),
+        })
+    } else {
+        None
+    };
     let report = SurfaceReport {
+        preview,
         registered_views: cameras.len(),
         reference_views: references.len(),
         verified_points: points.len(),
@@ -751,7 +877,16 @@ mod tests {
         };
         let mut funnel = VerificationFunnel::default();
         assert_eq!(
-            verify_patch(&reference, &source, 4, 4, 20., &mut funnel).len(),
+            verify_patch(
+                &reference,
+                &source,
+                4,
+                4,
+                20.,
+                EvidenceOrigin::GeometricMultiView,
+                &mut funnel
+            )
+            .len(),
             20
         );
         // The one-pixel baseline shifts a column of samples out of the source image.
@@ -770,6 +905,7 @@ mod tests {
             4,
             8,
             20.,
+            EvidenceOrigin::GeometricMultiView,
             &mut VerificationFunnel::default(),
         );
         assert_eq!(coarse.len(), 4);
@@ -800,7 +936,16 @@ mod tests {
             ),
         ] {
             let mut funnel = VerificationFunnel::default();
-            assert!(verify_patch(&reference, &rejected, 4, 4, 20., &mut funnel).is_empty());
+            assert!(verify_patch(
+                &reference,
+                &rejected,
+                4,
+                4,
+                20.,
+                EvidenceOrigin::GeometricMultiView,
+                &mut funnel
+            )
+            .is_empty());
             assert_eq!(funnel.accepted, 0);
             assert_eq!(funnel.dominant_rejection(), Some(expected));
         }
