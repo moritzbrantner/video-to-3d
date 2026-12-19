@@ -38,6 +38,8 @@ The example uses this workstation's `heavy --gpu` lock. On another machine witho
 
 Set `VIDEO_TO_3D_LEARNED_WINDOWS=1` to try overlapping batches for learned estimates with more than 36 samples and an available camera registration. Studio reports the batch and frame counts. Every frame needs reliable landmark scale or the estimate fails. Without registration, Studio uses one batch. See [capture tests and local Gaussian splatting](docs/capture-and-splats-2026-12-19.md) for the depth accuracy tradeoff and a separate offline viewer workflow.
 
+For an offline comparison of a trained capture and editable catalog objects, see [reviewed room layers](docs/reviewed-room-layers.md). The example includes a manually fitted kitchen, isolated model previews, furnished and empty Blender exports, and per-object mesh and splat controls.
+
 In Studio choose **Inspect AI estimate** or **Export AI estimate GLB**. The converter writes `room.learned.glb` beside any observed or completed result. Set `VIDEO_TO_3D_BLENDER` to a Blender executable to also write `room.learned.blend` with packed textures, object pivots and a keyframed source camera. Use a fresh output directory. Surfaces may be incomplete, mislabeled or misplaced. See [measurements, limitations and setup](docs/learned-depth-results-2026-12-19.md) for the three test videos.
 
 ### Review catalog shapes
