@@ -42,17 +42,19 @@ function check(o: Assembly) {
   const backing = info?.backing;
   const fit = info?.depth_fit;
   const percent = (n: number) => (100 * n).toFixed(1) + "%";
-  const method = fit ? (fit.slab ? "<br>Inferred top and thickness · " + percent(fit.adjusted_check) +
+  const method = fit ? (fit.slab ? "<br>Inferred rectangular top and thickness · " + percent(fit.adjusted_check) +
     " excluding possible obstructions" : "<br>Carved from masks") + "<br>Depth fit from " + fit.landmarks +
     " landmarks · Median fitting error " + percent(fit.before) + " → " + percent(fit.after) + " of face span"
     : info?.supported ? "<br>Inferred block with " + info.supported.posts + " vertical supports · " +
       info.supported.landmarks + " landmarks · Finish inferred · Previously " + percent(info.supported.previous_check) + " overlap"
+    : info?.outline?.sides ? "<br>Inferred " + info.outline.sides + "-sided outline" + (plane?.back_landmarks ? " · Inferred depth" : " · Uncertain depth")
     : plane?.surface_detail ? "<br>Thin surface detail · Contact and thickness inferred"
     : plane
-    ? (plane.contour ? "<br>Fitted from outlines · " : "<br>Fitted face · ") + (backing?.neighbors ? "inferred backing" : plane.back_landmarks ? "inferred depth" : "uncertain depth")
+    ? (plane.contour ? "<br>Box fitted from outlines · " : "<br>Box fitted to a flat face · ") + (backing?.neighbors ? "inferred backing" : plane.back_landmarks ? "inferred depth" : "uncertain depth")
     : info?.axial ? "<br>Fitted rotational profile"
     : info?.swept ? "<br>Fitted curved tube" + (info.attached ? " · Seated on support" : " · Contact uncertain")
     : extent === "silhouette" ? "<br>Carved from masks" : "";
+  const outline = info?.outline ? "<br>Before outline refinement " + percent(info.outline.box_check) + " on the same frame" : "";
   const recess = info?.recess?.host ? "<br>Inferred recess · Bottom uncertain"
     : info?.recess?.insert ? "<br>Inferred pocket" : "";
   const panel = plane?.panel;
@@ -70,7 +72,7 @@ function check(o: Assembly) {
   const sides = fit?.side_depth !== undefined ? "<br>Side depth estimated from multiple views" : "";
   const contact = info?.seated ? "<br>Inferred surface contact · Previously " + percent(info.seated.previous_check) + " overlap"
     : plane?.floor_contact || info?.backing?.floor_contact ? "<br>Inferred floor contact" : "";
-  return `<div class="check">${link}<span>${o.id} · Frame ${o.held_frame}<br>${Math.round(100 * o.held_iou)}% ${extent} overlap${front}${method}${sides}${contact}${glare}${recess}${joined}${span}${finish}${trimmed}</span></div>`;
+  return `<div class="check">${link}<span>${o.id} · Frame ${o.held_frame}<br>${Math.round(100 * o.held_iou)}% ${extent} overlap${front}${method}${outline}${sides}${contact}${glare}${recess}${joined}${span}${finish}${trimmed}</span></div>`;
 }
 const plan = roomPlan(recipe.objects);
 if (plan) await writeFile(join(delivery, "plan.svg"), plan);

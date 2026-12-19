@@ -313,7 +313,7 @@ pub(super) fn infer(
             continue;
         };
         let axis = plane.axis;
-        if axis == 2 || plane.back_landmarks > 0 {
+        if axis == 2 || plane.back_landmarks > 0 || surfaces[a.track.id].is_prism() {
             continue;
         }
         let sign = plane.front_sign;

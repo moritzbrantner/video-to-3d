@@ -386,6 +386,13 @@ pub(super) fn assemble(
             Some(hull::Profile::Seated { previous_check }) => {
                 row["seated"] = json!({"previous_check":previous_check});
             }
+            Some(hull::Profile::Outline {
+                sides,
+                box_fit,
+                box_check,
+            }) => {
+                row["outline"] = json!({"sides":sides,"box_fit":box_fit,"box_check":box_check});
+            }
             Some(hull::Profile::Axial) => {
                 row["axial"] = json!(true);
                 profiles.push((a.base.z, a.base.z + a.dims.z));

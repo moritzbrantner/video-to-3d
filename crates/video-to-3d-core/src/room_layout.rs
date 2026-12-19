@@ -411,6 +411,7 @@ fn fit_tracks(input: Fitting<'_>, axes: M) -> Solution<'_> {
                 let contact = surfaces[t.id]
                     .plane
                     .as_ref()
+                    .filter(|_| !surfaces[t.id].is_prism())
                     .and_then(|plane| hull::floor_contact(&t.free, plane, floor, &tops));
                 if !below(&t.free) && contact.is_none() {
                     return true;

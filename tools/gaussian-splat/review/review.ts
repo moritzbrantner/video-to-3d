@@ -23,6 +23,7 @@ type Diagnostic = {
   depth_fit?: { slab: boolean; side_depth?: number; landmarks: number; before: number; after: number; adjusted_check: number };
   inferred_finish?: boolean;
   uprights?: { check_frame: number }[];
+  outline?: { sides: number | null; box_fit: number; box_check: number };
   axial?: boolean;
   swept?: boolean;
   attached?: boolean;
@@ -255,11 +256,16 @@ async function start() {
         const info = diagnostics.find(d => d.track === id);
         const plane = info?.plane;
         desc.textContent += plane
-          ? (plane.contour ? " · Fitted from outlines · " : " · Flat face from ") + plane.landmarks + " landmarks" +
+          ? (info?.outline?.sides ? " · Inferred " + info.outline.sides + "-sided outline · " :
+            plane.contour ? " · Box fitted from outlines · " : " · Box fitted to a flat face · ") + plane.landmarks + " landmarks" +
             (plane.back_landmarks ? " · Depth inferred from a nearby plane" : info?.backing?.neighbors ? "" : " · Depth uncertain")
-          : info?.depth_fit?.slab ? " · Inferred top and thickness"
+          : info?.depth_fit?.slab ? " · Inferred rectangular top and thickness"
           : info?.supported ? "" : info?.axial ? " · Rotation inferred from upright outlines"
           : info?.swept ? " · Round section inferred along a curved outline" : " · Carved from masks";
+        if (info?.outline) {
+          desc.textContent += " · Before outline refinement " + (100 * info.outline.box_check).toFixed(1) +
+            "% overlap on the same frame";
+        }
         if (info?.depth_fit) {
           const fit = info.depth_fit;
           const percent = (n: number) => (n * 100).toFixed(1) + "%";
