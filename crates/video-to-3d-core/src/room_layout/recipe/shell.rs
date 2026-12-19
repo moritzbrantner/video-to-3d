@@ -1,11 +1,14 @@
 //! Complete an open architectural section around the inferred contents.
 use super::*;
+mod outline;
+mod passage;
 
 fn part(id: &str, kind: &str, pos: V, angle: i32, params: Value) -> Value {
     json!({"id":id,"label":id,"layer":"shell","kind":kind,"position":pos.as_slice(),"angle":angle,"params":params,"bounds":[]})
 }
 
 pub(super) struct WallEvidence<'a> {
+    pub extents: &'a [(V, V)],
     pub profiles: &'a [(f64, f64)],
     pub backs: &'a [(V, f64, bool)],
     pub landmarks: &'a [[f64; 3]],
@@ -68,6 +71,7 @@ fn ceiling(profiles: &[(f64, f64)], top: f64) -> Option<f64> {
 
 pub(super) fn build(
     accepted: &[Candidate],
+    aligned_back: Option<&str>,
     mut windows: Vec<Candidate>,
     objects: &mut Vec<Value>,
     diagnostics: &mut Vec<Value>,
@@ -137,8 +141,20 @@ pub(super) fn build(
         let fitted_wall = wall_evidence
             .as_ref()
             .is_some_and(|e| e.supports(y, edge, height));
+        // A wide, thin upright can bound the illustrative shell when
+        // it is the rear-most object and extends above the ground.
+        let rear_panel = angle == 0
+            && accepted.iter().any(|a| {
+                Some(a.track.id) == aligned_back
+                    && a.dims.y < 0.2 * a.dims.x
+                    && a.dims.x >= 0.5 * (hi.x - lo.x)
+                    && a.base.z > 0.
+                    && (a.bounds().1.y - edge).abs() < 0.02 * a.dims.x
+            });
         let plane = if let Some(window) = openings.get(&angle) {
             window.base.dot(&y).max(edge + 0.012)
+        } else if rear_panel {
+            edge
         } else if fitted_wall {
             edge + height * 0.001
         } else if back {
@@ -157,7 +173,9 @@ pub(super) fn build(
         } else {
             min.y = -plane;
         }
-        walls.push((angle, plane));
+        let inferred = rear_panel && !openings.contains_key(&angle);
+        let illustrative = !inferred && !fitted_wall && !back && !openings.contains_key(&angle);
+        walls.push((angle, plane, inferred, illustrative));
     }
     min.z = 0.;
     max.z = 0.;
@@ -166,6 +184,24 @@ pub(super) fn build(
     if size.x < 0.25 || size.y < 0.25 || size.max() > 22. || height > 6. || lo.z < -0.25 {
         return Err("Object placements do not define a plausible room section".into());
     }
+    let room = outline::Rect { lo: min, hi: max };
+    let directions = walls
+        .iter()
+        .filter(|(angle, _, _, illustrative)| !illustrative && !openings.contains_key(angle))
+        .map(|w| w.0)
+        .collect::<Vec<_>>();
+    let turns = wall_evidence
+        .as_ref()
+        .map(|e| outline::detect(room, &directions, accepted, e, height))
+        .unwrap_or_default();
+    let spans = outline::spans(room, &turns);
+    let name = |s: &str, i: usize| {
+        if i == 0 {
+            s.to_owned()
+        } else {
+            format!("{s}-{i}")
+        }
+    };
     if small {
         // A tabletop has no measured room boundaries. Keep the display surface
         // and inferred risers separate from every movable, color-sampled prop.
@@ -188,19 +224,20 @@ pub(super) fn build(
             }
         }
     } else {
-        objects.push(part(
-            "floor",
-            "floor",
-            mid,
-            0,
-            json!({"width":size.x,"length":size.y}),
-        ));
+        for (i, r) in spans.iter().enumerate() {
+            objects.push(part(
+                &name("floor", i),
+                "floor",
+                r.center(),
+                0,
+                json!({"width":r.size().x,"length":r.size().y}),
+            ));
+        }
     }
-    let enclosed = walls.iter().any(|(angle, _)| *angle == 180);
-    for (i, (angle, plane)) in walls.into_iter().enumerate() {
+    let enclosed = walls.iter().any(|(angle, ..)| *angle == 180);
+    for (i, (angle, plane, rear_panel, illustrative)) in walls.into_iter().enumerate() {
         let x = right(angle);
-        let origin = x * mid.dot(&x) + depth(angle) * plane;
-        let width = size.dot(&x.abs());
+        let (origin, width) = outline::segment(room, angle, plane, &turns);
         let mut params = json!({"width":width,"height":height});
         if grounded {
             params["trim_scale"] = json!(height / 2.6);
@@ -227,9 +264,37 @@ pub(super) fn build(
                 ));
             }
         }
-        objects.push(part(&format!("wall-{i}"), "wall", origin, angle, params));
+        let mut wall = part(&format!("wall-{i}"), "wall", origin, angle, params);
+        if rear_panel {
+            wall["inferred_from_panel"] = json!(aligned_back);
+        }
+        if illustrative {
+            wall["illustrative"] = json!(true);
+        }
+        objects.push(wall);
     }
-    let area = size.x * size.y;
+    for (i, t) in turns.iter().enumerate() {
+        for (j, (angle, origin, width)) in t.returns().into_iter().enumerate() {
+            let mut wall = part(
+                &format!("return-{i}-{j}"),
+                "wall",
+                origin,
+                angle,
+                json!({"width":width,"height":height,"trim_scale":height/2.6}),
+            );
+            wall["return_landmarks"] = json!(t.landmarks);
+            if let Some((opening, views)) = projection
+                .as_ref()
+                .and_then(|p| passage::find(p, angle, origin, width, height))
+            {
+                wall["params"]["opening"] = opening;
+                wall["params"]["jamb"] = json!(height * 0.027);
+                wall["passage_views"] = json!(views);
+            }
+            objects.push(wall);
+        }
+    }
+    let area = spans.iter().map(|r| r.size().x * r.size().y).sum::<f64>();
     let mut lights = vec![];
     let mut light = |layer: &str, name: &str, p: V, t: V, power: f64, radius: f64| {
         lights.push(json!({"layer":layer,"light":{"name":name,"position":p.as_slice(),"target":t.as_slice(),"power":power,"size":radius,"tint":[1.,0.93,0.84]}}));
@@ -278,17 +343,19 @@ pub(super) fn build(
         }
     }
     if !small {
-        let mut slab = part(
-            "ceiling",
-            "slab",
-            mid + V::z() * (height + 0.03),
-            0,
-            json!({"size":[size.x,size.y,0.06],"finish":"ceiling"}),
-        );
-        if aligned.is_some() {
-            slab["aligned_tops"] = json!(true);
+        for (i, r) in spans.iter().enumerate() {
+            let mut slab = part(
+                &name("ceiling", i),
+                "slab",
+                r.center() + V::z() * (height + 0.03),
+                0,
+                json!({"size":[r.size().x,r.size().y,0.06],"finish":"ceiling"}),
+            );
+            if aligned.is_some() {
+                slab["aligned_tops"] = json!(true);
+            }
+            objects.push(slab);
         }
-        objects.push(slab);
     }
     if !grounded && accepted.iter().all(|a| a.track.spec.fit == Mode::Hull) {
         let view = |id: &str, direction: V| {
@@ -412,6 +479,7 @@ mod tests {
             };
             let supports = |rise, count| {
                 WallEvidence {
+                    extents: &[],
                     backs: &backs[..count],
                     profiles: &[],
                     landmarks: &points(rise),

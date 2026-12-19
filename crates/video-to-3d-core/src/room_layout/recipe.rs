@@ -10,6 +10,7 @@ mod uprights;
 mod wall_patch;
 
 pub(super) struct Scene<'a> {
+    pub aligned_back: Option<&'a str>,
     pub regions: &'a [crate::SurfaceEvidenceRegion],
     pub landmarks: &'a [[f64; 3]],
     pub grounded: bool,
@@ -166,6 +167,7 @@ pub(super) fn assemble(
     scene: Scene,
 ) -> Result<Value, String> {
     let Scene {
+        aligned_back,
         regions,
         landmarks,
         grounded,
@@ -342,6 +344,7 @@ pub(super) fn assemble(
     } else {
         BTreeMap::new()
     };
+    let mut extents = vec![];
     let mut backs = vec![];
     let mut profiles = vec![];
     for a in &accepted {
@@ -491,6 +494,12 @@ pub(super) fn assemble(
             }
             crate::EvidenceOrigin::GenerativeCompletion
         };
+        extents.push(bounds.iter().skip(1).fold((lo, hi), |(p, q), b| {
+            (
+                p.inf(&V::from_row_slice(&b[..3])),
+                q.sup(&V::from_row_slice(&b[3..])),
+            )
+        }));
         let mut label = a
             .track
             .spec
@@ -544,10 +553,12 @@ pub(super) fn assemble(
     views.dedup_by_key(|v| v.frame);
     let (lights, views) = shell::build(
         &accepted,
+        aligned_back,
         windows,
         &mut objects,
         &mut diagnostics,
         grounded.then_some(shell::WallEvidence {
+            extents: &extents,
             backs: &backs,
             profiles: &profiles,
             landmarks,
@@ -562,6 +573,43 @@ pub(super) fn assemble(
     )?;
     if objects.iter().any(|o| o["aligned_tops"] == true) {
         assumption.push_str(" Ceiling height inferred from matching tops of suspended objects.");
+    }
+    if let Some(id) = objects
+        .iter()
+        .find_map(|o| o["inferred_from_panel"].as_str())
+    {
+        assumption.push_str(&format!(" Rear wall inferred from the outer edge of {id}."));
+    }
+    let illustrative = objects
+        .iter()
+        .filter(|o| o["illustrative"] == true)
+        .filter_map(|o| o["id"].as_str())
+        .collect::<Vec<_>>();
+    if !illustrative.is_empty() {
+        assumption.push_str(&format!(
+            " Illustrative wall positions without measured support include {}.",
+            illustrative.join(", ")
+        ));
+    }
+    let turns = objects
+        .iter()
+        .filter_map(|o| o["return_landmarks"].as_u64())
+        .step_by(2)
+        .collect::<Vec<_>>();
+    if !turns.is_empty() {
+        assumption.push_str(&format!(
+            " {} recessed corners inferred from {} landmarks. Interior openings remain uncertain.",
+            turns.len(),
+            turns.iter().sum::<u64>()
+        ));
+    }
+    for o in &objects {
+        if let Some(views) = o["passage_views"].as_u64() {
+            assumption.push_str(&format!(
+                " Possible passage on {} inferred from {views} images and recessed features.",
+                o["id"].as_str().unwrap_or_default()
+            ));
+        }
     }
     let patches = objects
         .iter()

@@ -189,6 +189,7 @@ pub fn infer_with_catalog(
         axes,
     } = solution;
     let scene = recipe::Scene {
+        aligned_back: aligned.as_ref().map(|(_, back, _)| back.as_str()),
         regions: &regions,
         landmarks: landmarks.as_deref().unwrap_or_default(),
         grounded,
