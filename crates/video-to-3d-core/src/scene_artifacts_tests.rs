@@ -1952,3 +1952,12 @@ mod derived_lineage_acceptance;
 
 #[path = "derived_lineage_regression_tests.rs"]
 mod derived_lineage_regressions;
+
+#[test]
+fn single_small_idat_can_expand_across_many_output_chunks() {
+    let rgba = [19, 46, 99, 255].repeat(768 * 512);
+    let png = crate::textured_glb::encode_png_rgb(768, 512, &rgba).unwrap();
+    assert!(png.len() < 65536);
+    let rgb = decode_png_rgb8_with_cancel(&png, 768, 512, || false).unwrap();
+    assert_eq!(rgb, [19, 46, 99].repeat(768 * 512));
+}

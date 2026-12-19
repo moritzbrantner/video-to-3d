@@ -1293,18 +1293,16 @@ fn inflate_zlib_exact<'a>(
     // alone), one scratch chunk at a time.
     let mut out = Vec::new();
     let mut scratch = vec![0_u8; CHUNK];
-    let mut pieces = parts.flat_map(|part| part.chunks(CHUNK)).peekable();
+    let mut pieces = parts.flat_map(|part| part.chunks(CHUNK));
     let mut input = pieces.next().unwrap_or_default();
     loop {
         if is_canceled() {
             return Err("PNG decoding was canceled".into());
         }
-        let flush = if pieces.peek().is_none() {
-            MZFlush::Finish
-        } else {
-            MZFlush::None
-        };
-        let result = inflate(&mut state, input, &mut scratch, flush);
+        // Finish on the first call requires the entire output to fit in
+        // scratch, even when a tiny IDAT expands to many chunks. Stream
+        // until the decoder reports the end of the zlib stream instead.
+        let result = inflate(&mut state, input, &mut scratch, MZFlush::None);
         input = &input[result.bytes_consumed..];
         if out.len() + result.bytes_written > expected {
             return Err(mismatch());
