@@ -61,7 +61,10 @@ if ! python_check 'from mapanything.models import MapAnything; from mapanything.
   command -v uv >/dev/null 2>&1 || error 'missing uv; install it (for example: pipx install uv)'
   if [[ ! -d "$source_dir" ]]; then
     mkdir -p "$(dirname "$source_dir")"
-    git clone --depth 1 https://github.com/facebookresearch/map-anything.git "$source_dir"
+    git init --quiet "$source_dir"
+    git -C "$source_dir" remote add origin https://github.com/facebookresearch/map-anything.git
+    git -C "$source_dir" fetch --depth 1 origin 3d10cf7a3016fc0f9bb13a071ee66c47b10be0d9
+    git -C "$source_dir" checkout --detach FETCH_HEAD
   elif ! git -C "$source_dir" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
     error "existing MapAnything source directory is not a Git checkout: $source_dir"
   fi

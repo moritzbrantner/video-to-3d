@@ -1,0 +1,35 @@
+#!/bin/sh
+# Use the same optional local PyTorch environment as the MapAnything smoke test.
+set -eu
+if [ "$#" -lt 2 ] || [ "$#" -gt 5 ]; then
+  echo 'Usage: run.sh KEYFRAMES_JSON OUTPUT_GLB [--registration REGISTERED_JSON] [INVENTORY_JSON]' >&2
+  exit 2
+fi
+here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+root=$(CDPATH='' cd -- "$here/../.." && pwd)
+cache="${XDG_CACHE_HOME:-$HOME/.cache}/video-to-3d"
+python=${MAPANYTHING_PYTHON:-${MAPANYTHING_VENV:-$cache/mapanything-venv}/bin/python}
+binary=${VIDEO_TO_3D_CLI:-"$root/target/release/video-to-3d"}
+profile=${VIDEO_TO_3D_LEARNED_DEPTH:-int8}
+if [ ! -x "$python" ]; then
+  echo "Local learned preview unavailable. Run scripts/setup_mapanything.sh to install the optional runtime." >&2
+  exit 1
+fi
+if [ ! -x "$binary" ]; then
+  echo 'Build the native CLI with cargo build --release -p video-to-3d-cli first.' >&2
+  exit 1
+fi
+if [ "$profile" = da3-base ]; then
+  export PYTHONPATH="$cache/da3-3d835ec1${PYTHONPATH:+:$PYTHONPATH}"
+  if [ ! -d "$cache/da3-3d835ec1/depth_anything_3" ]; then
+    echo 'Depth Anything 3 Base needs tools/learned-depth/setup-da3.sh.' >&2
+    exit 1
+  fi
+fi
+scratch=$(mktemp -d)
+trap 'rm -rf "$scratch"' EXIT
+"$python" "$here/infer.py" "$1" "$scratch/grids.json" --profile "$profile" >&2
+manifest=$1
+output=$2
+shift 2
+"$binary" learned-surface "$manifest" "$scratch/grids.json" "$output" "$@"
