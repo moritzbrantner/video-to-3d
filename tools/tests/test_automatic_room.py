@@ -95,3 +95,47 @@ class AutomaticRoom(unittest.TestCase):
             args.prompt = ['chair', 'chair']
             with self.assertRaises(ValueError):
                 app.configure(args)
+
+    def test_selects_additional_pass_without_changing_primary_prompts(self):
+        with runner() as app:
+            args = app.argparse.Namespace(catalog=app.DEFAULT_CATALOG, video=True,
+                                          prompt=None, profile='kitchen', silhouettes=True)
+            catalog, primary = app.configure(args)
+            self.assertEqual(primary, catalog['prompts']['kitchen'])
+            self.assertEqual(args.details, ['faucet'])
+            self.assertNotIn('faucet', primary)
+            args.profile = 'tabletop'
+            app.configure(args)
+            self.assertEqual(args.details, [])
+            args.detail_prompt = ['hook']
+            app.configure(args)
+            self.assertEqual(args.details, ['hook'])
+            args.detail_prompt = ['dice']
+            with self.assertRaises(ValueError):
+                app.configure(args)
+
+    def test_replays_only_the_supplemental_pass_when_primary_is_cached(self):
+        with tempfile.TemporaryDirectory() as tmp, runner() as app:
+            root = Path(tmp)
+            frames = root / 'keyframes.json'
+            (root / 'pixel').write_bytes(bytes(4))
+            all_frames = [dict(frame_index=i, pixels='pixel', width=1, height=1,
+                               content_hash='sha256:' + hashlib.sha256(bytes(4)).hexdigest()) for i in range(9)]
+            frames.write_text(json.dumps(dict(schema_version=1, frames=all_frames)))
+            primary = root / 'cached.json'
+            primary.write_text(json.dumps(dict(vocabulary=dict(terms=['door']), frames=all_frames[1::2])))
+            calls = []
+
+            def execute(*args, output, gpu=False):
+                calls.append((args, gpu))
+                output.write_text(json.dumps(dict(tracks=[{}])))
+
+            with patch.object(app, 'run', side_effect=execute):
+                app.detect(frames, root, [], ['handle'], primary=primary)
+            self.assertEqual(len(calls), 2)
+            subset = json.loads((root / 'sample/keyframes.json').read_text())
+            self.assertEqual([f['frame_index'] for f in subset['frames']], [1, 3, 5, 7])
+            self.assertEqual(calls[0], ((app.BIN / 'video-to-3d', 'detect',
+                                         root / 'sample/keyframes.json', 'handle'), True))
+            self.assertEqual(calls[1], ((app.EXAMPLES / 'room_layout', '--combine-inventories',
+                                         primary, root / 'detail.json'), False))

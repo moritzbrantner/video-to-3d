@@ -5,6 +5,7 @@
     "tabletop": ["globe","dice","teddy bear"],
     "furniture": ["chair","table","armchair","sofa","bookcase","desk","floor lamp","stool"]
   },
+  "detail_prompts": {"kitchen":["faucet"]},
   "models": [
     {"labels":["microwave"], "fit":"front", "size":[0.75,0.055,0.39], "builder":"microwave", "depth":0.39, "rank":5, "elevation":1.33},
     {"labels":["oven"], "fit":"front", "size":[0.762,0.06,0.915], "builder":"range_cooker", "depth":0.65, "rank":4, "elevation":0, "name":"Range"},
