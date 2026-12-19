@@ -1,6 +1,6 @@
 //! Attribute existing multi-view surface triangles to stationary, mask-supported identities.
 use crate::object_identity::{
-    identify_objects, inside, project, FrameCamera, MotionClass, FRONT_DEPTH_BAND,
+    identify_objects, project, FrameCamera, MotionClass, ObservationIndex, FRONT_DEPTH_BAND,
 };
 use crate::object_masks::{check_object_masks, MaskConsistency, MaskQuality};
 use crate::scene_project::ContentHash;
@@ -25,6 +25,7 @@ impl ObjectSurfacePartition {
 struct MaskView<'a> {
     camera: &'a FrameCamera,
     observation: &'a SemanticObservation,
+    index: ObservationIndex<'a>,
     depth: f64,
 }
 
@@ -48,9 +49,7 @@ impl MaskView<'_> {
             let Some((uv, z)) = project(self.camera, *point) else {
                 return false;
             };
-            if (z - self.depth).abs() > FRONT_DEPTH_BAND * self.depth
-                || !inside(self.observation, uv)
-            {
+            if (z - self.depth).abs() > FRONT_DEPTH_BAND * self.depth || !self.index.contains(uv) {
                 return false;
             }
             *pixel = uv;
@@ -80,7 +79,7 @@ impl MaskView<'_> {
                     (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0])
                 });
                 if (side.iter().all(|s| *s >= 0.) || side.iter().all(|s| *s <= 0.))
-                    && !inside(self.observation, p)
+                    && !self.index.contains(p)
                 {
                     return false;
                 }
@@ -98,6 +97,29 @@ pub fn partition_object_surfaces(
     inventory_hash: ContentHash,
     dimensions: [u32; 2],
     focal: Option<f32>,
+) -> Result<ObjectSurfacePartition, String> {
+    partition_with_matches(
+        evidence,
+        inventory,
+        inventory_hash,
+        dimensions,
+        focal,
+        |_, _, _, _| {},
+    )
+}
+
+pub(crate) fn partition_with_matches(
+    evidence: &ReconstructionEvidenceView<'_>,
+    inventory: &SemanticInventoryArtifact,
+    inventory_hash: ContentHash,
+    dimensions: [u32; 2],
+    focal: Option<f32>,
+    mut match_group: impl FnMut(
+        &crate::object_identity::SceneObject,
+        &[(&SemanticObservation, &FrameCamera)],
+        &[[f64; 3]],
+        &ObjectSurfacePartition,
+    ),
 ) -> Result<ObjectSurfacePartition, String> {
     let mut partition = ObjectSurfacePartition {
         groups: vec![None; evidence.triangles.len()],
@@ -175,6 +197,7 @@ pub fn partition_object_surfaces(
         .iter()
         .filter_map(|u| u.observation.as_ref())
         .collect();
+    let mut matches = Vec::new();
     let mut claimed = vec![false; evidence.triangles.len()];
     for obj in &identities.objects {
         if ambiguous.contains(&obj.id)
@@ -195,9 +218,11 @@ pub fn partition_object_surfaces(
                     && !uncertain.contains(&m.observation)
             })
             .filter_map(|m| {
+                let observation = *observations.get(&m.observation)?;
                 Some(MaskView {
                     camera: cameras.iter().find(|c| c.frame_index == m.frame_index)?,
-                    observation: observations.get(&m.observation)?,
+                    observation,
+                    index: ObservationIndex::new(observation),
                     depth: obj
                         .locations
                         .iter()
@@ -209,6 +234,13 @@ pub fn partition_object_surfaces(
         if views.len() < 2 {
             continue;
         }
+        matches.push((
+            obj,
+            views
+                .iter()
+                .map(|v| (v.observation, v.camera))
+                .collect::<Vec<_>>(),
+        ));
         let group = partition.objects.len();
         partition.objects.push((obj.id.clone(), obj.label.clone()));
         for (index, face) in evidence.triangles.iter().enumerate() {
@@ -232,6 +264,11 @@ pub fn partition_object_surfaces(
                 partition.groups[index] = (!claimed[index]).then_some(group);
                 claimed[index] = true;
             }
+        }
+    }
+    for (i, (obj, views)) in matches.iter().enumerate() {
+        if partition.groups.contains(&Some(i)) {
+            match_group(obj, views, &points, &partition);
         }
     }
     Ok(partition)

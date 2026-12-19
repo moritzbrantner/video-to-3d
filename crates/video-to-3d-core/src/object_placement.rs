@@ -28,7 +28,7 @@
 //! Nothing here changes cameras, the reconstructed geometry or the candidate
 //! meshes: a placement is a transform plus its evidence.
 
-mod multi_view_fit;
+pub(crate) mod multi_view_fit;
 
 use crate::object_generation::ObjectGenerationArtifact;
 use crate::object_identity::{front_points, FrameCamera, ObjectCategory, ObjectIdentityArtifact};

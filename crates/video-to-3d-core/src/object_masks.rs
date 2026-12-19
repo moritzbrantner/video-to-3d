@@ -12,7 +12,9 @@
 //! so consumers never re-run segmentation. Nothing here changes cameras,
 //! geometry, masks or identities.
 
-use crate::object_identity::{front_points, inside, project, FrameCamera, ObjectIdentityArtifact};
+use crate::object_identity::{
+    front_points, project, FrameCamera, ObjectIdentityArtifact, ObservationIndex,
+};
 use crate::scene_project::ContentHash;
 use crate::semantic_inventory::{SegmentationStatus, SemanticInventoryArtifact};
 use serde::{Deserialize, Serialize};
@@ -286,9 +288,10 @@ pub fn check_object_masks(
                         ),
                     )
                 } else {
+                    let index = ObservationIndex::new(observation);
                     let inside_count = reprojected
                         .iter()
-                        .filter(|pixel| inside(observation, **pixel))
+                        .filter(|pixel| index.contains(**pixel))
                         .count();
                     let value = inside_count as f64 / reprojected.len() as f64;
                     let consistency = if value >= MIN_MASK_SUPPORT {

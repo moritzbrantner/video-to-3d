@@ -435,3 +435,143 @@ fn only_multi_view_mask_supported_front_faces_become_object_surfaces() {
     }
     assert_eq!(classify(&case.inventory), [None, None]);
 }
+
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn catalog_review_preserves_the_original_surface_and_camera_authority() {
+    use crate::colmap_surface::export_learned;
+    use crate::semantic_inventory::SemanticTrack;
+    use crate::{FrameInput, ReconstructionRequest};
+    use serde_json::{json, Value};
+
+    let mut case = Case::new(vec![]);
+    let inventory = &mut case.inventory;
+    inventory.vocabulary.terms.push("sign".into());
+    inventory.frames.truncate(3);
+    let observations = (0..3)
+        .map(|i| case.observe("sign", i, &[[-0.4, -0.25, 3.], [0.4, 0.25, 3.]], Some(0.95)))
+        .collect();
+    case.inventory.tracks.push(SemanticTrack {
+        id: "track".into(),
+        label: "sign".into(),
+        observations,
+        association_confidence: 0.99,
+    });
+    let request = ReconstructionRequest {
+        frames: (0..3)
+            .map(|_| FrameInput {
+                width: W,
+                height: H,
+                rgba: vec![120; (W * H * 4) as usize],
+            })
+            .collect(),
+        options: Default::default(),
+    };
+    let run = |case: &mut Case, partial: bool| {
+        let views: Vec<_> = case
+            .inventory
+            .frames
+            .iter_mut()
+            .enumerate()
+            .map(|(i, f)| {
+                f.content_hash = ContentHash::of_bytes(&request.frames[i].rgba);
+                let cam = camera(i);
+                // Parallel cameras see a plane. Remove the right side from every
+                // depth map while keeping all three image masks complete.
+                let depth: Vec<_> = (0..W * H / 16)
+                    .map(|k| {
+                        let x = (k % (W / 4)) * 4;
+                        if partial && x + 15 * i as u32 > 165 {
+                            0.
+                        } else {
+                            3.
+                        }
+                    })
+                    .collect();
+                json!({"frame":i,"content_hash":f.content_hash,"width":W,"height":H,
+                "orientation":cam.rotation,"center":cam.translation.map(|v|-v),
+                "focal_pixels":FOCAL,"depth":depth})
+            })
+            .collect();
+        case.inventory.validate().unwrap();
+        let data = json!({"version":1,"model":"synthetic","revision":"1","stride":4,"views":views});
+        export_learned(
+            &request,
+            serde_json::from_value(data).unwrap(),
+            None,
+            Some((
+                &case.inventory,
+                ContentHash::of_bytes(case.inventory.to_json().as_bytes()),
+            )),
+        )
+        .unwrap()
+    };
+    let (source, report) = run(&mut case, true);
+    assert_eq!(report.catalog.len(), 1);
+    let fit = &report.catalog[0];
+    assert!(fit.proposed, "{}", serde_json::to_string(fit).unwrap());
+    assert_eq!(fit.fitting_frames, [0, 2]);
+    assert_eq!(fit.heldout_frame, Some(1));
+    assert_eq!(fit.median_rgb_error, Some(0));
+    assert!(fit.heldout_iou.unwrap() > 0.85);
+    let read = |bytes: &[u8]| -> Value {
+        gltf::Gltf::from_slice(bytes).unwrap();
+        let size = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+        serde_json::from_slice(&bytes[20..20 + size]).unwrap()
+    };
+    let original = read(&source);
+    let review = read(&report.catalog_glb.unwrap());
+    let meta = &review["asset"]["extras"]["video_to_3d"];
+    assert_eq!(meta["geometry_origin"], "mixed");
+    let material_faces: u64 = review["materials"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["extras"]["video_to_3d"]["triangles"].as_u64().unwrap())
+        .sum();
+    assert_eq!(meta["triangles"], material_faces);
+    assert_eq!(fit.review.as_ref().unwrap().camera.frame_index, 1);
+    assert_eq!(
+        meta["accepted_camera_evidence"],
+        original["asset"]["extras"]["video_to_3d"]["accepted_camera_evidence"]
+    );
+    assert_eq!(
+        original["nodes"][1]["extras"]["video_to_3d"]["role"],
+        "learned_object_surface"
+    );
+    assert!(original["asset"]["extras"]["video_to_3d"]
+        .get("catalog")
+        .is_none());
+    let node = &review["nodes"][1]["extras"]["video_to_3d"];
+    assert_eq!(node["geometry_origin"], "generative_completion");
+    assert_eq!(node["needs_review"], true);
+    assert_eq!(node["object_id"], fit.object);
+    assert_eq!(original["meshes"][0], review["meshes"][0]);
+    // A tiny but consistently tracked detection must not become a detailed mesh.
+    for obs in &mut case.inventory.observations {
+        let (bbox, mask) = mask_around(obs.frame_index, &[[-0.09, -0.09, 3.], [0.09, 0.09, 3.]]);
+        obs.bbox = bbox;
+        obs.mask = Some(mask);
+    }
+    let (_, tiny) = run(&mut case, false);
+    assert!(tiny.catalog_glb.is_none());
+    assert!(tiny.catalog[0].reason.contains("image detail"));
+}
+
+#[test]
+fn indexed_foreground_matches_the_original_at_run_and_box_boundaries() {
+    let mut case = Case::new(vec![]);
+    case.observe("toy", 0, &[[-2., -2., 3.], [0.2, 0.2, 3.]], Some(0.9));
+    let observation = &case.inventory.observations[0];
+    assert_eq!(observation.mask.as_ref().unwrap().counts[0], 0);
+    let index = ObservationIndex::new(observation);
+    for y in -1..=H as i32 {
+        for x in -1..=W as i32 {
+            let p = [x as f64 + 0.5, y as f64 + 0.5];
+            assert_eq!(
+                index.contains(p),
+                crate::object_identity::inside(observation, p)
+            );
+        }
+    }
+}

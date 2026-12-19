@@ -26,7 +26,7 @@
 
 use crate::scene_project::ContentHash;
 use crate::semantic_inventory::{
-    SegmentationStatus, SemanticInventoryArtifact, SemanticMask, SemanticObservation,
+    SegmentationStatus, SemanticInventoryArtifact, SemanticObservation,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -256,11 +256,48 @@ impl ObjectIdentityArtifact {
     }
 }
 
-fn mask_contains(mask: &SemanticMask, column: u32, row: u32) -> bool {
+/// Prefix sums let a dense grid sample a mask repeatedly without expanding it.
+pub(crate) struct ObservationIndex<'a> {
+    observation: &'a SemanticObservation,
+    ends: Vec<u64>,
+}
+
+impl<'a> ObservationIndex<'a> {
+    pub(crate) fn new(observation: &'a SemanticObservation) -> Self {
+        let mut end = 0;
+        let ends = observation
+            .mask
+            .iter()
+            .flat_map(|mask| &mask.counts)
+            .map(|run| {
+                end += *run;
+                end
+            })
+            .collect();
+        Self { observation, ends }
+    }
+
+    pub(crate) fn contains(&self, pixel: [f64; 2]) -> bool {
+        contains(self.observation, pixel, Some(&self.ends))
+    }
+}
+
+fn contains(observation: &SemanticObservation, [x, y]: [f64; 2], ends: Option<&[u64]>) -> bool {
+    let [x0, y0, x1, y1] = observation.bbox;
+    if !(x >= x0 && x < x1 && y >= y0 && y < y1) {
+        return false;
+    }
+    let Some(mask) = &observation.mask else {
+        return true;
+    };
+    let (column, row) = (x.floor() as u32, y.floor() as u32);
     if column >= mask.width || row >= mask.height {
         return false;
     }
     let pixel = u64::from(row) * u64::from(mask.width) + u64::from(column);
+    if let Some(ends) = ends {
+        return ends.partition_point(|end| *end <= pixel) % 2 == 1;
+    }
     let mut position = 0_u64;
     for (index, &run) in mask.counts.iter().enumerate() {
         if pixel < position + run {
@@ -272,15 +309,7 @@ fn mask_contains(mask: &SemanticMask, column: u32, row: u32) -> bool {
 }
 
 pub(crate) fn inside(observation: &SemanticObservation, pixel: [f64; 2]) -> bool {
-    let [x0, y0, x1, y1] = observation.bbox;
-    let [x, y] = pixel;
-    if !(x >= x0 && x < x1 && y >= y0 && y < y1) {
-        return false;
-    }
-    match &observation.mask {
-        Some(mask) => mask_contains(mask, x.floor() as u32, y.floor() as u32),
-        None => true,
-    }
+    contains(observation, pixel, None)
 }
 
 /// Localize an observation with the accepted points that project inside it.
@@ -306,11 +335,12 @@ pub(crate) fn front_points(
     camera: &FrameCamera,
     points: &[[f64; 3]],
 ) -> Vec<(f64, [f64; 3])> {
+    let index = ObservationIndex::new(observation);
     let hits: Vec<(f64, [f64; 3])> = points
         .iter()
         .filter_map(|point| {
             let (pixel, depth) = project(camera, *point)?;
-            inside(observation, pixel).then_some((depth, *point))
+            index.contains(pixel).then_some((depth, *point))
         })
         .collect();
     let nearest = hits

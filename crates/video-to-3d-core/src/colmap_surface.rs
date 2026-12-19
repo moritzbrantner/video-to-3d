@@ -3,9 +3,7 @@
 use crate::multi_view::RegisteredCamera;
 use crate::registered_sparse::RegisteredSparseInput;
 use crate::surface_materials::{bake_verified_grids, ReferenceImage, SeamProjection};
-use crate::textured_glb::{
-    encode_textured_glb_controlled, CameraProviderMetadata, GridCalibration,
-};
+use crate::textured_glb::{build_textured_surface, CameraProviderMetadata, GridCalibration};
 use crate::*;
 pub use learned::{export_learned, LearnedDepth};
 use nalgebra::Vector3;
@@ -56,6 +54,12 @@ pub struct SurfaceReport {
     pub textured_triangles: usize,
     pub object_surfaces: usize,
     pub object_triangles: usize,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub catalog: Vec<crate::object_catalog::Match>,
+    #[serde(skip)]
+    pub catalog_glb: Option<Vec<u8>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub catalog_error: Option<String>,
     /// Where accepted geometry was lost on its way from depth samples to the exported surface.
     pub diagnostics: SurfaceDiagnostics,
 }
@@ -665,18 +669,24 @@ fn export_grids(
             focal_pixels: focal as f32,
         }),
     )?;
+    let mut catalog = Vec::new();
     let partition = inventory
         .map(|(inventory, hash)| {
-            crate::object_surface::partition_object_surfaces(
+            crate::object_surface::partition_with_matches(
                 &evidence,
                 inventory,
                 hash,
                 [width, height],
                 Some(focal as f32),
+                |object, views, points, partition| {
+                    catalog.push(crate::object_catalog::match_object(
+                        object, views, points, partition, &evidence, request,
+                    ));
+                },
             )
         })
         .transpose()?;
-    let bytes = encode_textured_glb_controlled(
+    let mut surface = build_textured_surface(
         &evidence,
         &bake,
         None,
@@ -718,7 +728,15 @@ fn export_grids(
     } else {
         None
     };
+    let bytes = surface.pack(&mut control)?;
+    let (catalog_glb, catalog_error) = match surface.catalog(&catalog, &mut control) {
+        Ok(glb) => (glb, None),
+        Err(error) => (None, Some(error)),
+    };
     let report = SurfaceReport {
+        catalog,
+        catalog_glb,
+        catalog_error,
         preview,
         registered_views: cameras.len(),
         reference_views: references.len(),
