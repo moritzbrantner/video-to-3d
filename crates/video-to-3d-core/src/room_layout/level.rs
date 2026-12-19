@@ -141,3 +141,144 @@ mod contact_tests {
         assert!(!straddles(&a, &vs, &panel));
     }
 }
+
+// An independently tracked upright surface must agree with the horizontal
+// footprint. Choose the axis pointing away from the observing cameras.
+fn paired_axes(top: M, front: V) -> Option<M> {
+    let up = top.row(2).transpose();
+    if up.z < 0.97 || front.dot(&up).abs() > 0.16 {
+        return None;
+    }
+    let y = (0..2)
+        .map(|k| top.row(k).transpose())
+        .max_by(|a, b| a.dot(&front).abs().total_cmp(&b.dot(&front).abs()))?;
+    if y.dot(&front).abs() < 0.98 {
+        return None;
+    }
+    let y = -y * y.dot(&front).signum();
+    let x = y.cross(&up);
+    Some(M::from_rows(&[
+        x.transpose(),
+        y.transpose(),
+        up.transpose(),
+    ]))
+}
+
+// Recompute tight bounds from the rotated geometry. Rotating a bounding
+// box instead can enlarge the object and introduce spurious collisions.
+pub(super) fn rotated_fit(fit: &Fit, vertices: &[[f64; 3]], rotation: M) -> Fit {
+    let mut lo = V::repeat(f64::INFINITY);
+    let mut hi = -lo;
+    for &p in vertices {
+        let q = rotation * (V::from(p).component_mul(&fit.size) + fit.center);
+        lo = lo.inf(&q);
+        hi = hi.sup(&q);
+    }
+    let mut placed = fit.clone();
+    placed.size = hi - lo;
+    placed.center = (hi + lo) * 0.5;
+    placed.scale = placed.size.max();
+    placed
+}
+
+impl Solution<'_> {
+    pub(super) fn align_measured_faces(&mut self) -> Option<(String, String, f64)> {
+        if self.grounded || self.tracks.iter().any(|t| t.spec.fit != Mode::Hull) {
+            return None;
+        }
+        let selected = recipe::selected_hulls(
+            self.tracks.iter().map(|t| (t, self.surfaces[t.id].check)),
+            1.,
+        );
+        if selected.iter().any(|t| {
+            let s = &self.surfaces[t.track.id];
+            s.plane.is_some()
+                || matches!(
+                    s.profile,
+                    Some(hull::Profile::Axial | hull::Profile::Sweep { .. })
+                )
+        }) {
+            return None;
+        }
+        let faces = || {
+            selected
+                .iter()
+                .filter_map(|t| match self.surfaces[t.track.id].profile {
+                    Some(hull::Profile::DepthFit(d)) => Some((t.track.id, d)),
+                    _ => None,
+                })
+        };
+        let (top, h) = faces()
+            .filter(|(_, d)| d.slab && d.side_depth.is_some())
+            .max_by_key(|(_, d)| d.landmarks)?;
+        let (back, rotation) = faces().filter(|(_, d)| !d.slab).find_map(|(id, d)| {
+            paired_axes(h.basis, d.basis.row(2).transpose()).map(|r| (id, r))
+        })?;
+        let mut next = self.tracks.clone();
+        for t in &mut next {
+            t.free = rotated_fit(&t.free, &self.surfaces[t.id].vertices, rotation);
+            if t.free.size.min() <= 1e-8 {
+                return None;
+            }
+            for v in t.views.iter_mut().chain([&mut t.held]) {
+                v.eye = rotation * v.eye;
+                v.rotation *= rotation.transpose();
+            }
+        }
+        let proposed =
+            recipe::selected_hulls(next.iter().map(|t| (t, self.surfaces[t.id].check)), 1.);
+        if proposed.len() != selected.len()
+            || !selected
+                .iter()
+                .all(|a| proposed.iter().any(|b| b.track.id == a.track.id))
+        {
+            return None;
+        }
+        let result = (
+            top.to_owned(),
+            back.to_owned(),
+            rotation[(2, 2)].clamp(-1., 1.).acos().to_degrees(),
+        );
+        for (old, new) in self.tracks.iter().zip(&next) {
+            for p in &mut self.surfaces.get_mut(old.id)?.vertices {
+                let q = rotation * (V::from(*p).component_mul(&old.free.size) + old.free.center);
+                *p = (q - new.free.center).component_div(&new.free.size).into();
+            }
+        }
+        if let Some(points) = self.landmarks.as_mut() {
+            for p in points {
+                *p = (rotation * V::from(*p)).into();
+            }
+        }
+        self.tracks = next;
+        self.axes = rotation * self.axes;
+        Some(result)
+    }
+}
+
+#[test]
+fn alignment_requires_matching_independent_axes_and_preserves_a_rigid_frame() {
+    let r = nalgebra::Rotation3::from_euler_angles(0.07, -0.08, 0.9).into_inner();
+    let top = r.transpose();
+    let axes = paired_axes(top, -r * V::y()).unwrap();
+    assert!((axes * r - M::identity()).norm() < 1e-10);
+    assert!((axes.determinant() - 1.).abs() < 1e-10);
+    assert!(paired_axes(top, r * V::z()).is_none());
+    assert!(paired_axes(top, r * (V::x() + V::y()).normalize()).is_none());
+    assert!(paired_axes(-top, r * V::x()).is_none());
+    let original = Fit {
+        center: V::zeros(),
+        size: V::repeat(1.),
+        scale: 1.,
+        score: 1.,
+        angle: 0,
+    };
+    let size = V::new(0.9, 0.12, 0.08);
+    let points = hull::Solid::box_vertices(V::zeros(), size)
+        .into_iter()
+        .map(|p| (r * V::from(p)).into())
+        .collect::<Vec<_>>();
+    let bounds = rotated_fit(&original, &points, axes);
+    assert!((bounds.size - size).norm() < 1e-10);
+    assert!(bounds.center.norm() < 1e-10);
+}

@@ -5,6 +5,8 @@ use crate::placement_validation::PlacedMesh;
 mod atlas;
 mod axial;
 mod component;
+mod contact;
+pub(super) use contact::seat_on_surface;
 mod contour;
 mod oblique;
 mod occlusion;
@@ -45,7 +47,17 @@ pub(super) struct Plane {
 pub(super) enum Profile {
     Axial,
     DepthFit(oblique::DepthFit),
-    Sweep { attached: bool },
+    Seated {
+        previous_check: f64,
+    },
+    Supported {
+        posts: usize,
+        landmarks: usize,
+        previous_check: f64,
+    },
+    Sweep {
+        attached: bool,
+    },
 }
 
 pub(super) struct Surface {

@@ -175,6 +175,11 @@ pub fn infer_with_catalog(
         }
     }
     hull::recover_panels(&mut solution, &regions, inventory, request);
+    let aligned = solution.align_measured_faces();
+    if let Some((top, _, _)) = &aligned {
+        recipe::retain_selected(&mut solution);
+        hull::seat_on_surface(&mut solution, top, inventory, &regions);
+    }
     let Solution {
         tracks,
         diagnostics,
@@ -201,6 +206,10 @@ pub fn infer_with_catalog(
         layout["assumption"] = json!(format!(
             "{note} Adjusted room level by {degrees:.1}° using matching slopes on separate horizontal surfaces."
         ));
+    }
+    if let Some((top, back, degrees)) = aligned {
+        let note = layout["assumption"].as_str().unwrap_or_default();
+        layout["assumption"]=json!(format!("{note} Room axes inferred from perpendicular surfaces {top} and {back}. Adjusted level by {degrees:.1}°."));
     }
     Ok(layout)
 }

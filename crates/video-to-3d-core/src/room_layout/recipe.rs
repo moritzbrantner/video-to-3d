@@ -100,6 +100,32 @@ fn hull_candidate<'a>(t: &'a Track<'a>, scale: f64, held: f64) -> Candidate<'a> 
     }
 }
 
+// A change of basis or a contact correction can shrink bounding boxes.
+// Keep original duplicate decisions so this cannot resurrect a second
+// reconstruction of the very same object.
+pub(super) fn retain_selected(scene: &mut Solution) {
+    let mut decisions = vec![];
+    let mut accepted = vec![];
+    choose(
+        scene
+            .tracks
+            .iter()
+            .map(|t| hull_candidate(t, 1., scene.surfaces[t.id].check))
+            .collect(),
+        &mut accepted,
+        &mut decisions,
+    );
+    let ids = accepted
+        .into_iter()
+        .map(|c| c.track.id.to_owned())
+        .collect::<std::collections::BTreeSet<_>>();
+    scene
+        .diagnostics
+        .extend(decisions.into_iter().filter(|d| d["reason"] != "proposed"));
+    scene.tracks.retain(|t| ids.contains(t.id));
+    scene.surfaces.retain(|id, _| ids.contains(*id));
+}
+
 pub(super) fn selected_hulls<'a>(
     tracks: impl Iterator<Item = (&'a Track<'a>, f64)>,
     scale: f64,
@@ -112,21 +138,26 @@ pub(super) fn selected_hulls<'a>(
     accepted
 }
 
-// Exclude rejected duplicates before selecting the lowest visible base.
-// An overextended rejected hull can otherwise leave every object floating.
-pub(super) fn visible_floor(
-    tracks: &[Track],
+// The floor and relative unit must both come from objects that survive
+// duplicate suppression. Otherwise an invisible extrusion can set both.
+pub(super) fn relative_frame<'a>(
+    tracks: &'a [Track<'a>],
     surfaces: &BTreeMap<&str, hull::Surface>,
-    scale: f64,
-) -> Option<f64> {
+) -> Option<(&'a Track<'a>, f64)> {
     let hulls = tracks
         .iter()
         .filter(|t| t.spec.fit == Mode::Hull)
         .map(|t| (t, surfaces[t.id].check));
-    selected_hulls(hulls, scale)
+    let selected = selected_hulls(hulls, 1.);
+    let anchor = selected
         .iter()
-        .map(|a| (a.track.free.center.z - a.track.free.size.z * 0.5) / scale)
-        .reduce(f64::min)
+        .map(|a| a.track)
+        .max_by(|a, b| a.free.scale.total_cmp(&b.free.scale))?;
+    let floor = selected
+        .iter()
+        .map(|a| a.base.z / anchor.free.scale)
+        .reduce(f64::min)?;
+    Some((anchor, floor))
 }
 
 pub(super) fn assemble(
@@ -150,13 +181,12 @@ pub(super) fn assemble(
         .iter()
         .filter(|t| reliable_reference(t))
         .max_by_key(|t| (t.spec.rank, (t.free.score * 100.) as usize));
+    let relative_frame = reference_model
+        .is_none()
+        .then(|| relative_frame(&tracks, &surfaces))
+        .flatten();
     let anchor = reference_model
-        .or_else(|| {
-            tracks
-                .iter()
-                .filter(|t| t.spec.fit == Mode::Hull && t.free.score >= 0.53)
-                .max_by(|a, b| a.free.scale.total_cmp(&b.free.scale))
-        })
+        .or_else(|| relative_frame.map(|(t, _)| t))
         .ok_or_else(|| {
             format!(
                 "No reliable reference or validated multi-view surface. {}",
@@ -173,8 +203,7 @@ pub(super) fn assemble(
     let (mut assumption, floor) = if !relative {
         (format!("Inferred catalog proposals. Scale assumes a nominal {} mm {}. Hidden faces, finishes and room limits are inferred.", (anchor.model.x*1000.).round(),anchor.label),support_height(&tracks,scale))
     } else {
-        let floor = visible_floor(&tracks, &surfaces, scale)
-            .ok_or("No visible surface to anchor the room")?;
+        let (_, floor) = relative_frame.ok_or("No visible surface to anchor the room")?;
         (format!("Relative units. The longest dimension of {} is one unit. Room boundaries are inferred.",anchor.id),floor)
     };
     if !surfaces.is_empty() {
@@ -343,6 +372,17 @@ pub(super) fn assemble(
             Some(hull::Profile::DepthFit(depth)) => {
                 row["depth_fit"] = json!(depth);
             }
+            Some(hull::Profile::Supported {
+                posts,
+                landmarks,
+                previous_check,
+            }) => {
+                row["supported"] =
+                    json!({"posts":posts,"landmarks":landmarks,"previous_check":previous_check});
+            }
+            Some(hull::Profile::Seated { previous_check }) => {
+                row["seated"] = json!({"previous_check":previous_check});
+            }
             Some(hull::Profile::Axial) => {
                 row["axial"] = json!(true);
                 profiles.push((a.base.z, a.base.z + a.dims.z));
@@ -432,7 +472,7 @@ pub(super) fn assemble(
                 cut.apply(&mut surface, a.dims);
                 bounds[0][2] += cut.bottom();
             }
-            params = json!({"vertices":surface.vertices,"faces":surface.faces,"colors":surface.colors,"smooth":surface.atlas.is_none()});
+            params = json!({"vertices":surface.vertices,"faces":surface.faces,"colors":surface.colors,"smooth":surface.atlas.is_none() && !matches!(surface.profile, Some(hull::Profile::Supported{..}))});
             if let Some(atlas) = surface.atlas {
                 params["atlas"] = atlas;
             }
