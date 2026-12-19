@@ -7,7 +7,7 @@ if (process.argv.length !== 4) {
   throw new Error("Usage: gallery.ts RECIPE DELIVERY");
 }
 const recipe = JSON.parse(await readFile(file, "utf8"));
-type Assembly = { id: string; label: string; layer: string; held_frame?: number; held_iou?: number };
+type Assembly = { metric?: "silhouette" | "inset" | "box"; id: string; label: string; layer: string; held_frame?: number; held_iou?: number };
 const entities: Assembly[] = recipe.objects;
 const objects = entities.filter(o => o.layer === "object");
 const views: { id: string }[] = recipe.views;
@@ -35,7 +35,8 @@ function check(o: Assembly) {
   const link = sources
     ? `<a href="source/${o.id}.png"><img src="source/${o.id}.png" alt="Check frame ${o.held_frame}"></a>`
     : "";
-  return `<div class="check">${link}<span>${o.id} · Frame ${o.held_frame}<br>${Math.round(100 * o.held_iou)}% box overlap</span></div>`;
+  const extent = escape(o.metric ?? "box");
+  return `<div class="check">${link}<span>${o.id} · Frame ${o.held_frame}<br>${Math.round(100 * o.held_iou)}% ${extent} overlap</span></div>`;
 }
 const html = `<!doctype html><html lang="en"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -60,7 +61,7 @@ article{margin-top:16px}article h3{text-transform:capitalize;font-size:14px;lett
 <main><header><h1>${escape(recipe.scene)} / model library</h1><a class="button" href="review.html">Explore in 3D ↗</a></header>
 <p>${escape(recipe.source)}<br>${escape(recipe.assumption)}</p>
 <h2>Isolated models</h2>
-${sources ? "<p>The small image is a crop from a reserved source frame. Overlap compares the projected model envelope with the bounding box of the tracked mask. It measures alignment in that view only.</p>" : ""}
+${sources ? "<p>The small image is a crop from a reserved source frame. Box and inset scores compare projected bounds. Silhouette scores compare the projected mesh with the mask pixel by pixel. It measures alignment in that view only.</p>" : ""}
 <section class="grid">${objects.map(o =>
   `<figure><a href="${o.id}.png"><img alt="${escape(o.label)}" src="${o.id}.png" width="1040" height="1040"></a><figcaption>${escape(o.label)} <a href="${o.id}.glb" download>GLB ↓</a></figcaption>${check(o)}</figure>`).join("")}</section>
 <h2>Room studies</h2><p>Matching camera and daylight in each pair. Empty retains the inferred supporting surfaces. The source never showed this state.</p>

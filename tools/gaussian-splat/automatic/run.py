@@ -14,11 +14,7 @@ GS = ROOT / 'tools/gaussian-splat'
 ROOM = ROOT / 'tools/blender/room'
 BIN = ROOT / 'target/release'
 EXAMPLES = BIN / 'examples'
-PROMPTS = {
-    'kitchen': ['refrigerator', 'oven', 'microwave', 'kitchen island', 'pendant light',
-                'cabinet', 'window', 'sink', 'kitchen counter'],
-    'tabletop': ['globe', 'dice', 'teddy bear'],
-}
+DEFAULT_CATALOG = ROOT / 'profiles/room-catalog.json'
 
 
 def run(*args, output=None, gpu=False):
@@ -33,7 +29,7 @@ def run(*args, output=None, gpu=False):
             subprocess.run(command, cwd=ROOT, check=True, stdout=stream)
 
 
-def detect(frames, root, profile):
+def detect(frames, root, prompts):
     data = json.loads(frames.read_text())
     source = data['frames']
     count = min(18, len(source))
@@ -51,7 +47,7 @@ def detect(frames, root, profile):
     index = subset / 'keyframes.json'
     index.write_text(json.dumps(dict(schema_version=data['schema_version'], frames=selected)))
     inventory = root / 'inventory.json'
-    run(BIN / 'video-to-3d', 'detect', index, *PROMPTS[profile], gpu=True, output=inventory)
+    run(BIN / 'video-to-3d', 'detect', index, *prompts, gpu=True, output=inventory)
     evidence = json.loads(inventory.read_text())
     if not evidence.get('tracks'):
         raise ValueError(evidence.get('unavailable_reason') or 'No tracked masks in the shot')
@@ -70,7 +66,7 @@ def capture(args, root):
     count = len(json.loads(frames.read_text())['frames'])
     run('uv', 'run', '--script', GS / 'prepare.py', work, scene, '--frame', count//2,
         output=root / 'preparation.json')
-    inventory = detect(frames, root, args.profile)
+    inventory = detect(frames, root, args.prompts)
     exports = root / 'exports'
     exports.mkdir()
     run(args.brush, scene, '--total-steps', 4800, '--max-splats', 240000,
@@ -87,7 +83,7 @@ def deliver(args, root, inputs):
     out = root / 'library'
     out.mkdir()
     recipe = out / 'layout.json'
-    run(EXAMPLES / 'room_layout', frames, registration, inventory, cameras, out / 'source', output=recipe)
+    run(EXAMPLES / 'room_layout', frames, registration, inventory, cameras, out / 'source', root / 'catalog.json', output=recipe)
     run(EXAMPLES / 'splat_layers', recipe, ply, out / 'layers')
     blender = [args.blender, '--background', '--factory-startup', '--python-exit-code', 1, '--python']
     build = [*blender, ROOM / 'build.py', '--', recipe, out]
@@ -101,6 +97,27 @@ def deliver(args, root, inputs):
     print(out / 'index.html')
 
 
+def configure(args):
+    catalog = json.loads(args.catalog.read_text())
+    if not isinstance(catalog, dict) or not isinstance(catalog.get('prompts'), dict):
+        raise ValueError('Expected named detection vocabularies in the catalog')
+    profiles = catalog['prompts']
+    for terms in profiles.values():
+        if not isinstance(terms, list) or not all(isinstance(s, str) and s.strip() for s in terms):
+            raise ValueError('Expected detection labels in each profile')
+    if args.prompt:
+        prompts = args.prompt
+    elif args.profile:
+        prompts = profiles.get(args.profile)
+    else:
+        prompts = list(dict.fromkeys(term for terms in profiles.values() for term in terms))
+    if args.video and (not prompts or any(not s.strip() for s in prompts) or len(prompts) != len(set(prompts))):
+        raise ValueError('Choose an available profile or supply distinct nonempty --prompt labels')
+    if args.silhouettes:
+        catalog.update(models=[], infill=[])
+    return catalog, prompts
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('destination', type=Path, help='New, local work directory')
@@ -112,7 +129,10 @@ def main():
     parser.add_argument('--fps', type=float, default=8.)
     parser.add_argument('--width', type=int)
     parser.add_argument('--height', type=int)
-    parser.add_argument('--profile', choices=PROMPTS, default='kitchen')
+    parser.add_argument('--profile', help='Use one detection vocabulary. Defaults to all profiles together.')
+    parser.add_argument('--catalog', type=Path, default=DEFAULT_CATALOG)
+    parser.add_argument('--prompt', action='append', help='Override the detection vocabulary. Repeat for more labels.')
+    parser.add_argument('--silhouettes', action='store_true', help='Carve all objects from masks without model templates')
     parser.add_argument('--brush', default=os.getenv('BRUSH'))
     parser.add_argument('--blender', default=os.getenv('BLENDER', 'blender'))
     parser.add_argument('--runtime', type=Path, default=ROOT / 'target/room-runtime')
@@ -128,6 +148,10 @@ def main():
     for exe in ['bun', 'uv', args.blender]:
         if not shutil.which(exe):
             parser.error(f'Missing executable {exe}')
+    try:
+        catalog, args.prompts = configure(args)
+    except (OSError, ValueError) as error:
+        parser.error(str(error))
     if args.video:
         os.environ.setdefault('VIDEO_TO_3D_SEMANTIC_SIDECAR', str(ROOT / 'tools/semantic-sidecar/video-to-3d-semantic-sidecar'))
         os.environ.setdefault('UV_PYTHON', '3.12')
@@ -148,6 +172,8 @@ def main():
         run('npm', 'install', '--ignore-scripts', '--prefix', args.runtime.resolve(),
             *(f'{name}@{version}' for name, version in dependencies.items()))
     root.mkdir(parents=True)
+    (root / 'catalog.json').write_text(json.dumps(catalog, indent=2))
+    run(EXAMPLES / 'room_layout', '--check-catalog', root / 'catalog.json')
     inputs = capture(args, root) if args.video else [p.resolve(strict=True) for p in args.evidence]
     deliver(args, root, inputs)
 

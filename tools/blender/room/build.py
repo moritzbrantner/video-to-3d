@@ -17,8 +17,8 @@ from parts import Workshop
 
 CATALOG = {f.__name__: f for f in [
     appliances.microwave, appliances.range_cooker, appliances.refrigerator,
-    sampled, millwork.counter, millwork.bank, millwork.island, millwork.pendant, millwork.sideboard, millwork.bridge,
-    envelope.floor, envelope.slab, envelope.wall, envelope.casing, envelope.downlight,
+    sampled, millwork.display_cabinet, millwork.counter, millwork.bank, millwork.island, millwork.pendant, millwork.sideboard, millwork.bridge,
+    envelope.panel, envelope.floor, envelope.slab, envelope.wall, envelope.casing, envelope.downlight,
 ]}
 
 
@@ -36,6 +36,10 @@ def build(recipe, identity):
         root = shop.assembly(key, spec['position'], radians(spec['angle']), spec['label'],
                              recipe.get('provenance', 'Reviewed catalog completion • inferred'))
         root['layer'] = spec['layer']
+        if 'geometry_origin' in spec:
+            root['geometry_origin'] = spec['geometry_origin']
+            root['check_metric'] = spec['metric']
+            root['source_label'] = spec['source_label']
         root['recipe_hash'] = identity
         root['source'] = recipe['source']
         root['assumption'] = recipe['assumption']

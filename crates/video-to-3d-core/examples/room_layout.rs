@@ -5,15 +5,25 @@ use video_to_3d_core::{
 };
 fn main() -> Result<(), String> {
     let args = env::args_os().skip(1).collect::<Vec<_>>();
+    if let [option, file] = args.as_slice() {
+        if option == "--check-catalog" {
+            let text = fs::read_to_string(file).map_err(|e| e.to_string())?;
+            return room_layout::Catalog::from_json(&text).map(|_| ());
+        }
+    }
     let [manifest, registration, inventory, cameras, rest @ ..] = args.as_slice() else {
         return Err(
             "Expected keyframes, registration, semantic inventory and appearance cameras".into(),
         );
     };
-    if rest.len() > 1 {
-        return Err("Supply at most one new source-crop directory".into());
-    }
     let read = |p: &std::ffi::OsStr| fs::read_to_string(p).map_err(|e| e.to_string());
+    let (output, rules) = match rest {
+        [] => (None, room_layout::DEFAULT_CATALOG.to_owned()),
+        [out] => (Some(out), room_layout::DEFAULT_CATALOG.to_owned()),
+        [out, file] => (Some(out), read(file)?),
+        _ => return Err("Expected optional source-crop directory and catalog path".into()),
+    };
+    let catalog = room_layout::Catalog::from_json(&rules)?;
     let frames = KeyframesArtifact::from_json(&read(manifest)?)?;
     let root = Path::new(manifest).parent().ok_or("No frame directory")?;
     let request = ReconstructionRequest {
@@ -33,8 +43,9 @@ fn main() -> Result<(), String> {
     let reg = serde_json::from_str(&read(registration)?).map_err(|e| e.to_string())?;
     let observations = SemanticInventoryArtifact::from_json(&read(inventory)?)?;
     let appearance: Vec<_> = serde_json::from_str(&read(cameras)?).map_err(|e| e.to_string())?;
-    let recipe = room_layout::infer(&request, reg, &observations, &appearance)?;
-    if let [directory] = rest {
+    let recipe =
+        room_layout::infer_with_catalog(&request, reg, &observations, &catalog, &appearance)?;
+    if let Some(directory) = output {
         write_crops(Path::new(directory), &recipe, &request)?;
     }
     println!("{recipe}");

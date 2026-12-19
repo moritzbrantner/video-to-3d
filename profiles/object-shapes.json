@@ -1,0 +1,10 @@
+[
+  {"name":"sphere","labels":["ball","globe","soccer ball","basketball"],"dimensions":[1,1,1],"powers":[2,2]},
+  {"name":"rounded cube","labels":["die","dice","yellow die","rubik's cube","box"],"dimensions":[1,1,1],"powers":[10,10]},
+  {"name":"cushion","labels":["pillow","cushion"],"dimensions":[0.36,1,0.68],"powers":[4,3]},
+  {"name":"square cushion","labels":["pillow","cushion"],"dimensions":[0.35,1,1],"powers":[4,3]},
+  {"name":"flat cushion","labels":["pillow","cushion"],"dimensions":[0.68,1,0.36],"powers":[4,3]},
+  {"name":"upright case","labels":["suitcase","luggage","box","cabinet"],"dimensions":[0.4,0.68,1],"powers":[7,7]},
+  {"name":"bin","labels":["trash can","wastebasket","bin"],"dimensions":[0.64,0.64,1],"powers":[2,16]},
+  {"name":"panel","labels":["television","tv","monitor","screen","sign","keyboard"],"dimensions":[0.065,1,0.58],"powers":[16,16],"fit_aspect":true}
+]

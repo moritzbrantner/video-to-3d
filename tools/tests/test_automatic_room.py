@@ -37,11 +37,11 @@ class AutomaticRoom(unittest.TestCase):
 
             def detect(*args, output, gpu):
                 self.assertTrue(gpu)
-                self.assertEqual(list(args[3:]), app.PROMPTS['tabletop'])
+                self.assertEqual(list(args[3:]), ['globe', 'dice', 'teddy bear'])
                 output.write_text(json.dumps(dict(tracks=[{}])))
 
             with patch.object(app, 'run', side_effect=detect):
-                app.detect(source, root, 'tabletop')
+                app.detect(source, root, ['globe', 'dice', 'teddy bear'])
             subset = root / 'sample'
             self.assertEqual(json.loads((subset / 'keyframes.json').read_text())['frames'], frames[::2])
             for frame in frames[::2]:
@@ -72,3 +72,26 @@ class AutomaticRoom(unittest.TestCase):
                     patch.object(app, 'run') as command, self.assertRaises(SystemExit):
                 app.main()
             command.assert_not_called()
+
+    def test_prompts_and_shape_templates_are_independent(self):
+        with tempfile.TemporaryDirectory() as tmp, runner() as app:
+            path = Path(tmp) / 'custom.json'
+            source = dict(version=1, prompts={'studio': ['desk', 'chair'], 'hall': ['chair', 'vase']},
+                          models=[{'labels': ['desk']}], infill=[{'label': 'desk'}])
+            path.write_text(json.dumps(source))
+            args = app.argparse.Namespace(catalog=path, video=True, prompt=None, profile=None, silhouettes=False)
+            self.assertEqual(app.configure(args), (source, ['desk', 'chair', 'vase']))
+            args.profile = 'studio'
+            args.silhouettes = True
+            catalog, terms = app.configure(args)
+            self.assertEqual(terms, ['desk', 'chair'])
+            self.assertEqual((catalog['models'], catalog['infill']), ([], []))
+            self.assertEqual(json.loads(path.read_text()), source)
+            args.profile = 'missing'
+            with self.assertRaises(ValueError):
+                app.configure(args)
+            args.prompt = ['unseen statue']
+            self.assertEqual(app.configure(args)[1], args.prompt)
+            args.prompt = ['chair', 'chair']
+            with self.assertRaises(ValueError):
+                app.configure(args)

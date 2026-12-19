@@ -6,7 +6,7 @@ import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
 
 type Mode = "mesh" | "splat" | "off";
 type Point = [number, number, number];
-type Region = { id: string; label: string; layer: "shell" | "object"; held_iou?: number; held_frame?: number };
+type Region = { metric?: "silhouette" | "inset" | "box"; id: string; label: string; layer: "shell" | "object"; held_iou?: number; held_frame?: number };
 type Diagnostic = { label: string; track: string; reason: string; held_iou?: number };
 type Camera = { id: number; position: Point; forward: Point };
 type Layer = {
@@ -50,7 +50,7 @@ async function start() {
   const scene = new THREE.Scene();
   scene.background = new THREE.Color(0x30363c);
   const camera = new THREE.PerspectiveCamera(67, 1, .018, 90);
-  const renderer = new THREE.WebGLRenderer({ antialias: false });
+  const renderer = new THREE.WebGLRenderer({ antialias: true });
   stage.append(renderer.domElement);
   const controls = new OrbitControls(camera, renderer.domElement);
   controls.minDistance = .03;
@@ -216,7 +216,14 @@ async function start() {
     }
     desc.textContent = layer.splat ? layers.counts[id].toLocaleString() + " splats" : "Mesh only";
     if (region?.held_iou !== undefined) {
-      desc.textContent += " · " + id + " · " + Math.round(100 * region.held_iou) + "% box overlap on frame " + region.held_frame;
+      const extent = region.metric ?? "box";
+      desc.textContent += " · " + id + " · " + Math.round(100 * region.held_iou) +
+        "% " + extent + " overlap on frame " + region.held_frame;
+      if (extent === "inset") {
+        desc.textContent += " · Only the inset was measured";
+      } else if (extent === "silhouette") {
+        desc.textContent += " · Shape from masks";
+      }
     }
     for (const [value, name] of Object.entries(options)) {
       const option = new Option(name, value);

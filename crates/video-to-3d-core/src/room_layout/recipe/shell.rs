@@ -18,7 +18,10 @@ pub(super) fn build(
         lo = lo.inf(&p);
         hi = hi.sup(&q);
     }
-    let small = accepted.iter().all(|a| a.kind == "sampled");
+    let small = accepted.iter().any(|a| a.track.spec.fit == Mode::Sampled)
+        && accepted
+            .iter()
+            .all(|a| matches!(a.track.spec.fit, Mode::Sampled | Mode::Hull));
     let padding = if small { 0.35 } else { 0.6 };
     let mut min = lo - V::new(padding, padding, 0.);
     let mut max = hi + V::new(padding, padding, 0.);
@@ -54,13 +57,9 @@ pub(super) fn build(
     let mut walls = vec![];
     for angle in [0, 90, -90, 180].into_iter().filter(|_| !small) {
         let y = depth(angle);
-        let back = accepted.iter().any(|a| {
-            a.angle == angle
-                && matches!(
-                    a.kind,
-                    "bridge" | "microwave" | "counter" | "range_cooker" | "refrigerator"
-                )
-        });
+        let back = accepted
+            .iter()
+            .any(|a| a.angle == angle && a.wall_aligned());
         let plane = if let Some(window) = openings.get(&angle) {
             window.base.dot(&y).max(hi.dot(&y).max(lo.dot(&y)) + 0.012)
         } else if back {
@@ -133,7 +132,7 @@ pub(super) fn build(
                 params["opening"] = json!([u, span, low, high]);
                 objects.push(part(
                     window.track.id,
-                    "casing",
+                    window.kind,
                     origin + x * u,
                     angle,
                     json!({"span":span,"low":low,"high":high,"window":true}),
@@ -164,18 +163,21 @@ pub(super) fn build(
         size.x * 0.52,
     );
     for a in accepted {
-        if a.kind == "bridge" && a.base.z < 1.6 {
+        if a.row()
+            .and_then(|r| r.underlight_below)
+            .is_some_and(|z| a.base.z < z)
+        {
             let p = a.base + depth(a.angle) * 0.15;
             light(
                 "object",
-                "Cabinet light",
+                "Task light",
                 p - V::z() * 0.03,
                 p - V::z() * 0.45,
                 14. * a.dims.x,
                 a.dims.x * 0.85,
             );
         }
-        if a.kind == "pendant" {
+        if a.track.spec.fit == Mode::Suspended {
             let p = a.base - V::z() * a.dims.z;
             light(
                 "object",

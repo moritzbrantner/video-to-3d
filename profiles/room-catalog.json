@@ -1,0 +1,32 @@
+{
+  "version": 1,
+  "prompts": {
+    "kitchen": ["refrigerator","oven","microwave","kitchen island","pendant light","cabinet","window","sink","kitchen counter"],
+    "tabletop": ["globe","dice","teddy bear"],
+    "furniture": ["chair","table","armchair","sofa","bookcase","desk","floor lamp","stool"]
+  },
+  "models": [
+    {"labels":["microwave"], "fit":"front", "size":[0.75,0.055,0.39], "builder":"microwave", "depth":0.39, "rank":5, "elevation":1.33},
+    {"labels":["oven"], "fit":"front", "size":[0.762,0.06,0.915], "builder":"range_cooker", "depth":0.65, "rank":4, "elevation":0, "name":"Range"},
+    {"labels":["refrigerator"], "fit":"front", "size":[0.90,0.14,1.77], "builder":"refrigerator", "depth":0.72, "rank":3, "elevation":0},
+    {"labels":["cabinet"], "fit":"wall_run", "size":[1.12,0.06,0.84],
+     "rows":[
+       {"builder":"counter","name":"Base cabinets and worktop","sections":[[0,0.915,0.66]],"extend":true,"join":"range_cooker"},
+       {"builder":"bridge","name":"Wall cabinet","sections":[[1.33,0.86,0.34],[1.74,0.45,0.39],[1.8,0.39,0.64]],
+        "underlight_below":1.6,
+        "stack":{"supports":["refrigerator","microwave"],"depths":[0.4,0.46,0.54,0.60,0.64,0.68],"heights":[0.36,0.4,0.44,0.48,0.52,0.56]}}
+     ]},
+    {"labels":["window"], "fit":"opening", "size":[1.1,0.04,1.3], "builder":"casing","depth":0.12},
+    {"labels":["pendant light"], "fit":"suspended", "size":[0.195,0.195,1.1], "builder":"pendant","name":"Pendant light","diameter":0.192,"cap":0.118},
+    {"labels":["sink"], "fit":"feature", "size":[0.85,0.45,0.035]},
+    {"labels":["kitchen counter","kitchen island"], "fit":"composite", "size":[2.2,1.24,0.91], "builder":"island","name":"Sink island",
+     "assembly":{"size":[2.68,1.32,0.915],"center":[0.335,0.61],"feature":"sink","offset":[-0.42,-0.30,0.45]}},
+    {"labels":["globe"],"fit":"sampled","builder":"sphere","size":[0.28,0.28,0.28],"rank":2},
+    {"labels":["dice","die"],"fit":"sampled","builder":"rounded cube","size":[0.085,0.085,0.085],"rank":1,"name":"Die"}
+  ],
+  "infill": [
+    {"label":"cabinet","builder":"display_cabinet","name":"glass-front cabinet","support":"counter","neighbor":"bridge",
+     "width":[0.27,0.65],"height":[1.1,1.6],"max_elevation":1.6,"rise":0.07,"projection":0.07,"clearance":0.002,
+     "inset":{"label":"window","max_aspect":0.6,"max_width_ratio":4.5,"height_ratio":[1.1,1.65],"trim":[0.105,0.35],"lift":0.12,"depth":0.02}}
+  ]
+}

@@ -27,7 +27,12 @@ for (const [id, count] of Object.entries(layers.counts)) {
     blobs[id] = (await readFile(join(layerDir, id + ".ply"))).toString("base64");
   }
 }
-const data = { recipe, layers, blobs, glb: (await readFile(meshPath)).toString("base64") };
+// The GLB already carries every mesh and material. Avoid embedding sampled
+// surfaces a second time in the offline viewer's JSON.
+const objects = recipe.objects.map(({ id, label, layer, metric, held_iou, held_frame }: {
+  id: string; label: string; layer: string; metric?: string; held_iou?: number; held_frame?: number;
+}) => ({ id, label, layer, metric, held_iou, held_frame }));
+const data = { recipe: { ...recipe, objects }, layers, blobs, glb: (await readFile(meshPath)).toString("base64") };
 const bundle = await Bun.build({
   entrypoints: [join(import.meta.dir, "review.ts")],
   target: "browser",

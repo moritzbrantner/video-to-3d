@@ -1,8 +1,10 @@
 //! Infer editable catalog placements from tracked silhouettes in the validated
 //! camera gauge. Outputs are proposals, separate from observed scene geometry.
 use crate::{
-    registered_sparse::RegisteredSparseInput, scene_project::ContentHash,
-    semantic_inventory::SemanticInventoryArtifact, ReconstructionRequest,
+    registered_sparse::RegisteredSparseInput,
+    scene_project::ContentHash,
+    semantic_inventory::{SemanticInventoryArtifact, SemanticMask},
+    ReconstructionRequest,
 };
 use nalgebra::{Matrix3, Vector3};
 use serde::Deserialize;
@@ -10,6 +12,11 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
 mod axes;
+mod hull;
+mod profile;
+mod relations;
+pub use profile::{Catalog, DEFAULT_CATALOG};
+use profile::{Mode, Model};
 mod catalog;
 mod fit;
 mod recipe;
@@ -28,7 +35,9 @@ pub struct AppearanceCamera {
 struct Track<'a> {
     id: &'a str,
     label: &'a str,
+    spec: &'a Model,
     views: Vec<View>,
+    masks: BTreeMap<usize, &'a SemanticMask>,
     held: View,
     model: V,
     free: Fit,
@@ -82,28 +91,28 @@ fn gauge(
     })
 }
 
-fn dimensions(label: &str) -> Option<V> {
-    // Visible dimensions in metres. Built-ins expose only a front panel.
-    let d = match label {
-        "sink" => [0.85, 0.45, 0.035],
-        "microwave" => [0.75, 0.055, 0.39],
-        "oven" => [0.762, 0.06, 0.915],
-        "refrigerator" => [0.90, 0.14, 1.77],
-        "cabinet" => [1.12, 0.06, 0.84],
-        "pendant light" => [0.195, 0.195, 1.1],
-        "kitchen counter" | "kitchen island" => [2.2, 1.24, 0.91],
-        "globe" => [0.28; 3],
-        "dice" | "die" => [0.085; 3],
-        "window" => [1.1, 0.04, 1.3],
-        _ => return None,
-    };
-    Some(V::from(d))
-}
-
+/// Fit with the bundled data. Use `infer_with_catalog` for other vocabularies
+/// or an empty model list to reconstruct from silhouettes alone.
 pub fn infer(
     request: &ReconstructionRequest,
     registration: RegisteredSparseInput,
     inventory: &SemanticInventoryArtifact,
+    appearance: &[AppearanceCamera],
+) -> Result<Value, String> {
+    infer_with_catalog(
+        request,
+        registration,
+        inventory,
+        &Catalog::from_json(DEFAULT_CATALOG)?,
+        appearance,
+    )
+}
+
+pub fn infer_with_catalog(
+    request: &ReconstructionRequest,
+    registration: RegisteredSparseInput,
+    inventory: &SemanticInventoryArtifact,
+    catalog: &Catalog,
     appearance: &[AppearanceCamera],
 ) -> Result<Value, String> {
     inventory.validate()?;
@@ -139,13 +148,12 @@ pub fn infer(
     let obs: BTreeMap<_, _> = inventory.observations.iter().map(|o| (&o.id, o)).collect();
     let mut tracks = Vec::new();
     let mut diagnostics = Vec::new();
+    let unknown = Model::unconstrained();
+    let mut surfaces = BTreeMap::new();
+    let mut landmarks = None;
     for t in &inventory.tracks {
-        let Some(model) = dimensions(&t.label) else {
-            diagnostics.push(
-                json!({"track":t.id,"label":t.label,"reason":"no independent catalog model"}),
-            );
-            continue;
-        };
+        let spec = catalog.find(&t.label).unwrap_or(&unknown);
+        let model = V::from(spec.size);
         let mut views: Vec<_> = t
             .observations
             .iter()
@@ -171,35 +179,73 @@ pub fn infer(
             diagnostics.push(json!({"track":t.id,"label":t.label,"reason":"need three registered masks and a check view"}));
             continue;
         }
-        // Preserve the widest available temporal baseline in the fitting set.
-        // On longer tracks reserve an interior frame in the first third.
-        let held = views.remove(if views.len() > 10 {
-            views.len() / 3
+        let middle = views.len() / 2;
+        let mut masks = BTreeMap::new();
+        let (held, free) = if spec.fit == Mode::Hull {
+            let observations = t
+                .observations
+                .iter()
+                .map(|id| obs[id])
+                .map(|o| (o.frame_index, o))
+                .collect();
+            let points = landmarks.get_or_insert_with(|| {
+                sparse
+                    .points
+                    .iter()
+                    .map(|p| (axes * V::new(p.x as f64, p.y as f64, p.z as f64)).into())
+                    .collect::<Vec<[f64; 3]>>()
+            });
+            match hull::carve(&views, &observations, points, request) {
+                Ok((fit, surface)) => {
+                    for v in &views {
+                        if v.frame != views[middle].frame {
+                            if let Some(mask) = &observations[&v.frame].mask {
+                                masks.insert(v.frame, mask);
+                            }
+                        }
+                    }
+                    surfaces.insert(t.id.as_str(), surface);
+                    (views.remove(middle), fit)
+                }
+                Err(reason) => {
+                    diagnostics.push(json!({"track":t.id,"label":t.label,"reason":reason}));
+                    continue;
+                }
+            }
         } else {
-            views.len() / 2
-        });
-        let Some(free) = fit::fit(&views, model, None, 0.15) else {
-            diagnostics.push(json!({"track":t.id,"label":t.label,"reason":"need three registered masks with independent constraints"}));
-            continue;
+            // Reserve an interior frame without reducing the temporal baseline.
+            let held = views.remove(if views.len() > 10 {
+                views.len() / 3
+            } else {
+                middle
+            });
+            let Some(free) = fit::fit(&views, model, None, 0.15) else {
+                diagnostics.push(json!({"track":t.id,"label":t.label,"reason":"need three registered masks with independent constraints"}));
+                continue;
+            };
+            (held, free)
         };
         tracks.push(Track {
             id: &t.id,
             label: &t.label,
+            spec,
+            masks,
             views,
             held,
             model,
             free,
         });
     }
-    recipe::assemble(
-        tracks,
+    let scene = recipe::Scene {
         axes,
-        &basis,
-        &cameras,
-        diagnostics,
+        basis: &basis,
+        cameras: &cameras,
         request,
         inventory,
-    )
+        catalog,
+        surfaces,
+    };
+    recipe::assemble(tracks, diagnostics, scene)
 }
 
 #[cfg(test)]

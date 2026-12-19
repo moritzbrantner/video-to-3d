@@ -1,7 +1,7 @@
 use super::*;
 use crate::semantic_inventory::{MaskEncoding, SemanticMask};
 
-fn camera(x: f64, frame_index: usize) -> FrameCamera {
+pub(crate) fn camera(x: f64, frame_index: usize) -> FrameCamera {
     FrameCamera {
         frame_index,
         rotation: [1., 0., 0., 0., 1., 0., 0., 0., 1.],
@@ -11,7 +11,7 @@ fn camera(x: f64, frame_index: usize) -> FrameCamera {
     }
 }
 
-fn sphere_mask(cam: &FrameCamera, shift: i32) -> SemanticObservation {
+pub(crate) fn sphere_mask(cam: &FrameCamera, shift: i32) -> SemanticObservation {
     let eye = camera_center(cam);
     let center = Vector3::new(0., 0., 3.);
     let mut counts = vec![0];
@@ -85,7 +85,7 @@ fn trial(baseline: f64, heldout_shift: i32) -> HullOutcome {
         [0., -0.15, 2.60],
         [0., 0.15, 2.60],
     ];
-    if let Err(e) = reconstruct_one(&views, &points, false, &mut out, &[]) {
+    if let Err(e) = reconstruct_one(&views, &points, false, &mut out, &[], Carving::Consensus) {
         out.reason = e.into();
     }
     out
@@ -179,7 +179,7 @@ fn two_masks_create_an_editable_candidate_without_verified_placement() {
         mesh: None,
         reason: String::new(),
     };
-    reconstruct_one(&views, &[], false, &mut outcome, &[]).unwrap();
+    reconstruct_one(&views, &[], false, &mut outcome, &[], Carving::Consensus).unwrap();
     assert!(outcome.holdout_mask_iou.is_none());
     let mesh = outcome.mesh.unwrap();
     assert!(!mesh.triangles.is_empty());
@@ -333,9 +333,43 @@ fn a_well_observed_chair_preserves_its_silhouette_from_an_unused_orbit_angle() {
         holdout_mask_iou: None,
         mesh: None,
     };
-    reconstruct_one(&views, &points, false, &mut result, &[]).unwrap();
+    reconstruct_one(&views, &points, false, &mut result, &[], Carving::Consensus).unwrap();
     let mesh = result.mesh.unwrap();
     let (cam, obs) = chair_view(65., 22);
     let iou = heldout_mesh_iou(&cam, &obs, &mesh.vertices, &mesh.triangles).unwrap();
     assert!(iou > 0.73, "unused 65 degree chair silhouette IoU {iou:.3}");
+}
+
+#[test]
+fn first_interior_layer_has_all_six_faces_and_no_open_edges() {
+    let n = 4;
+    let mut field = vec![false; n * n * n];
+    field[1 + n + n * n] = true;
+    let (vertices, faces) = surface_nets(&field, n, |p| p);
+    assert_eq!((vertices.len(), faces.len()), (8, 12));
+    let mut edges = BTreeSet::new();
+    for [a, b, c] in faces {
+        for pair in [(a, b), (b, c), (c, a)] {
+            assert!(edges.insert(pair));
+        }
+    }
+    assert!(edges.iter().all(|&(i, j)| edges.contains(&(j, i))));
+}
+
+#[test]
+fn projected_depth_uses_triangle_interiors_and_inverse_depth() {
+    let cam = camera(0., 0);
+    let obs = sphere_mask(&cam, 0);
+    let view = View::new(&cam, &obs).unwrap();
+    // At pixel center (48.5, 48.5) the barycentric weights are 1/2, 1/4, 1/4.
+    let points = [[0., 0., 1.], [0.04, 0., 2.], [0., 0.04, 2.]];
+    for face in [[0, 1, 2], [2, 1, 0]] {
+        let mut depth = 0.;
+        rasterize(&view, points.into_iter(), [face].into_iter(), |index, z| {
+            if index == 48 * 96 + 48 {
+                depth = z;
+            }
+        });
+        assert!((depth - 4. / 3.).abs() < 1e-8);
+    }
 }

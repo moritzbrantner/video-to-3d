@@ -40,16 +40,31 @@ impl View {
     pub fn iou(&self, center: V, size: V) -> f64 {
         let mut rect = [self.size[0], self.size[1], 0., 0.];
         let q = self.rotation * (center - self.eye);
-        for i in 0..8 {
-            let p = q + self.rotation
-                * V::from_fn(|k, _| size[k] * if i & (1 << k) == 0 { -0.5 } else { 0.5 });
-            if p.z <= 0. {
-                return 0.;
-            }
+        let corner = |i: usize| {
+            q + self.rotation
+                * V::from_fn(|k, _| size[k] * if i & (1 << k) == 0 { -0.5 } else { 0.5 })
+        };
+        let mut include = |p: V| {
             for k in 0..2 {
                 let v = (self.size[k] * 0.5 + self.f * p[k] / p.z).clamp(0., self.size[k]);
                 rect[k] = rect[k].min(v);
                 rect[k + 2] = rect[k + 2].max(v);
+            }
+        };
+        // A camera moving past a long object can see its far end even
+        // after passing the near one. Clip crossing edges before dividing.
+        const NEAR: f64 = 1e-6;
+        for i in 0..8 {
+            let p = corner(i);
+            if p.z >= NEAR {
+                include(p);
+            } else {
+                for edge in [1, 2, 4] {
+                    let end = corner(i ^ edge);
+                    if end.z >= NEAR {
+                        include(p + (end - p) * ((NEAR - p.z) / (end.z - p.z)));
+                    }
+                }
             }
         }
         let area = |b: [f64; 4]| (b[2] - b[0]).max(0.) * (b[3] - b[1]).max(0.);

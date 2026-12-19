@@ -6,7 +6,7 @@ pub(super) fn colors(
     inventory: &SemanticInventoryArtifact,
     request: &ReconstructionRequest,
 ) -> Result<Value, String> {
-    let (mut vertices, faces) = review_shape(a.track.label)?;
+    let (mut vertices, faces) = review_shape(&a.track.spec.builder)?;
     let track = inventory
         .tracks
         .iter()

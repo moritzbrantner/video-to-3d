@@ -13,10 +13,38 @@ pub(super) fn depth(angle: i32) -> V {
     V::z().cross(&right(angle))
 }
 
+// Merge foreground runs in image order without unpacking either mask.
+// Use the smaller region as denominator so a nested duplicate stays nested.
+fn separate_masks(a: &SemanticMask, b: &SemanticMask) -> bool {
+    if (a.width, a.height) != (b.width, b.height) {
+        return false;
+    }
+    fn runs(mask: &SemanticMask) -> impl Iterator<Item = (u64, u64)> + '_ {
+        mask.counts.as_chunks::<2>().0.iter().scan(0, |end, pair| {
+            let start = *end + pair[0];
+            *end = start + pair[1];
+            Some((start, *end))
+        })
+    }
+    let area = |mask: &SemanticMask| mask.counts.iter().skip(1).step_by(2).sum::<u64>();
+    let (mut left, mut right) = (runs(a).peekable(), runs(b).peekable());
+    let mut intersection = 0;
+    while let (Some(&(l, r)), Some(&(x, y))) = (left.peek(), right.peek()) {
+        intersection += r.min(y).saturating_sub(l.max(x));
+        if r <= y {
+            left.next();
+        }
+        if y <= r {
+            right.next();
+        }
+    }
+    (intersection as f64) < 0.06 * area(a).min(area(b)) as f64
+}
+
 #[derive(Clone)]
 pub(super) struct Candidate<'a> {
     pub track: &'a Track<'a>,
-    pub kind: &'static str,
+    pub kind: &'a str,
     pub base: V,
     pub angle: i32,
     pub dims: V,
@@ -25,6 +53,12 @@ pub(super) struct Candidate<'a> {
     pub held: f64,
 }
 impl Candidate<'_> {
+    pub fn row(&self) -> Option<&profile::Row> {
+        self.track.spec.rows.iter().find(|r| r.builder == self.kind)
+    }
+    pub fn wall_aligned(&self) -> bool {
+        self.track.spec.fit == Mode::Front || self.row().is_some()
+    }
     pub fn score(&mut self, c: V, d: V) {
         self.score = fit::quality(&self.track.views, c, d);
         self.held = self.track.held.iou(c, d);
@@ -33,29 +67,63 @@ impl Candidate<'_> {
         let x = right(self.angle);
         let y = depth(self.angle);
         let (w, d, h) = (self.dims.x, self.dims.y, self.dims.z);
-        let center = match self.kind {
-            "pendant" => self.base - V::z() * h * 0.5,
-            "island" => self.base + x * 0.335 + y * 0.61 + V::z() * h * 0.5,
-            "sampled" => self.base + V::z() * h * 0.5,
+        let center = match self.track.spec.fit {
+            Mode::Suspended => self.base - V::z() * h * 0.5,
+            Mode::Composite => {
+                let [u, v] = self
+                    .track
+                    .spec
+                    .assembly
+                    .as_ref()
+                    .map_or([0., 0.], |a| a.center);
+                self.base + x * u + y * v + V::z() * h * 0.5
+            }
+            Mode::Sampled | Mode::Hull => self.base + V::z() * h * 0.5,
             _ => self.base + y * d * 0.5 + V::z() * h * 0.5,
         };
         let half = (x.abs() * w + y.abs() * d + V::z() * h) * 0.5;
         (center - half, center + half)
+    }
+    // Free-form silhouettes can be concave. Their bounding boxes alone
+    // cannot merge two objects seen side by side in several fitting views.
+    fn distinct_silhouettes(&self, other: &Self) -> bool {
+        if self.track.spec.fit != Mode::Hull || other.track.spec.fit != Mode::Hull {
+            return false;
+        }
+        self.track
+            .masks
+            .iter()
+            .filter(|(frame, mask)| {
+                other
+                    .track
+                    .masks
+                    .get(frame)
+                    .is_some_and(|other| separate_masks(mask, other))
+            })
+            .take(2)
+            .count()
+            == 2
     }
     pub fn overlaps(&self, other: &Self) -> bool {
         let (a, b) = self.bounds();
         let (u, v) = other.bounds();
         let extent = b.inf(&v) - a.sup(&u);
         let volume = |s: V| s.x * s.y * s.z;
-        extent.min() > 0. && volume(extent) > 0.12 * volume(b - a).min(volume(v - u))
+        extent.min() > 0.
+            && volume(extent) > 0.12 * volume(b - a).min(volume(v - u))
+            && !self.distinct_silhouettes(other)
     }
     pub fn quality(&self) -> f64 {
         self.score + 0.07 * (self.track.views.len() as f64).ln()
     }
     pub fn supported(&self) -> bool {
-        // Islands also need a separately tracked basin and tend to run out
+        // Composites also need a separately tracked feature and tend to run out
         // of frame. These are selection heuristics, not accuracy guarantees.
-        let minimum = if self.kind == "island" { 0.45 } else { 0.53 };
+        let minimum = if self.track.spec.fit == Mode::Composite {
+            0.45
+        } else {
+            0.53
+        };
         self.score >= minimum && self.held >= 0.38
     }
 }
@@ -65,7 +133,7 @@ pub(super) fn propose<'a>(t: &'a Track, scale: f64, floor: f64) -> Option<Candid
         &t.views,
         t.model,
         Some(1.),
-        if matches!(t.label, "cabinet" | "window") {
+        if t.spec.fit == Mode::Opening {
             0.72
         } else {
             0.25
@@ -73,7 +141,7 @@ pub(super) fn propose<'a>(t: &'a Track, scale: f64, floor: f64) -> Option<Candid
     )?;
     let mut a = Candidate {
         track: t,
-        kind: "",
+        kind: &t.spec.builder,
         base: p.center,
         angle: p.angle,
         dims: t.model,
@@ -82,17 +150,11 @@ pub(super) fn propose<'a>(t: &'a Track, scale: f64, floor: f64) -> Option<Candid
         held: t.held.iou(p.center, p.size),
     };
     let y = depth(p.angle);
-    match t.label {
-        "microwave" | "oven" | "refrigerator" => {
-            let (kind, d) = match t.label {
-                "microwave" => ("microwave", 0.39),
-                "oven" => ("range_cooker", 0.65),
-                _ => ("refrigerator", 0.72),
-            };
-            a.kind = kind;
-            a.dims.y = d;
+    match t.spec.fit {
+        Mode::Front => {
+            a.dims.y = t.spec.depth;
             a.base -= y * t.model.y * 0.5 + V::z() * t.model.z * 0.5;
-            if kind != "microwave" {
+            if t.spec.elevation == Some(0.) {
                 a.base.z = floor;
             }
             let mut center = a.base + y * t.model.y * 0.5 + V::z() * t.model.z * 0.5;
@@ -102,7 +164,7 @@ pub(super) fn propose<'a>(t: &'a Track, scale: f64, floor: f64) -> Option<Candid
             a.base.y = center.y - y.y * t.model.y * 0.5;
             a.score(center, size);
         }
-        "pendant light" => {
+        Mode::Suspended => {
             if t.views
                 .iter()
                 .filter(|v| v.bounds[3] - v.bounds[1] > 2. * (v.bounds[2] - v.bounds[0]))
@@ -114,16 +176,16 @@ pub(super) fn propose<'a>(t: &'a Track, scale: f64, floor: f64) -> Option<Candid
             }
             let h = (p.center.z - floor + p.size.z * 0.5).clamp(2.4, 3.);
             let height = (h + floor - p.center.z + p.size.z * 0.5).clamp(0.35, 1.3);
-            a.kind = "pendant";
-            a.dims = V::new(0.192, 0.192, height);
-            a.params = json!({"drop":height-0.118});
+
+            a.dims = V::new(t.spec.diameter, t.spec.diameter, height);
+            a.params = json!({"drop":height-t.spec.cap});
             a.base.z = h + floor;
             let mut center = a.base - V::z() * height * 0.5;
             refine_xy(&t.views, &mut center, a.dims);
             a.base = center + V::z() * height * 0.5;
             a.score(center, a.dims);
         }
-        "globe" | "dice" | "die" => {
+        Mode::Sampled => {
             let side = t.model.x * (t.free.scale / scale).clamp(0.5, 1.6);
             a.kind = "sampled";
             a.dims = V::repeat(side);
@@ -131,10 +193,9 @@ pub(super) fn propose<'a>(t: &'a Track, scale: f64, floor: f64) -> Option<Candid
             a.angle = 0;
             a.score(t.free.center / scale, a.dims);
         }
-        "window" => {
-            a.kind = "casing";
+        Mode::Opening => {
             let w = p.size.dot(&right(p.angle).abs());
-            a.dims = V::new(w, 0.12, p.size.z);
+            a.dims = V::new(w, t.spec.depth, p.size.z);
             a.base.z -= p.size.z / 2.;
         }
         _ => return None,
@@ -157,20 +218,23 @@ pub(super) fn refine_xy(views: &[View], c: &mut V, d: V) {
     }
 }
 
-// Use the observed front of an appliance as a plane constraint. Search possible
-// horizontal spans along that wall, with separate base and upper cupboard heights.
-pub(super) fn cabinet<'a>(t: &'a Track, floor: f64, walls: &[(i32, f64)]) -> Option<Candidate<'a>> {
+// Search wall-parallel spans in each of the model's permissible sections.
+pub(super) fn wall_run<'a>(
+    t: &'a Track,
+    floor: f64,
+    walls: &[(i32, f64)],
+) -> Option<Candidate<'a>> {
     let mut best = None;
     let mut max = 0.;
     for &(angle, wall) in walls {
         let x = right(angle);
         let y = depth(angle);
-        for (z, h, d, kind) in [
-            (0., 0.915, 0.66, "counter"),
-            (1.33, 0.86, 0.34, "bridge"),
-            (1.74, 0.45, 0.39, "bridge"),
-            (1.8, 0.39, 0.64, "bridge"),
-        ] {
+        for (row, [z, h, d]) in t
+            .spec
+            .rows
+            .iter()
+            .flat_map(|r| r.sections.iter().map(move |s| (r, *s)))
+        {
             let origin = y * (wall - d) + V::z() * (floor + z);
             let mut centers = vec![];
             for v in &t.views {
@@ -199,14 +263,10 @@ pub(super) fn cabinet<'a>(t: &'a Track, floor: f64, walls: &[(i32, f64)]) -> Opt
                     let score = fit::quality(&t.views, c, size);
                     if score > max {
                         max = score;
-                        let params = if kind == "counter" {
-                            json!({"width":w})
-                        } else {
-                            json!({"width":w,"height":h,"depth":d})
-                        };
+                        let params = json!({"width":w,"height":h,"depth":d});
                         best = Some(Candidate {
                             track: t,
-                            kind,
+                            kind: &row.builder,
                             base,
                             angle,
                             dims: V::new(w, d, h),
@@ -222,30 +282,37 @@ pub(super) fn cabinet<'a>(t: &'a Track, floor: f64, walls: &[(i32, f64)]) -> Opt
     best
 }
 
-pub(super) fn island<'a>(
+pub(super) fn composite<'a>(
     t: &'a Track,
     floor: f64,
     scale: f64,
-    sinks: &[&Track],
+    features: &[&Track],
 ) -> Option<Candidate<'a>> {
     let mut best = None;
     let mut max = 0.;
+    let assembly = t.spec.assembly.as_ref()?;
+    let features: Vec<_> = features
+        .iter()
+        .filter(|s| s.label == assembly.feature)
+        .collect();
+    let feature = features.first()?.model;
     for angle in [0, 90, -90, 180] {
         let x = right(angle);
         let y = depth(angle);
-        let dims = V::new(2.68, 1.32, 0.915);
+        let dims = V::from(assembly.size);
         let size = x.abs() * dims.x + y.abs() * dims.y + V::z() * dims.z;
         let mut c = t.free.center / scale;
         c.z = floor + size.z * 0.5;
         refine_xy(&t.views, &mut c, size);
-        let sink_size = x.abs() * 0.85 + y.abs() * 0.45 + V::z() * 0.035;
+        let feature_size = x.abs() * feature.x + y.abs() * feature.y + V::z() * feature.z;
         let target = |c: V| {
-            let basin = c - x * 0.42 - y * 0.30 + V::z() * 0.45;
-            let sink = sinks
+            let [u, v, w] = assembly.offset;
+            let part = c + x * u + y * v + V::z() * w;
+            let support = features
                 .iter()
-                .map(|s| fit::quality(&s.views, basin, sink_size))
+                .map(|s| fit::quality(&s.views, part, feature_size))
                 .fold(0., f64::max);
-            (fit::quality(&t.views, c, size), sink)
+            (fit::quality(&t.views, c, size), support)
         };
         let joint = |p: V| {
             let (a, b) = target(p);
@@ -261,13 +328,13 @@ pub(super) fn island<'a>(
                 }
             }
         }
-        let (score, sink) = target(c);
-        if joint(c) > max && sink > 0.32 {
+        let (score, support) = target(c);
+        if joint(c) > max && support > 0.32 {
             max = joint(c);
             best = Some(Candidate {
                 track: t,
-                kind: "island",
-                base: c - x * 0.335 - y * 0.61 - V::z() * size.z * 0.5,
+                kind: &t.spec.builder,
+                base: c - x * assembly.center[0] - y * assembly.center[1] - V::z() * size.z * 0.5,
                 angle,
                 dims,
                 params: json!({}),
@@ -280,23 +347,38 @@ pub(super) fn island<'a>(
 }
 
 // Reconcile seams only between neighbors in the same run. Reproject the
-// adjusted front before retaining it. A stove or other rigid unit never stretches.
+// adjusted front before retaining it. A rigid unit never stretches.
 pub(super) fn reconcile(units: &mut [Candidate]) {
     let ceiling = units.iter().map(|u| u.bounds().1.z).fold(2.6, f64::max);
-    for unit in units.iter_mut().filter(|u| u.kind == "pendant") {
+    for unit in units
+        .iter_mut()
+        .filter(|u| u.track.spec.fit == Mode::Suspended)
+    {
         let extra = ceiling - unit.base.z;
         let mut revised = unit.clone();
         revised.base.z = ceiling;
         revised.dims.z += extra;
-        revised.params["drop"] = json!(revised.dims.z - 0.118);
+        revised.params["drop"] = json!(revised.dims.z - unit.track.spec.cap);
         revised.score(revised.base - V::z() * revised.dims.z * 0.5, revised.dims);
         if revised.supported() {
             *unit = revised;
         }
     }
+    // Resolve stacked spans first so adjacent doors meet their
+    // true edges and do not inherit an apparent width from an oblique view.
+    let mut fixed = vec![false; units.len()];
     for i in 0..units.len() {
+        if let Some(a) = relations::stacked(&units[i], units) {
+            units[i] = a;
+            fixed[i] = true;
+        }
+    }
+    for i in 0..units.len() {
+        if fixed[i] {
+            continue;
+        }
         let a = &units[i];
-        if !matches!(a.kind, "bridge" | "counter") {
+        if a.row().is_none() {
             continue;
         }
         let x = right(a.angle);
@@ -306,21 +388,16 @@ pub(super) fn reconcile(units: &mut [Candidate]) {
         let mut revised = a.clone();
         let mut nearest = [f64::INFINITY; 2];
         for (j, b) in units.iter().enumerate() {
-            if i == j
-                || a.angle != b.angle
-                || !matches!(
-                    b.kind,
-                    "counter" | "bridge" | "range_cooker" | "refrigerator" | "microwave"
-                )
-            {
+            if i == j || a.angle != b.angle || !b.wall_aligned() {
                 continue;
             }
             if (a.base.dot(&y) + a.dims.y - b.base.dot(&y) - b.dims.y).abs() > 0.18 {
                 continue;
             }
             let delta = b.base.dot(&x) - mid;
-            if a.kind == "bridge"
-                && matches!(b.kind, "refrigerator" | "microwave")
+            if a.row()
+                .and_then(|r| r.stack.as_ref())
+                .is_some_and(|s| s.supports.iter().any(|k| k == b.kind))
                 && delta.abs() < b.dims.x * 0.4
                 && a.base.z > b.dims.z + b.base.z - 0.09
             {

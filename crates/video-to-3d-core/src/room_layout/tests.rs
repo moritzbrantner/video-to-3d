@@ -32,6 +32,13 @@ fn observation(frame: usize, eye: V, c: V, d: V) -> View {
     }
 }
 
+fn catalog_data() -> &'static Catalog {
+    static DATA: std::sync::OnceLock<Catalog> = std::sync::OnceLock::new();
+    DATA.get_or_init(|| Catalog::from_json(DEFAULT_CATALOG).unwrap())
+}
+fn dimensions(label: &str) -> Option<V> {
+    catalog_data().find(label).map(|m| V::from(m.size))
+}
 fn fixture(label: &'static str, center: V, d: V) -> Track<'static> {
     let view = |i: usize, x: f64| observation(i, V::new(x, 0., 1.4), center, d);
     let views = vec![view(0, -1.2), view(1, -0.5), view(3, 0.3), view(4, 1.3)];
@@ -39,7 +46,9 @@ fn fixture(label: &'static str, center: V, d: V) -> Track<'static> {
     let free = fit::fit(&views, model, None, 0.15).unwrap();
     Track {
         id: "track-test",
+        masks: BTreeMap::new(),
         label,
+        spec: catalog_data().find(label).unwrap(),
         views,
         held: view(2, 0.),
         model,
@@ -82,7 +91,7 @@ fn shared_seam_preserves_support_and_suppresses_duplicate_tracks() {
     let counter = |x| fixture("cabinet", V::new(x, 4., 0.4575), V::new(1., 0.05, 0.915));
     let a = counter(-0.56);
     let b = counter(0.56);
-    let unit = |t| catalog::cabinet(t, 0., &[(0, 4.66)]).unwrap();
+    let unit = |t| catalog::wall_run(t, 0., &[(0, 4.66)]).unwrap();
     let mut units = [unit(&a), unit(&b)];
     assert!(units[0].overlaps(&unit(&a)));
     assert!(!units[0].overlaps(&units[1]));
@@ -143,4 +152,307 @@ fn axes_need_contrast_and_return_a_right_handed_basis() {
     assert!((r.determinant() - 1.).abs() < 1e-8);
     assert!((r * V::x() - V::x()).norm() < 0.05);
     assert!((r * (-V::y()) - V::z()).norm() < 0.05);
+}
+
+#[test]
+fn passing_the_near_end_keeps_the_visible_counter_but_rejects_one_behind() {
+    // At depth 2 the front-right edge projects to x=215. The left edge
+    // and both vertical extents run out of frame as the camera passes.
+    let mut view = observation(0, V::zeros(), V::y(), V::repeat(0.1));
+    view.bounds = [0., 0., 215., 480.];
+    let size = V::new(0.2, 3., 1.);
+    assert!((view.iou(V::new(-0.6, 0.5, 0.), size) - 1.).abs() < 1e-8);
+    assert_eq!(view.iou(V::new(-0.6, -2., 0.), size), 0.);
+}
+
+fn case_tracks(side: f64, pane: bool) -> Vec<Track<'static>> {
+    let mut counter = fixture("cabinet", V::new(0., 4., 0.4575), V::new(1.4, 0.05, 0.915));
+    counter.id = "worktop";
+    let mut upper = fixture(
+        "cabinet",
+        V::new(-side * 0.2, 4.32, 1.76),
+        V::new(1., 0.05, 0.86),
+    );
+    upper.id = "cupboard";
+    let mut end = if pane {
+        fixture(
+            "window",
+            V::new(side * 0.5, 4.25, 1.71),
+            V::new(0.29, 0.02, 0.99),
+        )
+    } else {
+        fixture(
+            "cabinet",
+            V::new(side * 0.5, 4.455, 1.59),
+            V::new(0.4, 0.41, 1.34),
+        )
+    };
+    end.id = "end";
+    vec![counter, upper, end]
+}
+
+fn cabinet_surround(t: &Track, count: usize) -> SemanticInventoryArtifact {
+    use crate::semantic_inventory::*;
+    let observations: Vec<_> = t
+        .views
+        .iter()
+        .take(count)
+        .map(|v| {
+            let [l, u, r, b] = v.bounds.map(|n| n as u64);
+            let x = l - 6;
+            let y = u - 6;
+            let width = r + 6 - x;
+            let height = b + 24 - y;
+            let mut counts = vec![y * 640 + x, width];
+            for _ in 1..height {
+                counts.extend([640 - width, width]);
+            }
+            counts.push(640 * (481 - y - height) - x - width);
+            SemanticObservation {
+                id: format!("o{}", v.frame),
+                label: "cabinet".into(),
+                frame_index: v.frame,
+                bbox: [x, y, x + width, y + height].map(|n| n as f64),
+                detection_confidence: 0.9,
+                mask_confidence: Some(0.95),
+                mask: Some(SemanticMask {
+                    encoding: MaskEncoding::RleRowMajor,
+                    width: 640,
+                    height: 480,
+                    counts,
+                }),
+            }
+        })
+        .collect();
+    let track = SemanticTrack {
+        id: "outer".into(),
+        label: "cabinet".into(),
+        observations: observations.iter().map(|o| o.id.clone()).collect(),
+        association_confidence: 0.9,
+    };
+    SemanticInventoryArtifact {
+        schema_version: 1,
+        status: SegmentationStatus::Available,
+        unavailable_reason: None,
+        provider: SemanticProvider {
+            id: "fixture".into(),
+            revision: "1".into(),
+            models: vec![],
+            runtime: None,
+        },
+        frames: vec![],
+        vocabulary: SemanticVocabulary {
+            source: VocabularySource::Project,
+            terms: vec!["cabinet".into(), "window".into()],
+        },
+        observations,
+        tracks: vec![track],
+        uncertainties: vec![],
+        measurements: None,
+    }
+}
+
+fn recover_end(tracks: &[Track], count: usize) -> (Vec<String>, usize) {
+    let mut units: Vec<_> = tracks[..2]
+        .iter()
+        .map(|t| catalog::wall_run(t, 0., &[(0, 4.66)]).unwrap())
+        .collect();
+    let t = &tracks[2];
+    let mut windows: Vec<_> = catalog::propose(t, 1., 0.).into_iter().collect();
+    let inventory = cabinet_surround(t, count);
+    let links = relations::recover(
+        tracks,
+        &mut units,
+        &mut windows,
+        &inventory,
+        &catalog_data().infill,
+    );
+    if let Some(end) = units.get(2) {
+        assert_eq!(end.kind, "display_cabinet");
+        assert_eq!(links["end"]["base"], "worktop");
+        assert_eq!(links["end"]["neighbor"], "cupboard");
+        assert_eq!(end.params["side"], units[0].params["end"]);
+        assert!(end.held > 0.8);
+        assert!(units[..2].iter().all(|a| !end.overlaps(a)));
+    }
+    (
+        units.iter().map(|u| u.track.id.to_string()).collect(),
+        windows.len(),
+    )
+}
+
+#[test]
+fn counter_standing_cabinets_need_space_and_a_consistent_check_view() {
+    for side in [-1., 1.] {
+        let mut tracks = case_tracks(side, false);
+        assert_eq!(recover_end(&tracks, 0).0, ["worktop", "cupboard", "end"]);
+        tracks[2].held.bounds = [5., 5., 12., 18.];
+        assert_eq!(recover_end(&tracks, 0).0.len(), 2);
+        let mut tracks = case_tracks(side, false);
+        tracks[1] = fixture("cabinet", V::new(0., 4.32, 1.76), V::new(1.4, 0.05, 0.86));
+        assert_eq!(recover_end(&tracks, 0).0.len(), 2);
+    }
+}
+
+#[test]
+fn window_requires_repeated_enclosing_cabinet_masks_before_becoming_a_pane() {
+    let tracks = case_tracks(1., true);
+    let (unchanged, openings) = recover_end(&tracks, 1);
+    assert_eq!(unchanged.len(), 2);
+    assert_eq!(openings, 1);
+    let (recovered, openings) = recover_end(&tracks, 2);
+    assert_eq!(recovered.len(), 3);
+    assert_eq!(openings, 0);
+}
+
+#[test]
+fn over_appliance_fit_accounts_for_depth_and_keeps_unrelated_cupboards() {
+    let mut fridge = fixture(
+        "refrigerator",
+        V::new(0., 3.35, 0.885),
+        dimensions("refrigerator").unwrap(),
+    );
+    fridge.id = "fridge";
+    let appliance = catalog::propose(&fridge, 1., 0.).unwrap();
+    let mut t = fixture("cabinet", V::new(0., 3.68, 2.02), V::new(0.9, 0.64, 0.48));
+    t.id = "overhead";
+    let mut wide = catalog::Candidate {
+        track: &t,
+        kind: "bridge",
+        base: V::new(0., 3.61, 1.8),
+        angle: 0,
+        dims: V::new(1.7, 0.39, 0.39),
+        params: json!({}),
+        score: 0.6,
+        held: 0.6,
+    };
+    let neighbors = [appliance];
+    let actual = relations::stacked(&wide, &neighbors).unwrap();
+    assert_eq!(actual.dims, V::new(0.9, 0.64, 0.48));
+    assert!(actual.held > 0.97);
+    wide.base.x = 1.5;
+    assert!(relations::stacked(&wide, &neighbors).is_none());
+}
+
+#[test]
+fn template_free_shape_uses_masks_and_rejects_a_disagreeing_reserved_view() {
+    use crate::multi_view_objects::tests::{camera, sphere_mask};
+    let cams = [-1., -0.5, 0., 0.5, 1.]
+        .into_iter()
+        .enumerate()
+        .map(|(i, x)| camera(x, i))
+        .collect::<Vec<_>>();
+    let mut observations = cams.iter().map(|c| sphere_mask(c, 0)).collect::<Vec<_>>();
+    let views = cams
+        .iter()
+        .zip(&observations)
+        .map(|(c, o)| View {
+            frame: c.frame_index,
+            eye: -V::from(c.translation),
+            rotation: M::identity(),
+            f: c.focal_pixels,
+            size: [96., 96.],
+            bounds: o.bbox,
+        })
+        .collect::<Vec<_>>();
+    let request = ReconstructionRequest {
+        frames: (0..5)
+            .map(|i| FrameInput {
+                width: 96,
+                height: 96,
+                rgba: vec![if i == 2 { 255 } else { 37 }; 96 * 96 * 4],
+            })
+            .collect(),
+        options: Default::default(),
+    };
+    let run = |obs: &[crate::semantic_inventory::SemanticObservation]| {
+        let map = obs.iter().map(|o| (o.frame_index, o)).collect();
+        hull::carve(&views, &map, &[], &request)
+    };
+    let (_, first) = run(&observations).unwrap();
+    assert!(first.check > 0.75 && first.faces.len() > 100);
+    assert!(
+        !first.colors.contains(&[255; 3]),
+        "check colors leaked into fit"
+    );
+    for o in &mut observations {
+        o.label = "never-seen-before".into();
+    }
+    let (_, unlabeled) = run(&observations).unwrap();
+    assert_eq!(unlabeled.vertices, first.vertices);
+    assert_eq!(unlabeled.faces, first.faces);
+    observations[2] = sphere_mask(&cams[2], 32);
+    assert!(run(&observations).is_err());
+}
+
+#[test]
+fn wall_runs_accept_new_labels_dimensions_and_builders_from_data() {
+    let source = json!({"version":1,"prompts":{"studio":["acoustic panel"]},
+        "models":[{"labels":["acoustic panel"],"size":[1.,0.05,1.2],"fit":"wall_run",
+            "rows":[{"builder":"panel","name":"Acoustic panel","sections":[[0.8,1.2,0.12]]}]}]});
+    let catalog = Catalog::from_json(&source.to_string()).unwrap();
+    let mut t = fixture("cabinet", V::new(0., 3.88, 1.4), V::new(1., 0.05, 1.2));
+    t.spec = catalog.find("acoustic panel").unwrap();
+    t.label = "acoustic panel";
+    let fitted = catalog::wall_run(&t, 0., &[(0, 4.)]).unwrap();
+    assert_eq!(fitted.kind, "panel");
+    assert_eq!(fitted.dims, V::new(1., 0.12, 1.2));
+    assert!(fitted.held > 0.97);
+    let mut bad = source;
+    bad["models"][0]["rows"][0]["sections"][0][1] = json!(-1.);
+    assert!(Catalog::from_json(&bad.to_string()).is_err());
+    let mut repeated: Value = serde_json::from_str(DEFAULT_CATALOG).unwrap();
+    repeated["models"][1]["labels"] = repeated["models"][0]["labels"].clone();
+    assert!(Catalog::from_json(&repeated.to_string()).is_err());
+}
+
+#[test]
+fn overlapping_hull_bounds_need_repeated_image_separation_to_keep_both() {
+    fn object<'a>(track: &'a Track) -> catalog::Candidate<'a> {
+        catalog::Candidate {
+            track,
+            kind: "sampled",
+            base: V::zeros(),
+            angle: 0,
+            dims: V::repeat(1.),
+            params: Value::Null,
+            score: 0.9,
+            held: 0.9,
+        }
+    }
+    use crate::semantic_inventory::MaskEncoding;
+    let shape = Model::unconstrained();
+    // Two diagonals have identical bounding rectangles and disjoint pixels.
+    let mask = |counts| SemanticMask {
+        width: 2,
+        height: 2,
+        encoding: MaskEncoding::RleRowMajor,
+        counts,
+    };
+    let first = mask(vec![0, 1, 2, 1]);
+    let second = mask(vec![1, 2, 1]);
+    let inset = mask(vec![0, 1, 3]);
+    assert_eq!(first.foreground_bounds(), second.foreground_bounds());
+    let mut a = fixture("globe", V::new(0., 4., 1.), V::repeat(0.28));
+    let mut b = fixture("globe", V::new(0., 4., 1.), V::repeat(0.28));
+    a.spec = &shape;
+    b.spec = &shape;
+    a.masks = BTreeMap::from([(0, &first), (1, &first)]);
+    b.masks = a.masks.clone();
+    assert!(object(&a).overlaps(&object(&b)));
+    b.masks.insert(0, &second);
+    b.masks.insert(1, &inset);
+    assert!(object(&a).overlaps(&object(&b)));
+    b.masks.insert(1, &second);
+    assert!(!object(&a).overlaps(&object(&b)));
+}
+
+#[test]
+fn primitive_aliases_are_data_and_unknown_shapes_fail_at_load_time() {
+    let mut source = json!({"version":1,"prompts":{"props":["marble"]},
+        "models":[{"labels":["marble"],"size":[0.02,0.02,0.02],"fit":"sampled","builder":"sphere"}]});
+    let catalog = Catalog::from_json(&source.to_string()).unwrap();
+    assert_eq!(catalog.find("marble").unwrap().builder, "sphere");
+    source["models"][0]["builder"] = json!("unknown");
+    assert!(Catalog::from_json(&source.to_string()).is_err());
 }

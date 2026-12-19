@@ -14,74 +14,32 @@ use nalgebra::Vector3;
 use serde::Serialize;
 use std::collections::BTreeMap;
 
-#[derive(Clone, Copy)]
-struct Template {
-    name: &'static str,
-    labels: &'static [&'static str],
+#[derive(Clone, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Template<'a> {
+    name: &'a str,
+    #[serde(borrow)]
+    labels: Vec<&'a str>,
     // Relative depth, width and height in the object frame. Squareness is
     // controlled independently in plan and elevation.
     dimensions: [f64; 3],
     powers: [i32; 2],
+    #[serde(default)]
+    fit_aspect: bool,
 }
 
-const CATALOG: &[Template] = &[
-    Template {
-        name: "sphere",
-        labels: &["ball", "globe", "soccer ball", "basketball"],
-        dimensions: [1.; 3],
-        powers: [2, 2],
-    },
-    Template {
-        name: "rounded cube",
-        labels: &["die", "dice", "yellow die", "rubik's cube", "box"],
-        dimensions: [1.; 3],
-        powers: [10, 10],
-    },
-    Template {
-        name: "cushion",
-        labels: &["pillow", "cushion"],
-        dimensions: [0.36, 1., 0.68],
-        powers: [4, 3],
-    },
-    Template {
-        name: "square cushion",
-        labels: &["pillow", "cushion"],
-        dimensions: [0.35, 1., 1.],
-        powers: [4, 3],
-    },
-    Template {
-        name: "flat cushion",
-        labels: &["pillow", "cushion"],
-        dimensions: [0.68, 1., 0.36],
-        powers: [4, 3],
-    },
-    Template {
-        name: "upright case",
-        labels: &["suitcase", "luggage", "box", "cabinet"],
-        dimensions: [0.4, 0.68, 1.],
-        powers: [7, 7],
-    },
-    Template {
-        name: "bin",
-        labels: &["trash can", "wastebasket", "bin"],
-        dimensions: [0.64, 0.64, 1.],
-        powers: [2, 16],
-    },
-    Template {
-        name: "panel",
-        labels: &["television", "tv", "monitor", "screen", "sign", "keyboard"],
-        dimensions: [0.065, 1., 0.58],
-        powers: [16, 16],
-    },
-];
+static CATALOG: std::sync::LazyLock<Vec<Template<'static>>> = std::sync::LazyLock::new(|| {
+    serde_json::from_str(include_str!("../../../profiles/object-shapes.json"))
+        .expect("Invalid bundled object primitives")
+});
 
 type Vertices = Vec<[f64; 3]>;
 type Faces = Vec<[u32; 3]>;
 
-impl Template {
+impl Template<'_> {
     // Radially project a subdivided cube onto the superellipsoid. Shared
     // boundary indices eliminate polar singularities and unwelded seams.
-    fn build(self, n: i32) -> (Vertices, Faces) {
+    fn build(&self, n: i32) -> (Vertices, Faces) {
         let mut positions = Vec::new();
         let mut faces = Vec::new();
         let mut indices = BTreeMap::new();
@@ -132,12 +90,16 @@ impl Template {
     }
 }
 
+pub(crate) fn has_review_shape(name: &str) -> bool {
+    CATALOG.iter().any(|t| t.name == name)
+}
+
 /// Reuse the same closed, provenance-checked primitive for offline catalog reviews.
-pub(crate) fn review_shape(label: &str) -> Result<(Vertices, Faces), String> {
+pub(crate) fn review_shape(name: &str) -> Result<(Vertices, Faces), String> {
     let template = CATALOG
         .iter()
-        .find(|t| t.labels.contains(&label))
-        .ok_or("Unknown catalog label")?;
+        .find(|t| t.name == name)
+        .ok_or("Unknown catalog primitive")?;
     let (vertices, faces) = template.build(30);
     verify_shape(&vertices, &faces)?;
     Ok((vertices, faces))
@@ -269,8 +231,8 @@ pub(crate) fn match_object(
         .unwrap();
     let up = [3, 4, 5].map(|i| -primary.rotation[i]);
     let mut best = None;
-    for mut template in templates.into_iter().copied() {
-        if template.name == "panel" {
+    for mut template in templates.into_iter().cloned() {
+        if template.fit_aspect {
             // Signs and displays span a wide range of aspect ratios. Only
             // the primary (always fitting) view informs this prior.
             let [x0, y0, x1, y1] = views
@@ -506,7 +468,7 @@ mod tests {
 
     #[test]
     fn catalog_surfaces_have_welded_edges_and_outward_winding() {
-        for template in CATALOG {
+        for template in CATALOG.iter() {
             let (vertices, faces) = template.build(14);
             verify_shape(&vertices, &faces).unwrap();
             let mut edges = BTreeMap::new();
