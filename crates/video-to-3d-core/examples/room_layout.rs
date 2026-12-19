@@ -6,10 +6,15 @@ use video_to_3d_core::{
 fn main() -> Result<(), String> {
     let args = env::args_os().skip(1).collect::<Vec<_>>();
     let read = |p: &std::ffi::OsStr| fs::read_to_string(p).map_err(|e| e.to_string());
-    if let [option, primary, detail] = args.as_slice() {
+    if let [option, primary, windows @ ..] = args.as_slice() {
         if option == "--combine-inventories" {
             let combined = SemanticInventoryArtifact::from_json(&read(primary)?)?
-                .with_detail_pass(SemanticInventoryArtifact::from_json(&read(detail)?)?)?;
+                .with_detail_windows(
+                    windows
+                        .iter()
+                        .map(|file| SemanticInventoryArtifact::from_json(&read(file)?))
+                        .collect::<Result<_, _>>()?,
+                )?;
             println!("{}", combined.to_json());
             return Ok(());
         }

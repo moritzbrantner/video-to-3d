@@ -29,7 +29,7 @@ def run(*args, output=None, gpu=False):
             subprocess.run(command, cwd=ROOT, check=True, stdout=stream)
 
 
-def detect(frames, root, prompts, details=(), primary=None):
+def detect(frames, root, prompts, details=(), primary=None, window=None):
     data = json.loads(frames.read_text())
     source = data['frames']
     if primary is not None:
@@ -67,9 +67,23 @@ def detect(frames, root, prompts, details=(), primary=None):
         if primary is None:
             primary = root / 'primary.json'
             run(BIN / 'video-to-3d', 'detect', index, *prompts, gpu=True, output=primary)
-        detail = root / 'detail.json'
-        run(BIN / 'video-to-3d', 'detect', index, *details, gpu=True, output=detail)
-        run(EXAMPLES / 'room_layout', '--combine-inventories', primary, detail, output=inventory)
+        # Bound propagation across long shots. Keep windows balanced so the
+        # last one has enough views for fitting and an independent check.
+        count = (len(selected)+window-1)//window if window else 1
+        if len(selected)//count < 4:
+            raise ValueError('Each detail window needs at least four frames')
+        passes = []
+        for i in range(count):
+            manifest = index
+            name = 'detail'
+            if count > 1:
+                name += f'-{i+1}'
+                manifest = subset / (name + '.json')
+                chunk = selected[len(selected)*i//count:len(selected)*(i+1)//count]
+                manifest.write_text(json.dumps(dict(schema_version=data['schema_version'], frames=chunk)))
+            passes.append(root / (name + '.json'))
+            run(BIN / 'video-to-3d', 'detect', manifest, *details, gpu=True, output=passes[-1])
+        run(EXAMPLES / 'room_layout', '--combine-inventories', primary, *passes, output=inventory)
     evidence = json.loads(inventory.read_text())
     if not evidence.get('tracks'):
         raise ValueError(evidence.get('unavailable_reason') or 'No tracked masks in the shot')
@@ -88,7 +102,7 @@ def capture(args, root):
     count = len(json.loads(frames.read_text())['frames'])
     run('uv', 'run', '--script', GS / 'prepare.py', work, scene, '--frame', count//2,
         output=root / 'preparation.json')
-    inventory = detect(frames, root, args.prompts, args.details)
+    inventory = detect(frames, root, args.prompts, args.details, window=args.detail_window)
     exports = root / 'exports'
     exports.mkdir()
     run(args.brush, scene, '--total-steps', 4800, '--max-splats', 240000,
@@ -168,6 +182,8 @@ def main():
     parser.add_argument('--prompt', action='append', help='Override the detection vocabulary. Repeat for more labels.')
     parser.add_argument('--detail-prompt', action='append',
                         help='Detect extra labels separately. Repeat for more. Also works on cached evidence.')
+    parser.add_argument('--detail-window', type=int,
+                        help='Limit frames per extra tracking pass. Independent windows can split an object.')
     parser.add_argument('--silhouettes', action='store_true', help='Ignore model templates even with --catalog')
     parser.add_argument('--brush', default=os.getenv('BRUSH'))
     parser.add_argument('--blender', default=os.getenv('BLENDER', 'blender'))
@@ -188,6 +204,8 @@ def main():
         catalog, args.prompts = configure(args)
     except (OSError, ValueError) as error:
         parser.error(str(error))
+    if args.detail_window is not None and (not args.details or args.detail_window < 4):
+        parser.error('Choose detail prompts and a window of at least four frames')
     if args.video or args.details:
         os.environ.setdefault('VIDEO_TO_3D_SEMANTIC_SIDECAR', str(ROOT / 'tools/semantic-sidecar/video-to-3d-semantic-sidecar'))
         os.environ.setdefault('UV_PYTHON', '3.12')
@@ -213,7 +231,7 @@ def main():
     run(EXAMPLES / 'room_layout', '--check-catalog', root / 'catalog.json')
     inputs = capture(args, root) if args.video else [p.resolve(strict=True) for p in args.evidence]
     if not args.video and args.details:
-        inputs[2] = detect(inputs[0], root, [], args.details, primary=inputs[2])
+        inputs[2] = detect(inputs[0], root, [], args.details, primary=inputs[2], window=args.detail_window)
     deliver(args, root, inputs)
 
 

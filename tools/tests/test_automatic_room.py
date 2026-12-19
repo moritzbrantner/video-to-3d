@@ -155,3 +155,24 @@ class AutomaticRoom(unittest.TestCase):
                                          root / 'sample/keyframes.json', 'handle'), True))
             self.assertEqual(calls[1], ((app.EXAMPLES / 'room_layout', '--combine-inventories',
                                          primary, root / 'detail.json'), False))
+
+    def test_splits_extra_tracking_into_balanced_windows_with_complete_frame_receipts(self):
+        with tempfile.TemporaryDirectory() as tmp, runner() as app:
+            root = Path(tmp)
+            frames = root / 'keyframes.json'
+            (root / 'pixel').write_bytes(bytes(4))
+            sequence = [dict(frame_index=i, pixels='pixel', width=1, height=1,
+                             content_hash='sha256:' + hashlib.sha256(bytes(4)).hexdigest()) for i in range(13)]
+            frames.write_text(json.dumps(dict(schema_version=1, frames=sequence)))
+            calls = []
+
+            def execute(*args, output, gpu=False):
+                calls.append((args, output))
+                output.write_text(json.dumps(dict(tracks=[{}])))
+
+            with patch.object(app, 'run', side_effect=execute):
+                app.detect(frames, root, ['keyboard'], ['desk'], window=6)
+            chunks = [[f['frame_index'] for f in json.loads(command[2].read_text())['frames']]
+                      for command, _ in calls[1:-1]]
+            self.assertEqual(chunks, [list(range(4)), list(range(4, 8)), list(range(8, 13))])
+            self.assertEqual(calls[-1][0][2:], tuple(output for _, output in calls[:-1]))
