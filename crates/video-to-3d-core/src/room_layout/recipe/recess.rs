@@ -305,6 +305,7 @@ mod tests {
     fn pocket_preserves_uv_seams_and_is_closed_with_outward_winding() {
         let dims = V::new(2., 2., 1.);
         let mut surface = hull::Surface {
+            removed_vertices: 0,
             vertices: hull::Solid::box_vertices(V::z() * 0.5, dims),
             faces: hull::Solid::triangles(),
             colors: vec![],

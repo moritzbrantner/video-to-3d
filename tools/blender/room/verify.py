@@ -14,6 +14,8 @@ def check_scene(recipe, bare):
     textured = {s['id'] for s in recipe['objects'] if (s.get('params') or {}).get('atlas')}
     backings = {s['id']: s['params']['backing'] for s in recipe['objects']
                 if (s.get('params') or {}).get('backing')}
+    uprights = {s['id']: s['params']['uprights'] for s in recipe['objects']
+                if (s.get('params') or {}).get('uprights')}
     patches = {s['id']: s['params']['patch'] for s in recipe['objects']
                if (s.get('params') or {}).get('patch')}
     for key in shell | objects:
@@ -41,11 +43,17 @@ def check_scene(recipe, bare):
             if (panels[0].get('geometry_origin') != spec['origin']
                     or panels[0].get('held_frame') != spec['held_frame']):
                 raise ValueError(f'Wall patch provenance lost under {key}')
+        posts = [m for m in obj.children if m.get('component') == 'upright']
+        if len(posts) != len(uprights.get(key, [])):
+            raise ValueError(f'Unexpected upright count under {key}')
+        for post, source in zip(posts, uprights.get(key, []), strict=True):
+            if post.get('geometry_origin') != source['origin'] or len(post.data.polygons) != len(source['faces']):
+                raise ValueError(f'Changed upright geometry or provenance under {key}')
         if key in textured:
-            surfaces = [m for m in obj.children if m.get('component') != 'backing']
+            surfaces = [m for m in obj.children if m.get('component') not in ('backing', 'upright')]
             if not surfaces:
                 raise ValueError(f'Missing fitted surface under {key}')
-        for child in obj.children if key in textured else panels:
+        for child in (surfaces + parts if key in textured else panels):
             nodes = child.data.materials[0].node_tree.nodes
             if not child.data.uv_layers or not any(
                 n.type == 'TEX_IMAGE' and n.image and n.image.packed_file for n in nodes

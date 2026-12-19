@@ -18,7 +18,6 @@ const STEPS: [isize; 8] = [
     STRIDE + 1,
 ];
 const N: u32 = 16;
-type Mesh = (Vec<[f64; 3]>, Vec<[u32; 3]>);
 
 fn clearance(mask: &[bool]) -> Vec<u32> {
     let mut d: Vec<u32> = mask.iter().map(|&v| if v { 100000 } else { 0 }).collect();

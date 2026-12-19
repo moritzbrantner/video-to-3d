@@ -39,17 +39,33 @@ function check(o: Assembly) {
   const info = recipe.diagnostics?.find((d: { track: string }) => d.track === o.id);
   const plane = info?.plane;
   const backing = info?.backing;
-  const method = plane
+  const fit = info?.depth_fit;
+  const percent = (n: number) => (100 * n).toFixed(1) + "%";
+  const method = fit ? (fit.slab ? "<br>Inferred top and thickness · " + percent(fit.adjusted_check) +
+    " excluding possible obstructions" : "<br>Carved from masks") + "<br>Depth fit from " + fit.landmarks +
+    " landmarks · Median fitting error " + percent(fit.before) + " → " + percent(fit.after) + " of face span"
+    : plane?.surface_detail ? "<br>Thin surface detail · Contact and thickness inferred"
+    : plane
     ? (plane.contour ? "<br>Fitted from outlines · " : "<br>Fitted face · ") + (backing?.neighbors ? "inferred backing" : plane.back_landmarks ? "inferred depth" : "uncertain depth")
     : info?.axial ? "<br>Fitted rotational profile"
     : info?.swept ? "<br>Fitted curved tube" + (info.attached ? " · Seated on support" : " · Contact uncertain")
     : extent === "silhouette" ? "<br>Carved from masks" : "";
   const recess = info?.recess?.host ? "<br>Inferred recess · Bottom uncertain"
     : info?.recess?.insert ? "<br>Inferred pocket" : "";
+  const panel = plane?.panel;
+  const joined = panel ? "<br>Inferred from opposite ends · " + panel.interior + " landmarks between ends" +
+    "<br>Frame " + panel.other_frame + " · " + Math.round(100 * panel.other_raw) +
+    "% silhouette overlap<br>Excluding possible obstructions · " + Math.round(100 * panel.check) +
+    "% and " + Math.round(100 * panel.other_check) + "%" : "";
+  const span = plane?.span ? "<br>Inferred surface · " + Math.round(100 * plane.span.check) +
+    "% top overlap with possible obstructions excluded · Thickness uncertain" +
+    (info.uprights?.length ? "<br>" + info.uprights.length + " inferred uprights" : "<br>No supports confirmed") : "";
+  const finish = info?.inferred_finish ? "<br>Inferred surface color" : "";
+  const trimmed = info?.removed_vertices ? "<br>Discarded " + info.removed_vertices + " disconnected vertices" : "";
   const glare = info?.reduced_glare?.length ? "<br>Reduced glare across views" : "";
   const front = backing?.front_iou === undefined ? "" : "<br>Front alone " + Math.round(100 * backing.front_iou) + "%";
   const contact = plane?.floor_contact || info?.backing?.floor_contact ? "<br>Inferred floor contact" : "";
-  return `<div class="check">${link}<span>${o.id} · Frame ${o.held_frame}<br>${Math.round(100 * o.held_iou)}% ${extent} overlap${front}${method}${contact}${glare}${recess}</span></div>`;
+  return `<div class="check">${link}<span>${o.id} · Frame ${o.held_frame}<br>${Math.round(100 * o.held_iou)}% ${extent} overlap${front}${method}${contact}${glare}${recess}${joined}${span}${finish}${trimmed}</span></div>`;
 }
 const html = `<!doctype html><html lang="en"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -77,7 +93,7 @@ article{margin-top:16px}article h3{text-transform:capitalize;font-size:14px;lett
 ${sources ? "<p>The small image is a crop from a reserved source frame. Box and inset scores compare projected bounds. Silhouette scores compare the projected mesh with the mask pixel by pixel. It measures alignment in that view only.</p>" : ""}
 <section class="grid">${objects.map(o =>
   `<figure><a href="${o.id}.png"><img alt="${escape(o.label)}" src="${o.id}.png" width="1040" height="1040"></a><figcaption>${escape(o.label)} <a href="${o.id}.glb" download>GLB ↓</a></figcaption>${check(o)}</figure>`).join("")}</section>
-<h2>Room studies</h2><p>Matching camera and daylight in each pair. Empty retains the inferred supporting surfaces. The source never showed this state.</p>
+<h2>Room studies</h2><p>Matching camera and daylight in each pair. Empty retains the inferred room shell. The source never showed this state.</p>
 ${views.map(v => `<article><h3>${v.id}</h3><section class="pair">${["furnished","empty"].map(state =>
   `<figure><a href="${v.id}-${state}.png"><img alt="${state} view" src="${v.id}-${state}.png"></a><figcaption>${state === "empty" ? "Empty" : "Furnished"} <nav><a href="${state}.glb" download>GLB ↓</a><a href="${state}.blend" download>Blender ↓</a></nav></figcaption></figure>`).join("")}</section></article>`).join("")}
 </main></html>`;

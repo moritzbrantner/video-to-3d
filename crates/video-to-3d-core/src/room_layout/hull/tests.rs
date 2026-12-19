@@ -336,3 +336,65 @@ fn contact_respects_footprint_and_leaves_suspended_objects_alone() {
     assert!((outside.center.z + outside.size.z * 0.5 - top).abs() < 1e-8);
     assert!(floor_contact(&fit, &plane, base - 1., &[]).is_none());
 }
+
+#[test]
+fn weak_tail_needs_a_run_and_preserves_the_original_reserved_camera() {
+    let mut views = (0..13).map(view).collect::<Vec<_>>();
+    let weak = |i| {
+        if [0, 4, 5, 6, 11, 12].contains(&i) {
+            0.6
+        } else {
+            0.9
+        }
+    };
+    assert_eq!(trim_weak_ends(&mut views, weak), [11, 12]);
+    assert_eq!(views[views.len() / 2].frame, 6);
+    assert_eq!(views[0].frame, 0);
+    assert!(views.iter().any(|v| v.frame == 4));
+    assert!(trim_weak_ends(&mut views, |_| 0.5).is_empty());
+}
+
+#[test]
+fn horizontal_fit_needs_repeated_surface_evidence_and_respects_the_reserved_view() {
+    let views = (0..9)
+        .map(|i| {
+            let mut v = view(i);
+            v.eye = V::new((i as f64 - 4.) * 0.12, 0., 4.);
+            v.rotation = M::from_diagonal(&V::new(1., -1., -1.));
+            v.bounds = [28. - 25. * v.eye.x, 23., 68. - 25. * v.eye.x, 73.];
+            v
+        })
+        .collect::<Vec<_>>();
+    let points = (0..6)
+        .flat_map(|x| (0..6).map(move |y| [(x as f64 - 2.5) * 0.25, (y as f64 - 2.5) * 0.3, 0.]))
+        .collect::<Vec<_>>();
+    let test = |observed: bool, shift: f64| {
+        let mut images = views.iter().map(rectangle).collect::<Vec<_>>();
+        let mut held = view(2);
+        held.frame = 4;
+        held.bounds[0] += shift;
+        held.bounds[2] += shift;
+        images[4] = rectangle(&held);
+        let cameras = views.iter().map(View::camera).collect::<Vec<_>>();
+        let checked = images.iter().zip(&cameras).collect::<Vec<_>>();
+        let masks = checked
+            .iter()
+            .map(|&(o, c)| mv::View::new(c, o).unwrap())
+            .collect::<Vec<_>>();
+        let regions = [SurfaceEvidenceRegion {
+            origin: EvidenceOrigin::GeometricMultiView,
+            reference_frame: Some(0),
+            source_frames: if observed {
+                vec![1, 2, 3, 5, 6, 7, 8]
+            } else {
+                vec![4]
+            },
+            points: EvidenceRange::new(0, points.len()),
+        }];
+        span::fit(&views, &masks, &checked, &points, &regions)
+    };
+    let fitted = test(true, 0.).unwrap();
+    assert!(fitted.plane.span.unwrap().raw_check > 0.9);
+    assert!(test(false, 0.).is_none());
+    assert!(test(true, 22.).is_none());
+}

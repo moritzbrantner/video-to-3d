@@ -290,6 +290,37 @@ pub(super) fn build(
         }
         objects.push(slab);
     }
+    if !grounded && accepted.iter().all(|a| a.track.spec.fit == Mode::Hull) {
+        let view = |id: &str, direction: V| {
+            let (eye, target) = frame_bounds(lo, hi, direction, 32.);
+            json!({"id":id,"camera":{"position":eye.as_slice(),"target":target.as_slice(),"width":1440,"height":960,"lens":32}})
+        };
+        let mut views = vec![
+            view("entry", V::new(1., -0.95, 0.65)),
+            view("angle", V::new(1., -0.24, 1.05)),
+        ];
+        if let Some(axis) = diagnostics
+            .iter()
+            .find(|d| d["reason"] == "proposed" && d["plane"]["panel"].is_object())
+            .and_then(|d| d["plane"]["axis"].as_u64())
+        {
+            // A tall intervening panel can completely hide the far side.
+            // Widen the view to keep the camera inside the room shell.
+            let direction = if axis == 0 {
+                V::new(-1., 0.43, 0.9)
+            } else {
+                V::new(-0.43, 1., 0.9)
+            };
+            for lens in (12..=32).rev() {
+                let (eye, target) = frame_bounds(lo, hi, direction, f64::from(lens));
+                if eye.x > min.x + 0.05 && eye.y < max.y - 0.05 && eye.z < height - 0.05 {
+                    views.push(json!({"id":"reverse","camera":{"position":eye.as_slice(),"target":target.as_slice(),"width":1440,"height":960,"lens":lens}}));
+                    break;
+                }
+            }
+        }
+        return Ok((json!(lights), json!(views)));
+    }
     let target = mid + V::z() * (if small || grounded { hi.z * 0.45 } else { 1.14 });
     let view = |id: &str, eye: V| json!({"id":id,"camera":{"position":eye.as_slice(),"target":target.as_slice(),"width":1440,"height":960,"lens":if small{26}else{21}}});
     let eye = mid
@@ -336,6 +367,23 @@ pub(super) fn build(
     ))
 }
 
+// Reserve a margin around the actual fitted geometry, even when a
+// relative unit represents an entire table rather than a small object.
+fn frame_bounds(lo: V, hi: V, direction: V, lens: f64) -> (V, V) {
+    let target = (lo + hi) * 0.5;
+    let back = direction.normalize();
+    let right = V::z().cross(&back).normalize();
+    let up = back.cross(&right);
+    let distance = hull::Solid::box_vertices(V::zeros(), hi - lo)
+        .into_iter()
+        .map(|p| {
+            let p = V::from(p);
+            p.dot(&back) + 1.08 * lens * (p.dot(&right).abs() / 18.).max(p.dot(&up).abs() / 12.)
+        })
+        .fold(0., f64::max);
+    (target + back * distance, target)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -377,6 +425,23 @@ mod tests {
             assert!(!supports(0.02, 1));
             assert!(supports(0.02, 2));
             assert!(!supports(0.001, 2));
+        }
+    }
+
+    #[test]
+    fn overview_keeps_arbitrary_relative_scales_in_the_frame() {
+        for size in [V::new(1., 0.2, 0.1), V::new(0.1, 2., 4.)] {
+            let lo = V::new(5., -1., 0.);
+            let (eye, target) = frame_bounds(lo, lo + size, V::new(1., -0.95, 0.65), 32.);
+            let forward = (target - eye).normalize();
+            let right = forward.cross(&V::z()).normalize();
+            let up = right.cross(&forward);
+            for corner in hull::Solid::box_vertices(target, size) {
+                let ray = V::from(corner) - eye;
+                assert!(ray.dot(&forward) > 0.);
+                assert!(ray.dot(&right).abs() * 32. < ray.dot(&forward) * 18.);
+                assert!(ray.dot(&up).abs() * 32. < ray.dot(&forward) * 12.);
+            }
         }
     }
 }

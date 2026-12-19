@@ -19,6 +19,33 @@ impl SemanticInventoryArtifact {
         self.vocabulary.terms.append(&mut detail.vocabulary.terms);
         self.vocabulary.validate()?;
 
+        let namespace = self.detail_namespace();
+        self.append_tracks(detail, &namespace);
+        self.validate()?;
+        Ok(self)
+    }
+
+    /// Keep independently tracked windows separate. The primary pass is
+    /// authoritative for the order, number and identity of source frames.
+    pub fn with_detail_windows(self, windows: Vec<Self>) -> Result<Self, String> {
+        let mut iter = windows.into_iter();
+        let mut detail = iter.next().ok_or("Missing detail windows")?;
+        detail.validate()?;
+        for (index, mut window) in iter.enumerate() {
+            window.validate()?;
+            if window.status != SegmentationStatus::Available
+                || window.provider != detail.provider
+                || window.vocabulary != detail.vocabulary
+            {
+                return Err("Inconsistent detail window status, provider or vocabulary".into());
+            }
+            detail.frames.append(&mut window.frames);
+            detail.append_tracks(window, &format!("window{}-", index + 2));
+        }
+        self.with_detail_pass(detail)
+    }
+
+    fn detail_namespace(&self) -> String {
         // A replay can start with the result of an earlier detail pass.
         let mut namespace = String::from("detail-");
         let mut sequence = 1;
@@ -31,7 +58,11 @@ impl SemanticInventoryArtifact {
             sequence += 1;
             namespace = format!("detail{sequence}-");
         }
-        let prefix = |id: &mut String| id.insert_str(0, &namespace);
+        namespace
+    }
+
+    fn append_tracks(&mut self, mut detail: Self, namespace: &str) {
+        let prefix = |id: &mut String| id.insert_str(0, namespace);
         for o in &mut detail.observations {
             prefix(&mut o.id);
         }
@@ -47,18 +78,17 @@ impl SemanticInventoryArtifact {
         self.observations.append(&mut detail.observations);
         self.tracks.append(&mut detail.tracks);
         self.uncertainties.append(&mut detail.uncertainties);
-        self.measurements =
-            self.measurements
-                .zip(detail.measurements)
-                .map(|(a, b)| SemanticMeasurements {
-                    elapsed_seconds: a.elapsed_seconds + b.elapsed_seconds,
-                    peak_gpu_memory_bytes: a
-                        .peak_gpu_memory_bytes
-                        .zip(b.peak_gpu_memory_bytes)
-                        .map(|(x, y)| x.max(y)),
-                });
-        self.validate()?;
-        Ok(self)
+        self.measurements = self
+            .measurements
+            .take()
+            .zip(detail.measurements)
+            .map(|(a, b)| SemanticMeasurements {
+                elapsed_seconds: a.elapsed_seconds + b.elapsed_seconds,
+                peak_gpu_memory_bytes: a
+                    .peak_gpu_memory_bytes
+                    .zip(b.peak_gpu_memory_bytes)
+                    .map(|(x, y)| x.max(y)),
+            });
     }
 }
 
@@ -115,6 +145,30 @@ mod tests {
             all.uncertainties[2].observation.as_deref(),
             Some("detail2-o-0")
         );
+    }
+
+    #[test]
+    fn windows_must_cover_the_original_frames_in_order_without_reusing_ids() {
+        let mut primary = pass("door");
+        let first = pass("desk");
+        let mut second = first.clone();
+        for f in &mut second.frames {
+            f.frame_index += 2;
+        }
+        for o in &mut second.observations {
+            o.frame_index += 2;
+        }
+        second.uncertainties[0].frame_index = 2;
+        primary.frames.extend(second.frames.clone());
+        let join = |w| primary.clone().with_detail_windows(w);
+        assert!(join(vec![]).is_err());
+        assert!(join(vec![first.clone()]).is_err());
+        assert!(join(vec![second.clone(), first.clone()]).is_err());
+        assert!(join(vec![first.clone(), first.clone()]).is_err());
+        let all = join(vec![first, second]).unwrap();
+        assert_eq!(all.tracks[2].id, "detail-window2-track-0");
+        assert_eq!(all.tracks[2].observations[1], "detail-window2-o-1");
+        assert_eq!(all.measurements.unwrap().elapsed_seconds, 6.);
     }
 
     #[test]

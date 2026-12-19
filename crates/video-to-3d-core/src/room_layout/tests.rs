@@ -457,3 +457,34 @@ fn primitive_aliases_are_data_and_unknown_shapes_fail_at_load_time() {
     source["models"][0]["builder"] = json!("unknown");
     assert!(Catalog::from_json(&source.to_string()).is_err());
 }
+
+#[test]
+fn rejected_elongated_hull_does_not_lower_the_room() {
+    let shape = Model::unconstrained();
+    let mut tracks = vec![];
+    let mut surfaces = BTreeMap::new();
+    for (id, score, h) in [("fit", 0.9, 1.), ("duplicate", 0.7, 2.)] {
+        let mut t = fixture("globe", V::new(0., 4., 1.), V::repeat(0.28));
+        t.spec = &shape;
+        t.id = id;
+        t.free.center.z = 1.;
+        t.free.size.z = h;
+        t.free.score = score;
+        surfaces.insert(
+            id,
+            hull::Surface {
+                vertices: vec![],
+                faces: vec![],
+                check: score,
+                colors: vec![],
+                atlas: None,
+                plane: None,
+                profile: None,
+                removed_vertices: 0,
+                origin: crate::EvidenceOrigin::RevalidatedCompletion,
+            },
+        );
+        tracks.push(t);
+    }
+    assert_eq!(recipe::visible_floor(&tracks, &surfaces, 1.), Some(0.5));
+}

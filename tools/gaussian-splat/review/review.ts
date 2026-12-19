@@ -7,14 +7,26 @@ import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
 type Mode = "mesh" | "splat" | "off";
 type Point = [number, number, number];
 type Region = { metric?: "silhouette" | "inset" | "box"; id: string; label: string; layer: "shell" | "object"; held_iou?: number; held_frame?: number };
+type Panel = {
+  other_track: string;
+  other_frame: number;
+  other_raw: number;
+  other_check: number;
+  check: number;
+  interior: number;
+};
 type Diagnostic = {
   label: string; track: string; reason: string; held_iou?: number;
+  removed_vertices?: number;
+  depth_fit?: { slab: boolean; landmarks: number; before: number; after: number; adjusted_check: number };
+  inferred_finish?: boolean;
+  uprights?: { check_frame: number }[];
   axial?: boolean;
   swept?: boolean;
   attached?: boolean;
   recess?: { insert?: string; host?: string; exposed_iou?: number; landmarks?: number };
   reduced_glare?: { face: number; before: number; after: number }[];
-  plane?: { landmarks: number; back_landmarks: number; contour?: boolean; floor_contact?: boolean; occluded_frames?: number[] };
+  plane?: { surface_detail?: boolean; panel?: Panel; span?: { check: number; coverage: number }; landmarks: number; back_landmarks: number; contour?: boolean; floor_contact?: boolean; occluded_frames?: number[] };
   backing?: { front_iou?: number; reason?: string; neighbors?: number; matching?: number; checked?: number; floor_contact?: boolean };
   partial_frames?: number[];
 };
@@ -237,8 +249,35 @@ async function start() {
         desc.textContent += plane
           ? (plane.contour ? " · Fitted from outlines · " : " · Flat face from ") + plane.landmarks + " landmarks" +
             (plane.back_landmarks ? " · Depth inferred from a nearby plane" : info?.backing?.neighbors ? "" : " · Depth uncertain")
+          : info?.depth_fit?.slab ? " · Inferred top and thickness"
           : info?.axial ? " · Rotation inferred from upright outlines"
           : info?.swept ? " · Round section inferred along a curved outline" : " · Carved from masks";
+        if (info?.depth_fit) {
+          const fit = info.depth_fit;
+          const percent = (n: number) => (n * 100).toFixed(1) + "%";
+          desc.textContent += " · Depth fit from " + fit.landmarks + " landmarks · Median fitting error " +
+            percent(fit.before) + " → " + percent(fit.after) + " of face span";
+          if (fit.slab) desc.textContent += " · Excluding possible obstructions " + percent(fit.adjusted_check);
+        }
+        if (plane?.surface_detail) desc.textContent += " · Thin surface detail · Contact and thickness inferred";
+        if (plane?.panel) {
+          const p = plane.panel;
+          desc.textContent += " · Inferred panel joining " + id + " and " + p.other_track +
+            " · " + p.interior + " landmarks between ends · " + Math.round(100 * p.other_raw) +
+            "% silhouette overlap on frame " + p.other_frame + " · With possible obstructions excluded " +
+            Math.round(100 * p.check) + "% and " + Math.round(100 * p.other_check) + "%";
+        }
+        if (plane?.span) {
+          desc.textContent += " · Inferred horizontal surface · " + Math.round(100 * plane.span.coverage) +
+            "% of mask covered · " + Math.round(100 * plane.span.check) +
+            "% overlap for the top after accounting for possible obstructions · Thickness uncertain";
+          desc.textContent += info?.uprights?.length
+            ? " · " + info.uprights.length + " inferred uprights checked on frames " +
+              info.uprights.map(p => p.check_frame).join(", ")
+            : " · No supports confirmed";
+        }
+        if (info?.inferred_finish) desc.textContent += " · Inferred finish from the dominant surface color";
+        if (info?.removed_vertices) desc.textContent += " · Discarded disconnected fragments (" + info.removed_vertices + " vertices)";
         if (info?.swept) desc.textContent += info.attached ? " · Fitted to support" : " · Contact uncertain";
         for (const change of info?.reduced_glare ?? []) {
           desc.textContent += " · Reduced glare on face " + (change.face + 1) + " · Color error " +

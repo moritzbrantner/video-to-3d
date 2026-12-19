@@ -6,6 +6,7 @@ mod backing;
 mod paint;
 mod recess;
 mod shell;
+mod uprights;
 mod wall_patch;
 
 pub(super) struct Scene<'a> {
@@ -85,6 +86,49 @@ fn choose<'a>(
     }
 }
 
+fn hull_candidate<'a>(t: &'a Track<'a>, scale: f64, held: f64) -> Candidate<'a> {
+    let dims = t.free.size / scale;
+    Candidate {
+        track: t,
+        kind: "sampled",
+        base: t.free.center / scale - V::z() * dims.z * 0.5,
+        angle: 0,
+        dims,
+        params: Value::Null,
+        score: t.free.score,
+        held,
+    }
+}
+
+pub(super) fn selected_hulls<'a>(
+    tracks: impl Iterator<Item = (&'a Track<'a>, f64)>,
+    scale: f64,
+) -> Vec<Candidate<'a>> {
+    let candidates = tracks
+        .map(|(t, held)| hull_candidate(t, scale, held))
+        .collect();
+    let mut accepted = vec![];
+    choose(candidates, &mut accepted, &mut vec![]);
+    accepted
+}
+
+// Exclude rejected duplicates before selecting the lowest visible base.
+// An overextended rejected hull can otherwise leave every object floating.
+pub(super) fn visible_floor(
+    tracks: &[Track],
+    surfaces: &BTreeMap<&str, hull::Surface>,
+    scale: f64,
+) -> Option<f64> {
+    let hulls = tracks
+        .iter()
+        .filter(|t| t.spec.fit == Mode::Hull)
+        .map(|t| (t, surfaces[t.id].check));
+    selected_hulls(hulls, scale)
+        .iter()
+        .map(|a| (a.track.free.center.z - a.track.free.size.z * 0.5) / scale)
+        .reduce(f64::min)
+}
+
 pub(super) fn assemble(
     mut tracks: Vec<Track>,
     mut diagnostics: Vec<Value>,
@@ -123,16 +167,14 @@ pub(super) fn assemble(
             )
         })?;
     let scale = anchor.free.scale;
+    let focal = anchor.views[0].f;
     let reference = anchor.views[anchor.views.len() / 2].frame;
     let relative = reference_model.is_none();
     let (mut assumption, floor) = if !relative {
         (format!("Inferred catalog proposals. Scale assumes a nominal {} mm {}. Hidden faces, finishes and room limits are inferred.", (anchor.model.x*1000.).round(),anchor.label),support_height(&tracks,scale))
     } else {
-        let floor = tracks
-            .iter()
-            .filter(|t| t.spec.fit == Mode::Hull && t.free.score >= 0.53)
-            .map(|t| (t.free.center.z - t.free.size.z * 0.5) / scale)
-            .fold(f64::INFINITY, f64::min);
+        let floor = visible_floor(&tracks, &surfaces, scale)
+            .ok_or("No visible surface to anchor the room")?;
         (format!("Relative units. The longest dimension of {} is one unit. Room boundaries are inferred.",anchor.id),floor)
     };
     if !surfaces.is_empty() {
@@ -171,17 +213,7 @@ pub(super) fn assemble(
                 diagnostics.push(diagnostic(t, "supporting feature", None));
             }
             Mode::Hull => {
-                let dims = t.free.size / scale;
-                independent.push(Candidate {
-                    track: t,
-                    kind: "sampled",
-                    base: t.free.center / scale - V::z() * dims.z * 0.5,
-                    angle: 0,
-                    dims,
-                    params: Value::Null,
-                    score: t.free.score,
-                    held: surfaces[t.id].check,
-                });
+                independent.push(hull_candidate(t, scale, surfaces[t.id].check));
             }
             _ => match catalog::propose(t, scale, 0.) {
                 Some(a) if t.spec.fit == Mode::Opening => windows.push(a),
@@ -258,6 +290,29 @@ pub(super) fn assemble(
     if !completion.additions.is_empty() {
         assumption.push_str(" Inferred backing pieces move with the fitted fronts. Silhouette scores include the backing. The separate front score excludes it.");
     }
+    let mut posts = if surfaces
+        .values()
+        .any(|s| s.plane.as_ref().is_some_and(|p| p.span.is_some()))
+    {
+        assumption.push_str(" Horizontal spans are inferred across gaps. Their thickness, upright sections and contact with the estimated floor are approximate.");
+        let registered = cameras
+            .iter()
+            .map(|c| {
+                let f = &request.frames[c.frame_index];
+                View {
+                    frame: c.frame_index,
+                    eye: axes * c.camera_center() / scale - offset,
+                    rotation: c.rotation * axes.transpose(),
+                    size: [f.width as f64, f.height as f64],
+                    f: focal,
+                    bounds: [0.; 4],
+                }
+            })
+            .collect::<Vec<_>>();
+        uprights::infer(&accepted, &surfaces, &registered, request, inventory)
+    } else {
+        BTreeMap::new()
+    };
     let mut backs = vec![];
     let mut profiles = vec![];
     for a in &accepted {
@@ -266,7 +321,9 @@ pub(super) fn assemble(
         if let Some(support) = supports.get(a.track.id) {
             row["support"] = support.clone();
         }
+        let mut surface_detail = false;
         if let Some(plane) = surfaces.get(a.track.id).and_then(|s| s.plane.as_ref()) {
+            surface_detail = plane.surface_detail;
             row["plane"] = json!(plane);
             if plane.axis != 2 && (plane.back_landmarks > 0 || plane.contour) {
                 let mut outward = V::zeros();
@@ -279,7 +336,13 @@ pub(super) fn assemble(
                 ));
             }
         }
+        if let Some(surface) = surfaces.get(a.track.id).filter(|s| s.removed_vertices > 0) {
+            row["removed_vertices"] = json!(surface.removed_vertices);
+        }
         match surfaces.get(a.track.id).and_then(|s| s.profile) {
+            Some(hull::Profile::DepthFit(depth)) => {
+                row["depth_fit"] = json!(depth);
+            }
             Some(hull::Profile::Axial) => {
                 row["axial"] = json!(true);
                 profiles.push((a.base.z, a.base.z + a.dims.z));
@@ -289,6 +352,13 @@ pub(super) fn assemble(
                 row["swept"] = json!(true);
             }
             None => {}
+        }
+        if surfaces
+            .get(a.track.id)
+            .and_then(|s| s.atlas.as_ref())
+            .is_some_and(|atlas| atlas["inferred_finish"] == true)
+        {
+            row["inferred_finish"] = json!(true);
         }
         if let Some(corrections) = surfaces
             .get(a.track.id)
@@ -303,9 +373,41 @@ pub(super) fn assemble(
         if let Some(cut) = cut {
             row["recess"] = cut.info.clone();
         }
-        let overlap = cut
+        let uprights = posts.remove(a.track.id);
+        let mut fit_iou = a.score;
+        if let Some(hull::Profile::DepthFit(depth)) =
+            surfaces.get(a.track.id).and_then(|s| s.profile)
+        {
+            fit_iou = depth.raw_fit;
+            row["fit_iou"] = json!(fit_iou);
+        }
+
+        if let Some(span) = surfaces
+            .get(a.track.id)
+            .and_then(|s| s.plane.as_ref())
+            .and_then(|p| p.span.as_ref())
+        {
+            fit_iou = span.raw_fit;
+            row["fit_iou"] = json!(fit_iou);
+        }
+        let panel = surfaces
+            .get(a.track.id)
+            .and_then(|s| s.plane.as_ref())
+            .and_then(|p| p.panel.as_ref());
+        if let Some(panel) = panel {
+            fit_iou = panel.raw_fit;
+            row["fit_iou"] = json!(fit_iou);
+        }
+        let mut overlap = cut
             .and_then(|c| c.score)
             .unwrap_or_else(|| backing.as_ref().map_or(a.held, |b| b.overlap));
+        if let Some(panel) = panel {
+            overlap = panel.raw_check;
+        }
+        if let Some(s) = &uprights {
+            row["uprights"] = json!(s.evidence);
+            overlap = s.overlap;
+        }
         row["held_iou"] = json!(overlap);
         if let Some(info) = completion.diagnostics.remove(a.track.id) {
             row["backing"] = info;
@@ -330,9 +432,13 @@ pub(super) fn assemble(
                 cut.apply(&mut surface, a.dims);
                 bounds[0][2] += cut.bottom();
             }
-            params = json!({"vertices":surface.vertices,"faces":surface.faces,"colors":surface.colors,"smooth":surface.plane.is_none()});
+            params = json!({"vertices":surface.vertices,"faces":surface.faces,"colors":surface.colors,"smooth":surface.atlas.is_none()});
             if let Some(atlas) = surface.atlas {
                 params["atlas"] = atlas;
+            }
+            if let Some(s) = uprights {
+                params["uprights"] = json!(s.meshes);
+                bounds.extend(s.bounds);
             }
             if let Some(body) = backing {
                 bounds.push(body.extent);
@@ -363,6 +469,9 @@ pub(super) fn assemble(
             };
             label = format!("{side} {}", rule.name);
         }
+        if surface_detail {
+            label = "surface detail".into();
+        }
         let metric = if a.track.spec.fit == Mode::Hull {
             "silhouette"
         } else if supports
@@ -375,7 +484,7 @@ pub(super) fn assemble(
         };
         objects.push(json!({"id":a.track.id,"geometry_origin":origin,"metric":metric,"label":label,"source_label":a.track.label,"kind":a.kind,"position":a.base.as_slice(),
             "angle":a.angle,"layer":"object","params":params,"bounds":bounds,
-            "fit_iou":a.score,"held_iou":overlap,"held_frame":a.track.held.frame,"held_bounds":a.track.held.bounds}));
+            "fit_iou":fit_iou,"held_iou":overlap,"held_frame":a.track.held.frame,"held_bounds":a.track.held.bounds}));
     }
     // Express all original Brush records in the room frame without transforming
     // the PLY buffers. The registration's first baseline has length one.

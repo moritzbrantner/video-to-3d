@@ -14,6 +14,7 @@ use std::collections::BTreeMap;
 mod axes;
 mod ground;
 mod hull;
+mod level;
 mod profile;
 mod relations;
 pub use profile::{Catalog, DEFAULT_CATALOG};
@@ -33,6 +34,7 @@ pub struct AppearanceCamera {
     rotation: [[f64; 3]; 3],
 }
 
+#[derive(Clone)]
 struct Track<'a> {
     id: &'a str,
     label: &'a str,
@@ -147,14 +149,100 @@ pub fn infer_with_catalog(
     let basis = gauge(appearance, &cameras)?;
     let f = f64::from(sparse.focal_length_pixels);
     let axes = axes::estimate(&cameras, &request.frames, f)?;
+    let unknown = Model::unconstrained();
+    let solve = |axes| {
+        fit_tracks(
+            Fitting {
+                sparse: &sparse,
+                regions: &regions,
+                cameras: &cameras,
+                inventory,
+                catalog,
+                request,
+                unknown: &unknown,
+            },
+            axes,
+        )
+    };
+    let mut solution = solve(axes);
+    let mut tilt = None;
+    if let Some((rotation, degrees)) = solution.level() {
+        let mut candidate = solve(rotation * axes);
+        if !candidate.grounded && solution.preserves_tracks(&candidate) {
+            solution.keep_stronger_faces(&mut candidate, rotation);
+            solution = candidate;
+            tilt = Some(degrees);
+        }
+    }
+    hull::recover_panels(&mut solution, &regions, inventory, request);
+    let Solution {
+        tracks,
+        diagnostics,
+        surfaces,
+        landmarks,
+        grounded,
+        axes,
+    } = solution;
+    let scene = recipe::Scene {
+        regions: &regions,
+        landmarks: landmarks.as_deref().unwrap_or_default(),
+        grounded,
+        axes,
+        basis: &basis,
+        cameras: &cameras,
+        request,
+        inventory,
+        catalog,
+        surfaces,
+    };
+    let mut layout = recipe::assemble(tracks, diagnostics, scene)?;
+    if let Some(degrees) = tilt {
+        let note = layout["assumption"].as_str().unwrap_or_default();
+        layout["assumption"] = json!(format!(
+            "{note} Adjusted room level by {degrees:.1}° using matching slopes on separate horizontal surfaces."
+        ));
+    }
+    Ok(layout)
+}
+
+struct Fitting<'a> {
+    sparse: &'a crate::reconstruction_stages::SparseReconstruction,
+    cameras: &'a [crate::multi_view::RegisteredCamera],
+    regions: &'a [crate::SurfaceEvidenceRegion],
+    request: &'a ReconstructionRequest,
+    inventory: &'a SemanticInventoryArtifact,
+    catalog: &'a Catalog,
+    unknown: &'a Model,
+}
+
+struct Solution<'a> {
+    tracks: Vec<Track<'a>>,
+    diagnostics: Vec<Value>,
+    surfaces: BTreeMap<&'a str, hull::Surface>,
+    landmarks: Option<Vec<[f64; 3]>>,
+    grounded: bool,
+    axes: M,
+}
+
+fn fit_tracks(input: Fitting<'_>, axes: M) -> Solution<'_> {
+    let Fitting {
+        sparse,
+        regions,
+        cameras,
+        request,
+        inventory,
+        catalog,
+        unknown,
+    } = input;
+    let f = f64::from(sparse.focal_length_pixels);
     let obs: BTreeMap<_, _> = inventory.observations.iter().map(|o| (&o.id, o)).collect();
     let mut tracks = Vec::new();
     let mut diagnostics = Vec::new();
-    let unknown = Model::unconstrained();
+
     let mut surfaces = BTreeMap::new();
     let mut landmarks = None;
     for t in &inventory.tracks {
-        let spec = catalog.find(&t.label).unwrap_or(&unknown);
+        let spec = catalog.find(&t.label).unwrap_or(unknown);
         let model = V::from(spec.size);
         let mut views: Vec<_> = t
             .observations
@@ -182,7 +270,18 @@ pub fn infer_with_catalog(
             continue;
         }
         let partial_frames = if spec.fit == Mode::Hull {
-            hull::trim_partial_ends(&mut views)
+            let mut clipped = hull::trim_partial_ends(&mut views);
+            let confidence = |frame| {
+                t.observations
+                    .iter()
+                    .map(|id| obs[id])
+                    .find(|o| o.frame_index == frame)
+                    .and_then(|o| o.mask_confidence)
+                    .unwrap_or_default()
+            };
+            clipped.extend(hull::trim_weak_ends(&mut views, confidence));
+            clipped.sort_unstable();
+            clipped
         } else {
             vec![]
         };
@@ -206,7 +305,7 @@ pub fn infer_with_catalog(
                 &views,
                 &observations,
                 points,
-                &regions,
+                regions,
                 request,
                 hull::Constraints {
                     inventory: Some(inventory),
@@ -254,6 +353,27 @@ pub fn infer_with_catalog(
             free,
         });
     }
+    let spans = tracks
+        .iter()
+        .filter(|t| {
+            surfaces
+                .get(t.id)
+                .and_then(|s| s.plane.as_ref())
+                .is_some_and(|p| p.span.is_some())
+        })
+        .map(|t| t.free.clone())
+        .collect::<Vec<_>>();
+    if !spans.is_empty() {
+        tracks.retain(|t| {
+            let Some(s) = surfaces.get(t.id) else { return true; };
+            if s.plane.is_none() && spans.iter().any(|span| level::straddles(&t.free,&s.vertices,span)) {
+                diagnostics.push(json!({"track":t.id,"label":t.label,"reason":"Carved body crosses an independently fitted surface"}));
+                surfaces.remove(t.id);
+                return false;
+            }
+            true
+        });
+    }
     let mut grounded = false;
     if tracks.iter().all(|t| t.spec.fit == Mode::Hull) {
         let bases: Vec<_> = tracks
@@ -298,7 +418,7 @@ pub fn infer_with_catalog(
                     &views,
                     &observations,
                     points,
-                    &regions,
+                    regions,
                     request,
                     hull::Constraints {
                         floor: Some(floor),
@@ -347,19 +467,14 @@ pub fn infer_with_catalog(
             }
         }
     }
-    let scene = recipe::Scene {
-        regions: &regions,
-        landmarks: landmarks.as_deref().unwrap_or_default(),
+    Solution {
+        tracks,
+        diagnostics,
+        surfaces,
+        landmarks,
         grounded,
         axes,
-        basis: &basis,
-        cameras: &cameras,
-        request,
-        inventory,
-        catalog,
-        surfaces,
-    };
-    recipe::assemble(tracks, diagnostics, scene)
+    }
 }
 
 #[cfg(test)]
