@@ -1,9 +1,11 @@
 import type { EvidenceCamera, ReconstructionResult } from "./reconstruction";
 
+type Pose = Pick<EvidenceCamera, "rotation" | "translation">;
+
 export type CameraView = { orbit: string; target?: string; fov?: string };
 
 /** Orbit from source camera toward a pixel, accounting for the CV→glTF axis flip. */
-function direction(camera: EvidenceCamera, u: number, v: number) {
+function direction(camera: Pose, u: number, v: number) {
   const r = camera.rotation;
   return [0, 1, 2].map(k => (k === 0 ? 1 : -1) * (r[k] * u + r[k + 3] * v + r[k + 6]));
 }
@@ -36,7 +38,7 @@ export function sceneCameraView(result: ViewSource, frames: {height: number}[], 
     result.calibrated_pair.focal_pixels);
 }
 
-function cameraCenter(camera: EvidenceCamera) {
+function cameraCenter(camera: Pose) {
   const r = camera.rotation, t = camera.translation;
   return [0,1,2].map(k => (k === 0 ? -1 : 1) * (r[k] * t[0] + r[k+3] * t[1] + r[k+6] * t[2]));
 }
@@ -48,7 +50,7 @@ export function sourceCameraView(camera: EvidenceCamera, radius: number, height:
 }
 
 /** Keep the orbit pivot on the proposed object when comparing both scenes. */
-export function catalogCameraView(review: { camera: EvidenceCamera; bbox: number[]; depth: number; focal_pixels: number },
+export function catalogCameraView(review: { camera: Pose; bbox: number[]; depth: number; focal_pixels: number },
   frame: { width: number; height: number }): CameraView {
   const { camera, bbox: [left, top, right, bottom], depth, focal_pixels: focal } = review;
   const u = (left + right - frame.width) / (2 * focal);

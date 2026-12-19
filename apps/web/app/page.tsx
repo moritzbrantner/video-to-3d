@@ -33,9 +33,10 @@ import {
 } from "../src/surfaceMaterials";
 import { assessReadiness, type ReadinessReport } from "../src/readiness";
 import { sampleVideoWithInfo } from "../src/video";
-import { completeLocalScene, detectInLocalStudio, estimateStudioSurface, localStudio, needsLearnedSurface, reconstructLocalObjects, reconstructStudioFrames, type CatalogReview, type ObjectModels as ModelRun } from "../src/localObjects";
+import { completeLocalScene, detectInLocalStudio, estimateStudioSurface, localStudio, needsLearnedSurface, reconstructLocalObjects, reconstructStudioFrames, type CatalogReview, type OutlineReview, type ObjectModels as ModelRun } from "../src/localObjects";
 import { catalogCameraView, sceneCameraView, type CameraView } from "../src/sourceView";
 import { DEFAULT_SAMPLING_FPS, MAX_SAMPLED_FRAMES, MAX_SAMPLING_FPS } from "../src/videoSampling";
+import { OutlineControls } from "./OutlineReview";
 import { MeshViewer, ObjectModels } from "./ObjectModels";
 import { ObjectDetections, previewFrames, readInventory, type ImportedInventory, type PreviewFrame } from "./ObjectDetections";
 
@@ -81,7 +82,8 @@ type VideoRun = {
   learnedStatus?: string;
   showLearned?: boolean;
   catalog?: CatalogReview;
-  showCatalog?: { source: "observed" | "learned"; object: string; original: boolean };
+  outlines?: OutlineReview;
+  showReview?: { source: "observed" | "learned"; object: string; kind: "original" | "catalog" | "outline" };
 };
 
 type MaterialExportState = {
@@ -330,7 +332,7 @@ export default function Home() {
           updateRun(run.id, { detectionError: `Local object detection failed. ${message}` });
           return null;
         }).finally(() => updateRun(run.id, { detectingObjects: false }));
-        const { result, nativeSurface, referenceViews, coverage, calibration, catalog } = await solving;
+        const { result, nativeSurface, referenceViews, coverage, calibration, catalog, outlines } = await solving;
         updateRun(run.id, { referenceImages: retainReferenceImages(result, sampled) });
         let learnedBenchmark: LearnedBenchmarkSuite | null = null;
         const learnedIssues: string[] = [];
@@ -355,7 +357,7 @@ export default function Home() {
         }
         updateRun(run.id, {
           phase: nativeSurface ? "done" : geometryPhase(result),
-          nativeSurface, catalog,
+          nativeSurface, catalog, outlines,
           reconstruction: result,
           learnedBenchmark,
           error:
@@ -404,7 +406,7 @@ export default function Home() {
   async function importObjectInventory(run: VideoRun, objectInventory: ImportedInventory) {
     updateRun(run.id, {
       objectInventory, detectionError: "", materialExport: null, scenePreview: null, models: null, generationError: "",
-      catalog: undefined, showCatalog: undefined, learnedSurface: undefined, learnedStatus: undefined, showLearned: false,
+      catalog: undefined, outlines: undefined, showReview: undefined, learnedSurface: undefined, learnedStatus: undefined, showLearned: false,
       nativeSurface: run.objectInventory?.json === objectInventory.json ? run.nativeSurface : null,
     });
     if (!run.file || !run.reconstruction || !localStudio()) { return; }
@@ -440,7 +442,7 @@ export default function Home() {
       const complete = action !== "observed" && run.models?.candidates.some(c => c.placement === "accepted" && c.meshUrl);
       const scene = complete && run.models ? await completeLocalScene(blob, run.models) : blob;
       if (action === "preview") {
-        updateRun(run.id, { scenePreview: scene, showLearned: false, showCatalog: undefined });
+        updateRun(run.id, { scenePreview: scene, showLearned: false, showReview: undefined });
       } else {
         downloadFile(scene, `${run.fileName.replace(/\.[^.]+$/, "")}-${complete ? "completed" : "observed"}.glb`);
       }
@@ -594,13 +596,16 @@ export default function Home() {
     }
   }
 
-  const selection = activeRun?.showCatalog;
+  const selection = activeRun?.showReview;
   const catalog = selection?.source === "learned" ? activeRun?.learnedSurface?.catalog : activeRun?.catalog;
-  const review = catalog?.matches.find(m => m.object === selection?.object)?.review;
+  const outlines = selection?.source === "learned" ? activeRun?.learnedSurface?.outlines : activeRun?.outlines;
+  const item = selection?.kind === "outline" && outlines?.items.find(m => m.object === selection.object);
+  const review = item ? { ...item, focal_pixels: item.camera.focal_pixels } :
+    catalog?.matches.find(m => m.object === selection?.object)?.review;
   const sourceFrame = review && frames[review.camera.frame_index];
-  const catalogPreview = selection?.original
+  const reviewPreview = selection?.kind === "original"
     ? (selection.source === "learned" ? activeRun?.learnedSurface?.blob : activeRun?.nativeSurface)
-    : selection && catalog?.blob;
+    : item ? outlines?.blob : selection && catalog?.blob;
   let materialNote = "Try a clip where the camera moves sideways around a textured, stationary subject.";
   if (hasRegisteredGeometry) {
     materialNote = "No observed surface triangles were recovered.";
@@ -790,9 +795,9 @@ export default function Home() {
 
       <section className="workspace">
         <div className="viewer-panel">
-          {catalogPreview && selection && review && sourceFrame ? (
-            <ScenePreview key={selection.object + String(selection.original)} scene={catalogPreview}
-              label={selection.original ? "Original fragment" : "Generated catalog suggestion"}
+          {reviewPreview && selection && review && sourceFrame ? (
+            <ScenePreview key={selection.source + selection.object + selection.kind} scene={reviewPreview}
+              label={item ? "Inferred 3D outline" : selection.kind === "original" ? "Original fragment" : "Generated catalog suggestion"}
               camera={catalogCameraView(review, sourceFrame)} />
           ) : activeRun?.showLearned && activeRun.learnedSurface ? (
             <ScenePreview scene={activeRun.learnedSurface.blob} camera={activeRun.learnedSurface.view} label="Estimated multi-view surface" />
@@ -845,6 +850,16 @@ export default function Home() {
           {activeRun && reconstruction ? (
             <div className="material-export">
               {(["observed", "learned"] as const).map(source => {
+                const outlines = source === "learned" ? activeRun.learnedSurface?.outlines : activeRun.outlines;
+                return outlines && <OutlineControls key={source} source={source} frames={frames} review={outlines}
+                  selected={selection?.source === source && selection.kind === "outline" ? selection.object : undefined}
+                  inspect={object => updateRun(activeRun.id, {
+                    showReview: object ? { source, object, kind: "outline" } : undefined,
+                    showLearned: false, scenePreview: null,
+                  })}
+                  save={blob => downloadFile(blob, activeRun.fileName.replace(/\.[^.]+$/, "") + `-${source}.outlines.glb`)} />;
+              })}
+              {(["observed", "learned"] as const).map(source => {
                 const catalog = source === "learned" ? activeRun.learnedSurface?.catalog : activeRun.catalog;
                 if (!catalog) { return null; }
                 const { blob, matches, error } = catalog;
@@ -864,12 +879,12 @@ export default function Home() {
                   {blob && <>
                     <p className="method-note">Generated shapes replace fragments in a separate copy. Check contact with nearby surfaces and unseen sides.</p>
                     {proposed.map(m => {
-                      const selected = selection?.source === source && selection.object === m.object;
+                      const selected = selection?.source === source && selection.kind !== "outline" && selection.object === m.object;
                       const frame = frames[m.review!.camera.frame_index];
                       if (!frame) { return null; }
                       const [x, y, right, bottom] = m.review!.bbox;
                       const inspect = (original: boolean) => updateRun(activeRun.id, {
-                        showCatalog: { source, object: m.object, original }, showLearned: false, scenePreview: null,
+                        showReview: { source, object: m.object, kind: original ? "original" : "catalog" }, showLearned: false, scenePreview: null,
                       });
                       return <div key={m.object} className="catalog-choice">
                         <svg viewBox={`${x} ${y} ${right - x} ${bottom - y}`} role="img"
@@ -877,11 +892,11 @@ export default function Home() {
                           <image href={frame.thumbnail} width={frame.width} height={frame.height} />
                         </svg>
                         <span>{m.label} · {m.template} · {frame.time.toFixed(2)} s</span>
-                        <button type="button" aria-pressed={selected && !selection.original}
+                        <button type="button" aria-pressed={selected && selection.kind === "catalog"}
                           onClick={() => inspect(false)}>Inspect shape</button>
-                        <button type="button" aria-pressed={selected && selection.original}
+                        <button type="button" aria-pressed={selected && selection.kind === "original"}
                           onClick={() => inspect(true)}>Original fragment</button>
-                        {selected && <button type="button" onClick={() => updateRun(activeRun.id, { showCatalog: undefined })}>Show camera evidence</button>}
+                        {selected && <button type="button" onClick={() => updateRun(activeRun.id, { showReview: undefined })}>Show camera evidence</button>}
                       </div>;
                     })}
                     <button type="button" data-testid={`catalog-${source}`} onClick={() =>
@@ -892,7 +907,7 @@ export default function Home() {
               })}
               {activeRun.learnedSurface && <>
                 <p className="method-note">AI estimate · May contain gaps and misplaced surfaces. Keep the observed export for comparison.</p>
-                <button type="button" onClick={() => updateRun(activeRun.id, { showLearned: !activeRun.showLearned, scenePreview: null, showCatalog: undefined })}>
+                <button type="button" onClick={() => updateRun(activeRun.id, { showLearned: !activeRun.showLearned, scenePreview: null, showReview: undefined })}>
                   {activeRun.showLearned ? "Show camera evidence" : "Inspect AI estimate"}
                 </button>
                 <button type="button" onClick={() => {

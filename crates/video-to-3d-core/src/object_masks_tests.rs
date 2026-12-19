@@ -520,6 +520,27 @@ fn catalog_review_preserves_the_original_surface_and_camera_authority() {
         serde_json::from_slice(&bytes[20..20 + size]).unwrap()
     };
     let original = read(&source);
+    let outlines = read(
+        report
+            .outline_glb
+            .as_deref()
+            .unwrap_or_else(|| panic!("{}", serde_json::to_string(&report.outlines).unwrap())),
+    );
+    let meta = &outlines["asset"]["extras"]["video_to_3d"];
+    assert_eq!(meta["provider"]["id"], "mask-depth-outline");
+    assert_eq!(meta["geometry_origin"], "generative_completion");
+    assert_eq!(
+        meta["accepted_camera_evidence"],
+        original["asset"]["extras"]["video_to_3d"]["accepted_camera_evidence"]
+    );
+    assert_eq!(outlines["scenes"][0]["nodes"], json!([0]));
+    assert_eq!(outlines["nodes"][0]["children"], json!([1]));
+    assert_eq!(outlines["meshes"][1]["primitives"][0]["mode"], 1);
+    let shape = &outlines["nodes"][0]["extras"]["video_to_3d"]["outline"];
+    assert_eq!(shape["object"], fit.object);
+    assert_eq!(shape["checks"].as_array().unwrap().len(), 2);
+    assert_eq!(shape["observations"].as_array().unwrap().len(), 3);
+    assert_eq!(shape["triangles"], meta["triangles"]);
     let review = read(&report.catalog_glb.unwrap());
     let meta = &review["asset"]["extras"]["video_to_3d"];
     assert_eq!(meta["geometry_origin"], "mixed");
@@ -574,4 +595,57 @@ fn indexed_foreground_matches_the_original_at_run_and_box_boundaries() {
             );
         }
     }
+}
+
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn thin_outlines_need_depth_and_agreement_from_other_camera_positions() {
+    use crate::multi_view_objects::outlines::extract;
+    use crate::object_identity::identify_objects;
+
+    let points = grid((-0.01, 0.01), (-0.25, 0.25), 3., 0.02);
+    let mut case = Case::new(points.clone());
+    case.observe("pole", 0, &points, Some(0.95));
+    case.observe("pole", 1, &points, Some(0.95));
+    case.observe("pole", 2, &[[0.6, -0.15, 3.], [0.61, 0.15, 3.]], Some(0.95));
+    let cameras = [camera(0), camera(1), camera(2)];
+    let observations = &case.inventory.observations;
+    let identities = identify_objects(
+        &case.inventory,
+        ContentHash::of_bytes(b"test"),
+        &cameras,
+        &points,
+    );
+    let request = crate::ReconstructionRequest {
+        frames: cameras
+            .iter()
+            .map(|_| crate::FrameInput {
+                width: W,
+                height: H,
+                rgba: vec![120; (W * H * 4) as usize],
+            })
+            .collect(),
+        options: Default::default(),
+    };
+    let run = |views: &[(&SemanticObservation, &FrameCamera)], samples: &[[f64; 3]]| {
+        extract(&identities.objects[0], views, samples, &request)
+    };
+    let a = (&observations[0], &cameras[0]);
+    let b = (&observations[1], &cameras[1]);
+    let c = (&observations[2], &cameras[2]);
+    // No assigned triangles or shape template are needed.
+    let (report, shape) = run(&[a, b], &points);
+    assert!(shape.is_some(), "{}", report.reason);
+    assert!(report.checks[0].1 > 0.95);
+    assert!(run(&[a, b], &points[..4]).1.is_none());
+    let same_position = FrameCamera {
+        frame_index: 1,
+        ..cameras[0]
+    };
+    assert!(run(&[a, (&observations[1], &same_position)], &points)
+        .1
+        .is_none());
+    let (report, shape) = run(&[a, b, b, c], &points);
+    assert_eq!(report.checks.len(), 2);
+    assert!(shape.is_none());
 }

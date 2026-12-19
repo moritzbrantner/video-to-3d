@@ -13,6 +13,8 @@ use std::collections::{BTreeMap, BTreeSet};
 type TriangleSurface = (Vec<[f64; 3]>, Vec<[u32; 3]>);
 
 mod export;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod outlines;
 mod plane;
 pub(crate) mod stereo;
 pub use export::{hull_glb, FramePixels};
@@ -476,9 +478,16 @@ pub(crate) fn heldout_mesh_iou(
 }
 
 pub(crate) fn mask_iou(view: &View<'_>, vertices: &[[f64; 3]], faces: &[[u32; 3]]) -> f64 {
+    raster_iou(view, vertices.iter().copied(), faces.iter().copied())
+}
+
+fn raster_iou(
+    view: &View<'_>,
+    vertices: impl Iterator<Item = [f64; 3]>,
+    faces: impl Iterator<Item = [u32; 3]>,
+) -> f64 {
     let uv: Vec<_> = vertices
-        .iter()
-        .map(|p| project(view.cam, *p).map(|(uv, _)| uv))
+        .map(|p| project(view.cam, p).map(|(uv, _)| uv))
         .collect();
     let mut raster = vec![false; view.mask.len()];
     let mut intersection = 0;

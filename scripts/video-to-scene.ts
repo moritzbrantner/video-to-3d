@@ -14,11 +14,11 @@ await mkdir(outputDirectory, { recursive: true });
 const inventory = resolve(outputDirectory, stem + ".objects.json");
 const blender = process.env.VIDEO_TO_3D_BLENDER;
 const learnedPath = resolve(outputDirectory, stem + ".learned.glb");
-const catalogs = ["observed", "learned"].map(source => ({
-  source, path: resolve(outputDirectory, stem + "." + source + ".catalog.glb"),
-}));
+const variants = ["observed", "learned"].flatMap(source => ["catalog", "outlines"].map(kind => ({
+  source, kind, path: resolve(outputDirectory, [stem, source, kind, "glb"].join(".")),
+})));
 const savedScenes = new Set<string>();
-const scenes = [learnedPath, ...catalogs.map(catalog => catalog.path)];
+const scenes = [learnedPath, ...variants.map(variant => variant.path)];
 for (const path of [resolve(outputDirectory, stem + ".glb"), resolve(outputDirectory, stem + ".ply"),
   ...scenes, ...(blender ? scenes.map(path => path.replace(/\.glb$/, ".blend")) : [])]) {
   assert(!await Bun.file(path).exists(), "Scene already exists. Choose a fresh output directory.");
@@ -79,7 +79,7 @@ async function convert() {
     }
     const learnedStatus = page.getByTestId("learned-status");
     if (await learnedStatus.count()) { console.log(await learnedStatus.innerText()); }
-    for (const summary of await page.getByTestId("catalog-summary").allTextContents()) { console.log(summary); }
+    for (const summary of await page.getByTestId(/^(catalog|outlines)-summary$/).allTextContents()) { console.log(summary); }
     async function saveVariant(button: typeof surface, path: string, label: string) {
       if (savedScenes.has(path) || !await button.count()) { return; }
       const [download] = await Promise.all([page.waitForEvent("download"), button.click()]);
@@ -91,13 +91,13 @@ async function convert() {
     }
     await saveVariant(page.getByRole("button", { name: "Export AI estimate GLB", exact: true }),
       learnedPath, "Separate AI estimate");
-    for (const catalog of catalogs) {
+    for (const { kind, source, path } of variants) {
       try {
-        await saveVariant(page.getByTestId("catalog-" + catalog.source), catalog.path,
-          "Generated catalog suggestions for review");
+        await saveVariant(page.getByTestId(kind + "-" + source), path,
+          kind === "catalog" ? "Generated catalog suggestions for review" : "Inferred open outlines for review");
       } catch (error) {
         if (page.isClosed()) { throw error; }
-        console.warn("Catalog export failed. Continuing with the original surface.", error);
+        console.warn(kind + " export failed. Continuing with the original surface.", error);
         process.exitCode = 1;
       }
     }

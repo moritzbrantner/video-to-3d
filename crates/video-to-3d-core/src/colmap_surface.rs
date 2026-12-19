@@ -56,6 +56,12 @@ pub struct SurfaceReport {
     pub object_triangles: usize,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub catalog: Vec<crate::object_catalog::Match>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub outlines: Vec<crate::multi_view_objects::outlines::Outline>,
+    #[serde(skip)]
+    pub outline_glb: Option<Vec<u8>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub outline_error: Option<String>,
     #[serde(skip)]
     pub catalog_glb: Option<Vec<u8>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -394,7 +400,7 @@ fn verified_union(candidates: Vec<(usize, Vec<(Point3, DenseGridSite)>)>) -> Vec
         .collect()
 }
 
-type Inventory<'a> = Option<(
+pub(crate) type Inventory<'a> = Option<(
     &'a crate::semantic_inventory::SemanticInventoryArtifact,
     crate::scene_project::ContentHash,
 )>;
@@ -691,7 +697,11 @@ fn export_grids(
         }),
     )?;
     let mut catalog = Vec::new();
+    let mut outlines = Vec::new();
+    let mut scene = crate::textured_glb::outlines::OutlineScene::default();
+    let mut outline_status = Ok(());
     let partition = inventory
+        .clone()
         .map(|(inventory, hash)| {
             crate::object_surface::partition_with_matches(
                 &evidence,
@@ -699,7 +709,19 @@ fn export_grids(
                 hash,
                 [width, height],
                 Some(focal as f32),
-                |object, views, points, partition| {
+                |object, views, points, partition, has_faces| {
+                    let (outline, patch) = crate::multi_view_objects::outlines::extract(
+                        object, views, points, request,
+                    );
+                    if let Some(patch) = patch {
+                        if outline_status.is_ok() {
+                            outline_status = scene.push(&outline, patch, &mut control);
+                        }
+                    }
+                    outlines.push(outline);
+                    if !has_faces {
+                        return;
+                    }
                     catalog.push(crate::object_catalog::match_object(
                         object, views, points, partition, &evidence, request,
                     ));
@@ -754,7 +776,24 @@ fn export_grids(
         Ok(glb) => (glb, None),
         Err(error) => (None, Some(error)),
     };
+    let (outline_glb, outline_error) = match outline_status.and_then(|()| {
+        scene.finish(
+            &evidence,
+            inventory,
+            GridCalibration {
+                source_image_size: [width, height],
+                focal_pixels: focal,
+            },
+            &mut control,
+        )
+    }) {
+        Ok(glb) => (glb, None),
+        Err(error) => (None, Some(error)),
+    };
     let report = SurfaceReport {
+        outline_glb,
+        outline_error,
+        outlines,
         catalog,
         catalog_glb,
         catalog_error,
