@@ -120,7 +120,7 @@ def deliver(args, root, inputs):
 
 
 def configure(args):
-    catalog = json.loads(args.catalog.read_text())
+    catalog = json.loads((args.catalog or DEFAULT_CATALOG).read_text())
     if not isinstance(catalog, dict) or not isinstance(catalog.get('prompts'), dict):
         raise ValueError('Expected named detection vocabularies in the catalog')
     profiles = catalog['prompts']
@@ -146,7 +146,7 @@ def configure(args):
     if (len(set(args.details)) != len(args.details) or any(not t.strip() for t in args.details)
             or (args.video and set(args.details).intersection(prompts))):
         raise ValueError('Detail labels must be nonempty and distinct from the main vocabulary')
-    if args.silhouettes:
+    if args.catalog is None or args.silhouettes:
         catalog.update(models=[], infill=[])
     return catalog, prompts
 
@@ -163,11 +163,12 @@ def main():
     parser.add_argument('--width', type=int)
     parser.add_argument('--height', type=int)
     parser.add_argument('--profile', help='Use one detection vocabulary. Defaults to all profiles together.')
-    parser.add_argument('--catalog', type=Path, default=DEFAULT_CATALOG)
+    parser.add_argument('--catalog', type=Path,
+                        help='Use the supplied prompts and opt into its model templates. Defaults to masks only.')
     parser.add_argument('--prompt', action='append', help='Override the detection vocabulary. Repeat for more labels.')
     parser.add_argument('--detail-prompt', action='append',
                         help='Detect extra labels separately. Repeat for more. Also works on cached evidence.')
-    parser.add_argument('--silhouettes', action='store_true', help='Carve all objects from masks without model templates')
+    parser.add_argument('--silhouettes', action='store_true', help='Ignore model templates even with --catalog')
     parser.add_argument('--brush', default=os.getenv('BRUSH'))
     parser.add_argument('--blender', default=os.getenv('BLENDER', 'blender'))
     parser.add_argument('--runtime', type=Path, default=ROOT / 'target/room-runtime')

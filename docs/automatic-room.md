@@ -14,10 +14,10 @@ Use the repository's Rust and Bun setup, Playwright Chromium, Python 3.11 or new
 
 The runner takes up to 80 frames at 8 fps by default, preserving aspect ratio with a maximum long edge of 1024 pixels. A crop requires both width and height. In that case the requested span must fit the video. Use at most 120 frames and include lateral camera movement. Each object needs at least four registered masks. The runner reports missing GPU, unsuitable registration, missing tracks or failed fitting. It never falls back to the manually authored layout.
 
-By default, detection combines the vocabularies in [the room catalog](../profiles/room-catalog.json). Narrow the search with `--profile kitchen`, `--profile furniture` or `--profile tabletop`. Repeated `--prompt` arguments replace the vocabulary. Labels control what the detector looks for. They need no corresponding model. To bypass all object templates, including known ones, use the following command.
+By default, detection combines the vocabularies in [the room catalog](../profiles/room-catalog.json). Narrow the search with `--profile kitchen`, `--profile furniture` or `--profile tabletop`. Repeated `--prompt` arguments replace the vocabulary. Labels control what the detector looks for. The default for both video and replay is to fit geometry from the recording with all object templates disabled. For example, to search for just two kinds of objects, run the following command.
 
 ```bash
-bun run room out/study --video /path/to/study.mp4 --silhouettes --prompt armchair --prompt vase
+bun run room out/study --video /path/to/study.mp4 --prompt armchair --prompt vase
 ```
 
 A profile can put extra search terms in `detail_prompts`. These run together in a second detection pass so changing the vocabulary leaves the primary masks intact. For example, the kitchen profile looks for a faucet separately. Use repeated `--detail-prompt` flags to replace these terms. An explicit `--prompt` disables the profile defaults for both passes. Terms must be distinct across passes.
@@ -37,7 +37,7 @@ bun run room out/replay --evidence "$run/frames/keyframes.json" \
   "$run/registered.json" "$run/inventory.json" "$run/scene" "$run/exports/export_4800.ply"
 ```
 
-Replay normally uses just the saved inventory. To add a label without training again, append e.g. `--detail-prompt keyboard` to the replay command. This requires the detector and runs it on exactly the frames in the saved inventory, which can include more than 18 frames. The [inventory combiner](../crates/video-to-3d-core/src/semantic_inventory/passes.rs) checks the source hashes, frame order and provider identity, then gives the extra tracks separate IDs. Use the resulting `inventory.json` on subsequent replays to skip that pass. Add `--silhouettes` to the replay command to compare both methods with identical masks and cameras. The runner validates frame hashes, camera alignment and the layout identity. A PLY file alone cannot prove which cameras trained it. Supply the matching export. A gallery includes source crops and an offline viewer includes the splats. Treat them as derived footage.
+Replay normally uses just the saved inventory. To add a label without training again, append e.g. `--detail-prompt keyboard` to the replay command. This requires the detector and runs it on exactly the frames in the saved inventory, which can include more than 18 frames. The [inventory combiner](../crates/video-to-3d-core/src/semantic_inventory/passes.rs) checks the source hashes, frame order and provider identity, then gives the extra tracks separate IDs. Use the resulting `inventory.json` on subsequent replays to skip that pass. Add `--catalog profiles/room-catalog.json` to restore the previous template-based behavior with identical masks and cameras. The runner validates frame hashes, camera alignment and the layout identity. A PLY file alone cannot prove which cameras trained it. Supply the matching export. A gallery includes source crops and an offline viewer includes the splats. Treat them as derived footage.
 
 ## Where the furniture comes from
 
@@ -80,7 +80,7 @@ In a template-free scene, a low horizontal patch of registered points near three
 
 ## Extend the catalog
 
-Pass `--catalog /path/to/catalog.json` to override the bundled data. The runner writes its effective configuration to `catalog.json` beside the library. A minimal file for a new vocabulary can contain `{"version":1,"prompts":{"study":["sculpture","vase"]},"models":[]}`. This uses the shared silhouette and validation path for both labels.
+Pass `--catalog /path/to/catalog.json` to use its vocabularies and enable any model and infill rules it defines. Add `--silhouettes` to use only the search terms in the supplied catalog. The runner writes its effective configuration to `catalog.json` beside the library. A minimal file for a new vocabulary can contain `{"version":1,"prompts":{"study":["sculpture","vase"]},"models":[]}`. This uses the shared silhouette and validation path for both labels.
 
 For optional models, `size` describes the visible width, depth and height in metres. A ranked model may set the scale. A `front` can establish a wall plane. Each `wall_run` row lists permitted triples of bottom elevation, height and depth. Its builder consumes width, height and depth, for example `panel`. Stack and infill rules link builders by name. A `sampled` entry names a bundled [primitive](../profiles/object-shapes.json) such as `sphere`. Reuse registered builders with compatible parameters. A new detailed procedural family requires a Blender builder. Neither a builder nor a Rust label branch is required to recover a new shape from masks.
 

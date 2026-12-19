@@ -96,6 +96,22 @@ class AutomaticRoom(unittest.TestCase):
             with self.assertRaises(ValueError):
                 app.configure(args)
 
+    def test_bundled_templates_require_an_explicit_catalog_for_video_and_replay(self):
+        with runner() as app:
+            for video in (False, True):
+                args = app.argparse.Namespace(catalog=None, video=video, prompt=None, profile='kitchen',
+                                              silhouettes=False)
+                generic, prompts = app.configure(args)
+                self.assertEqual((generic['models'], generic['infill']), ([], []))
+                self.assertIn('cabinet', prompts)
+                self.assertEqual(args.details, ['faucet'] if video else [])
+                args.catalog = app.DEFAULT_CATALOG
+                enabled, same = app.configure(args)
+                self.assertEqual(prompts, same)
+                self.assertTrue(enabled['models'])
+                args.silhouettes = True
+                self.assertEqual(app.configure(args)[0], generic)
+
     def test_selects_additional_pass_without_changing_primary_prompts(self):
         with runner() as app:
             args = app.argparse.Namespace(catalog=app.DEFAULT_CATALOG, video=True,
