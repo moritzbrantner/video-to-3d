@@ -47,6 +47,26 @@ class AutomaticRoom(unittest.TestCase):
             for frame in frames[::2]:
                 self.assertEqual((subset / frame['pixels']).read_bytes(), (root / frame['pixels']).read_bytes())
 
+    def test_detection_samples_registered_views_before_applying_the_budget(self):
+        with tempfile.TemporaryDirectory() as tmp, runner() as app:
+            root = Path(tmp)
+            frames = root / 'keyframes.json'
+            (root / 'pixel').write_bytes(bytes(4))
+            sequence = [dict(frame_index=i, pixels='pixel', timestamp_seconds=i / 10)
+                        for i in range(70)]
+            frames.write_text(json.dumps(dict(schema_version=1, frames=sequence)))
+
+            def execute(*args, output, gpu):
+                output.write_text(json.dumps(dict(tracks=[{}])))
+
+            with patch.object(app, 'run', side_effect=execute):
+                with self.assertRaisesRegex(ValueError, 'four registered'):
+                    app.detect(frames, root, ['item'], registered={1, 3, 5})
+                app.detect(frames, root, ['item'], registered=set(range(1, 70, 2)))
+            sample = json.loads((root / 'sample/keyframes.json').read_text())['frames']
+            self.assertEqual([(f['frame_index'], f['timestamp_seconds']) for f in sample],
+                             [(i, i / 10) for i in range(1, 70, 4)])
+
     def test_runtime_reuse_and_bad_archive(self):
         with tempfile.TemporaryDirectory() as tmp, runner() as app:
             brush = app.brush_runtime

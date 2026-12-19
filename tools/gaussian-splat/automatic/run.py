@@ -29,7 +29,7 @@ def run(*args, output=None, gpu=False):
             subprocess.run(command, cwd=ROOT, check=True, stdout=stream)
 
 
-def detect(frames, root, prompts, details=(), primary=None, window=None):
+def detect(frames, root, prompts, details=(), primary=None, window=None, registered=None):
     data = json.loads(frames.read_text())
     source = data['frames']
     if primary is not None:
@@ -45,10 +45,14 @@ def detect(frames, root, prompts, details=(), primary=None, window=None):
                 raise ValueError('Cached detection frames differ from the source')
             selected.append(frame)
     else:
+        # Spend the detector budget on views the fitter can actually use.
+        # Keep the original frame numbers, order, timestamps and hashes.
+        if registered is not None:
+            source = [f for f in source if f['frame_index'] in registered]
         count = min(18, len(source))
         selected = [source[round(i*(len(source)-1)/max(1, count-1))] for i in range(count)]
     if len(selected) < 4:
-        raise ValueError('At least four frames are required to fit and check a placement')
+        raise ValueError('At least four registered frames are required to fit and check a placement')
     subset = root / 'sample'
     subset.mkdir()
     for frame in selected:
@@ -102,7 +106,9 @@ def capture(args, root):
     count = len(json.loads(frames.read_text())['frames'])
     run('uv', 'run', '--script', GS / 'prepare.py', work, scene, '--frame', count//2,
         output=root / 'preparation.json')
-    inventory = detect(frames, root, args.prompts, args.details, window=args.detail_window)
+    registered = {c['frame_index'] for c in json.loads(registration.read_text())['cameras']}
+    inventory = detect(frames, root, args.prompts, args.details, window=args.detail_window,
+                       registered=registered)
     exports = root / 'exports'
     exports.mkdir()
     run(args.brush, scene, '--total-steps', 4800, '--max-splats', 240000,
