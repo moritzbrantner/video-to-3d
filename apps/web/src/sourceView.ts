@@ -36,10 +36,27 @@ export function sceneCameraView(result: ViewSource, frames: {height: number}[], 
     result.calibrated_pair.focal_pixels);
 }
 
-export function sourceCameraView(camera: EvidenceCamera, radius: number, height: number, focal: number): CameraView {
+function cameraCenter(camera: EvidenceCamera) {
   const r = camera.rotation, t = camera.translation;
+  return [0,1,2].map(k => (k === 0 ? -1 : 1) * (r[k] * t[0] + r[k+3] * t[1] + r[k+6] * t[2]));
+}
+
+export function sourceCameraView(camera: EvidenceCamera, radius: number, height: number, focal: number): CameraView {
   const forward = direction(camera, 0, 0);
-  const center = [0,1,2].map(k => (k === 0 ? -1 : 1) * (r[k] * t[0] + r[k+3] * t[1] + r[k+6] * t[2]));
-  return { orbit: orbit(forward, `${radius}m`), target: center.map((c,k) => `${c + radius * forward[k]}m`).join(" "),
+  return { orbit: orbit(forward, `${radius}m`), target: cameraCenter(camera).map((c,k) => `${c + radius * forward[k]}m`).join(" "),
     fov: `${2 * Math.atan(height / (2 * focal))}rad` };
+}
+
+/** Keep the orbit pivot on the proposed object when comparing both scenes. */
+export function catalogCameraView(review: { camera: EvidenceCamera; bbox: number[]; depth: number; focal_pixels: number },
+  frame: { width: number; height: number }): CameraView {
+  const { camera, bbox: [left, top, right, bottom], depth, focal_pixels: focal } = review;
+  const u = (left + right - frame.width) / (2 * focal);
+  const v = (top + bottom - frame.height) / (2 * focal);
+  const ray = direction(camera, u, v);
+  const radius = depth * Math.hypot(...ray);
+  const extent = Math.max(right - left, bottom - top) * 2.5;
+  return { orbit: orbit(ray, `${radius}m`),
+    target: cameraCenter(camera).map((c, i) => `${c + depth * ray[i]}m`).join(" "),
+    fov: `${2 * Math.atan(extent / (2 * focal))}rad` };
 }

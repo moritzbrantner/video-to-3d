@@ -1,5 +1,5 @@
 import { sourceCameraView } from "./sourceView";
-import { reconstructFrames, type ReconstructionResult, type SampledFrame } from "./reconstruction";
+import { reconstructFrames, type EvidenceCamera, type ReconstructionResult, type SampledFrame } from "./reconstruction";
 
 export const localStudio = () => document.querySelector('meta[name="video-to-3d-local-studio"]') !== null &&
   location.hostname === "127.0.0.1";
@@ -13,12 +13,41 @@ function sampledFramesForm(frames: SampledFrame[]) {
   return form;
 }
 
-async function post(path: string, body: BodyInit) {
-  const response = await fetch(path, { method: "POST", body, redirect: "error" });
+async function post(path: string, body: BodyInit, bundle = false) {
+  const headers = bundle ? { Accept: "multipart/form-data, model/gltf-binary" } : undefined;
+  const response = await fetch(path, { method: "POST", body, headers, redirect: "error" });
   if (!response.ok) {
     throw new Error(await response.text() || `Local processing failed (HTTP ${response.status})`);
   }
   return response;
+}
+
+export type CatalogReview = {
+  blob: Blob | null;
+  error: string | null;
+  matches: {
+    object: string; label: string; template: string | null; proposed: boolean; reason: string;
+    heldout_frame: number | null; heldout_iou: number | null; fragment_iou: number | null;
+    shared_color_samples: number; median_rgb_error: number | null;
+    review: { camera: EvidenceCamera; bbox: number[]; depth: number; focal_pixels: number } | null;
+  }[];
+};
+
+export async function readSurface(response: Response): Promise<{ blob: Blob; catalog?: CatalogReview }> {
+  if (!response.headers.get("Content-Type")?.startsWith("multipart/form-data")) {
+    return { blob: await response.blob() };
+  }
+  const form = await response.formData();
+  const blob = form.get("surface");
+  if (!(blob instanceof Blob)) { throw new Error("Missing source surface."); }
+  const variant = form.get("catalog");
+  const matches = JSON.parse(String(form.get("matches")));
+  const error = form.get("error");
+  return { blob, catalog: {
+    blob: variant instanceof Blob ? variant : null,
+    error: typeof error === "string" ? error : null,
+    matches,
+  } };
 }
 
 /** Preserve every observed export. Only request a separate estimate for weak coverage. */
@@ -30,7 +59,7 @@ export async function estimateStudioSurface(frames: SampledFrame[], inventory?: 
   const form = sampledFramesForm(frames);
   if (registration) { form.append("registration", new Blob([registration], { type: "application/json" })); }
   if (inventory) { form.append("inventory", new Blob([inventory], { type: "application/json" })); }
-  const response = await post("/local/learned-surface", form);
+  const response = await post("/local/learned-surface", form, true);
   const summary = response.headers.get("X-Video-To-3D-Learned-Report");
   const preview = JSON.parse(response.headers.get("X-Video-To-3D-Preview") ?? "null");
   const camera = preview?.camera;
@@ -40,7 +69,7 @@ export async function estimateStudioSurface(frames: SampledFrame[], inventory?: 
     throw new Error("Missing learned camera or surface diagnostics.");
   }
   const view = sourceCameraView(camera, preview.depth, frames[camera.frame_index].height, preview.focal_pixels);
-  return { blob: await response.blob(), summary, view };
+  return { ...await readSurface(response), summary, view };
 }
 
 export async function reconstructStudioFrames(
@@ -98,7 +127,7 @@ export async function reconstructStudioFrames(
     try {
       onStatus(status + " Reconstructing dense geometry on the GPU…");
       const inventory = await detectedInventory();
-      const response = await post("/local/dense/" + encodeURIComponent(registration), inventory ?? "");
+      const response = await post("/local/dense/" + encodeURIComponent(registration), inventory ?? "", true);
       const denseTriangles = Number(response.headers.get("X-Video-To-3D-Dense-Triangles"));
       if (!Number.isSafeInteger(denseTriangles) || denseTriangles <= 0) {
         throw new Error("COLMAP did not report a validated dense surface.");
@@ -108,7 +137,7 @@ export async function reconstructStudioFrames(
       if (!Number.isSafeInteger(verified) || verified < result.mesh_triangles.length) {
         throw new Error(`COLMAP verified ${verified} triangles before merging views. Rust recovered ${result.mesh_triangles.length} triangles from the same registered cameras.`);
       }
-      const nativeSurface = await response.blob();
+      const { blob: nativeSurface, catalog } = await readSurface(response);
       const report = response.headers.get("X-Video-To-3D-Dense-Report");
       onStatus(status + " COLMAP dense geometry passed Rust validation." + (report ? " " + report : ""));
       const referenceViews = Number(response.headers.get("X-Video-To-3D-Dense-References"));
@@ -116,7 +145,7 @@ export async function reconstructStudioFrames(
         throw new Error("Missing COLMAP surface reference count.");
       }
       const coverage = Number(response.headers.get("X-Video-To-3D-Dense-Coverage") ?? 1);
-      return { result, nativeSurface, referenceViews, coverage, calibration };
+      return { result, nativeSurface, referenceViews, coverage, calibration, catalog };
     } catch (cause) {
       onStatus(status + " Using Rust surfaces. " + (cause instanceof Error ? cause.message : String(cause)));
       return { result, nativeSurface: null, calibration };

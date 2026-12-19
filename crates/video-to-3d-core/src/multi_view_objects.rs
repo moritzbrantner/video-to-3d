@@ -34,7 +34,7 @@ pub struct HullMesh {
     pub validation: PlacementValidation,
 }
 
-struct View<'a> {
+pub(crate) struct View<'a> {
     cam: &'a FrameCamera,
     obs: &'a SemanticObservation,
     mask: Vec<bool>,
@@ -43,7 +43,7 @@ struct View<'a> {
 }
 
 impl<'a> View<'a> {
-    fn new(cam: &'a FrameCamera, obs: &'a SemanticObservation) -> Option<Self> {
+    pub(crate) fn new(cam: &'a FrameCamera, obs: &'a SemanticObservation) -> Option<Self> {
         let rle = obs.mask.as_ref()?;
         let mask: Vec<_> = rle
             .counts
@@ -475,12 +475,24 @@ pub(crate) fn heldout_mesh_iou(
     Some(mask_iou(&View::new(camera, observation)?, vertices, faces))
 }
 
-fn mask_iou(view: &View<'_>, vertices: &[[f64; 3]], faces: &[[u32; 3]]) -> f64 {
+pub(crate) fn mask_iou(view: &View<'_>, vertices: &[[f64; 3]], faces: &[[u32; 3]]) -> f64 {
     let uv: Vec<_> = vertices
         .iter()
         .map(|p| project(view.cam, *p).map(|(uv, _)| uv))
         .collect();
     let mut raster = vec![false; view.mask.len()];
+    let mut intersection = 0;
+    let mut union: usize = view
+        .obs
+        .mask
+        .as_ref()
+        .unwrap()
+        .counts
+        .iter()
+        .skip(1)
+        .step_by(2)
+        .map(|&n| n as usize)
+        .sum();
     let edge = |a: [f64; 2], b: [f64; 2], x: f64, y: f64| {
         (b[0] - a[0]) * (y - a[1]) - (b[1] - a[1]) * (x - a[0])
     };
@@ -504,16 +516,15 @@ fn mask_iou(view: &View<'_>, vertices: &[[f64; 3]], faces: &[[u32; 3]]) -> f64 {
                     .iter()
                     .all(|e| e * sign >= 0.)
                 {
-                    raster[y * view.width + x] = true;
+                    let index = y * view.width + x;
+                    if !raster[index] {
+                        raster[index] = true;
+                        intersection += usize::from(view.mask[index]);
+                        union += usize::from(!view.mask[index]);
+                    }
                 }
             }
         }
-    }
-    let mut intersection = 0;
-    let mut union = 0;
-    for (a, b) in raster.into_iter().zip(&view.mask) {
-        intersection += usize::from(a && *b);
-        union += usize::from(a || *b);
     }
     intersection as f64 / union.max(1) as f64
 }

@@ -44,7 +44,7 @@ pub(super) fn run(
     let inventory = inventory
         .as_ref()
         .map(|(inventory, hash)| (inventory, hash.clone()));
-    let (glb, report) = match input {
+    let (glb, mut report) = match input {
         Input::Stereo(registration) => {
             let registration =
                 serde_json::from_str(&read(registration)?).map_err(|e| e.to_string())?;
@@ -64,6 +64,16 @@ pub(super) fn run(
             )?
         }
     };
+    publish(output, &glb)?;
+    if let Some(variant) = report.catalog_glb.take() {
+        if let Err(error) = publish(&output.with_extension("catalog.glb"), &variant) {
+            report.catalog_error = Some(format!("Catalog export failed. {error}"));
+        }
+    }
+    serde_json::to_value(report).map_err(|e| e.to_string())
+}
+
+fn publish(output: &Path, glb: &[u8]) -> Result<(), String> {
     let mut partial = output.as_os_str().to_owned();
     partial.push(format!(".partial-{}", std::process::id()));
     let partial = std::path::PathBuf::from(partial);
@@ -72,11 +82,10 @@ pub(super) fn run(
         .create_new(true)
         .open(&partial)
         .map_err(|e| e.to_string())?;
-    let publish = destination.write_all(&glb).and_then(|_| {
+    let publish = destination.write_all(glb).and_then(|_| {
         drop(destination);
         fs::hard_link(&partial, output)
     });
     let _ = fs::remove_file(partial);
-    publish.map_err(|e| e.to_string())?;
-    serde_json::to_value(report).map_err(|e| e.to_string())
+    publish.map_err(|e| e.to_string())
 }

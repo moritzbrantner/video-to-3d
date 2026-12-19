@@ -20,7 +20,7 @@ from trimesh.ray.ray_pyembree import RayMeshIntersector
 from score_tum import timestamped_files
 
 
-def load_surface(path, learned=False):
+def load_surface(path, learned=False, catalog=False):
     with path.open("rb") as stream:
         magic, version, _, length, kind = struct.unpack("<4s4I", stream.read(20))
         if (magic, version, kind) != (b"glTF", 2, 0x4E4F534A):
@@ -29,11 +29,14 @@ def load_surface(path, learned=False):
     asset = gltf["asset"]["extras"]["video_to_3d"]
     if (asset["provider"]["class"] == "learned_multi_view") != learned:
         raise ValueError("use --learned only for a learned multi-view surface")
+    if ("catalog" in asset) != catalog:
+        raise ValueError("use --catalog only for a mixed catalog review export")
     environment = "learned-surface" if learned else "accepted-surface"
     role = "learned_object_surface" if learned else "observed_object_surface"
+    roles = {role, "catalog_object_surface"} if catalog else {role}
     surfaces = {
         node["name"] for node in gltf["nodes"] if node.get("name") == environment
-        or node.get("extras", {}).get("video_to_3d", {}).get("role") == role
+        or node.get("extras", {}).get("video_to_3d", {}).get("role") in roles
     }
     scene = trimesh.load_scene(path, process=False, merge_primitives=True, skip_materials=True)
     geometry = []
@@ -45,11 +48,14 @@ def load_surface(path, learned=False):
             geometry.append(mesh)
     if not geometry:
         raise ValueError("no matching surface mesh in GLB")
-    return trimesh.util.concatenate(geometry), asset["accepted_camera_evidence"]
+    mesh = trimesh.util.concatenate(geometry)
+    if catalog and len(mesh.faces) != asset["triangles"]:
+        raise ValueError("catalog score must include all visual meshes")
+    return mesh, asset["accepted_camera_evidence"]
 
 
-def score(glb, dataset, frames, evaluation_frames=None, learned=False):
-    mesh, cameras = load_surface(glb, learned)
+def score(glb, dataset, frames, evaluation_frames=None, learned=False, catalog=False):
+    mesh, cameras = load_surface(glb, learned, catalog)
     receipt = json.loads(frames.read_text())["frames"]
     rgb = timestamped_files(dataset / "rgb.txt")
     depth = timestamped_files(dataset / "depth.txt")
@@ -111,6 +117,8 @@ def score(glb, dataset, frames, evaluation_frames=None, learned=False):
             "p90_absolute_error_m": float(np.percentile(error, 90)) if len(error) else None,
             "fraction_of_valid_depth_within_10cm": float((error <= 0.1).sum() / valid) if valid else None,
         }
+    if catalog:
+        report["includes_generated_catalog_shapes"] = True
     return {"surface_triangles": len(mesh.faces), "registered_cameras": len(cameras), "camera_center_rmse_m": float(np.sqrt(np.mean(np.sum((alignment * centers - gt) ** 2, axis=1)))), **report}
 
 
@@ -119,5 +127,6 @@ if __name__ == "__main__":
     for arg in ("glb", "dataset", "frames"):
         parser.add_argument(arg, type=Path)
     parser.add_argument("--learned", action="store_true", help="score learned environment and object meshes")
+    parser.add_argument("--catalog", action="store_true", help="include generated shapes in a mixed review export")
     parser.add_argument("--evaluation-frames", type=Path, help="score the same camera times across different sampling profiles")
     print(json.dumps(score(**vars(parser.parse_args())), indent=2, allow_nan=False))

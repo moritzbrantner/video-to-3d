@@ -15,6 +15,8 @@ pub mod generated_scene;
 pub mod geometry_confidence;
 pub mod input_readiness;
 pub mod multi_view_objects;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod object_catalog;
 pub mod object_generation;
 pub mod object_identity;
 pub mod object_masks;

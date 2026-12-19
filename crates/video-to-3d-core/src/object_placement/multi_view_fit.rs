@@ -128,8 +128,14 @@ impl<'a> Target<'a> {
         centre: Vector3<f64>,
         rotation: &Matrix3<f64>,
         half_size: Vector3<f64>,
+        convex_normals: Option<&[Vector3<f64>]>,
+        exact_iou: Option<f64>,
     ) -> f64 {
-        let mut raster = vec![false; self.occupied.len()];
+        let mut raster = if convex_normals.is_none() {
+            vec![false; self.occupied.len()]
+        } else {
+            Vec::new()
+        };
         let mut surface = if self.stereo_samples.is_empty() {
             Vec::new()
         } else {
@@ -142,7 +148,16 @@ impl<'a> Target<'a> {
         let mut violations = 0usize;
         let step = DEPTH_CELL_PIXELS as usize;
         let cols = self.image_width.div_ceil(step);
-        for v in vertices {
+        let mut spans = convex_normals.map(|_| vec![(usize::MAX, 0); self.height]);
+        let eye = Vector3::from(camera_axes(self.camera).0);
+        let mut facing = 0;
+        for (i, v) in vertices.iter().enumerate() {
+            if let Some(normals) = convex_normals {
+                if (rotation * normals[i]).dot(&(eye - Vector3::from(*v))) <= 0. {
+                    continue;
+                }
+            }
+            facing += 1;
             if let Some(([x, y], depth)) = project(self.camera, *v) {
                 if x < 0. || y < 0. {
                     continue;
@@ -159,6 +174,9 @@ impl<'a> Target<'a> {
                         inside += usize::from(hit);
                     }
                 }
+                if exact_iou.is_some() && surface.is_empty() {
+                    continue;
+                }
                 let u = x as usize / self.cell;
                 let v = y as usize / self.cell;
                 if u >= self.width || v >= self.height {
@@ -168,17 +186,33 @@ impl<'a> Target<'a> {
                 if !surface.is_empty() {
                     surface[k] = surface[k].min(depth);
                 }
-                if !raster[k] {
+                if let Some(rows) = &mut spans {
+                    rows[v].0 = rows[v].0.min(u);
+                    rows[v].1 = rows[v].1.max(u + 1);
+                } else if !raster[k] {
                     raster[k] = true;
                     hits += usize::from(self.occupied[k]);
                     covered += 1;
                 }
             }
         }
-        let silhouette = hits as f64 / (self.area + covered - hits).max(1) as f64;
+        // Each scanline of a convex silhouette is a single interval.
+        if let Some(rows) = spans {
+            for (row, (lo, hi)) in rows.into_iter().enumerate() {
+                for x in lo..hi {
+                    covered += 1;
+                    hits += usize::from(self.occupied[row * self.width + x]);
+                }
+            }
+        }
+        let silhouette =
+            exact_iou.unwrap_or(hits as f64 / (self.area + covered - hits).max(1) as f64);
         let depth_penalty =
-            (violations as f64 / vertices.len() as f64 - MAX_DEPTH_VIOLATION_SHARE).max(0.);
-        let mask_penalty = (MIN_INSIDE_SHARE - inside as f64 / visible.max(1) as f64).max(0.);
+            (violations as f64 / facing.max(1) as f64 - MAX_DEPTH_VIOLATION_SHARE).max(0.);
+        // Leave headroom for silhouette noise in the final, unseen view.
+        let margin = if exact_iou.is_some() { 0.05 } else { 0. };
+        let mask_penalty =
+            (MIN_INSIDE_SHARE + margin - inside as f64 / visible.max(1) as f64).max(0.);
         let mut distances: Vec<_> = self
             .front
             .iter()
@@ -190,7 +224,7 @@ impl<'a> Target<'a> {
             .collect();
         distances.sort_by(f64::total_cmp);
         let landmark_penalty = (distances.get(distances.len() / 2).copied().unwrap_or(0.)
-            - MAX_LANDMARK_RESIDUAL)
+            - (MAX_LANDMARK_RESIDUAL - margin))
             .clamp(0., 1.);
         // Compare the observed feature depth against the first candidate
         // surface in that pixel cell. Missing coverage receives a bounded cost.
@@ -249,6 +283,83 @@ pub(super) fn fit(
     baseline: Option<&ObjectPlacement>,
     frames: &[crate::multi_view_objects::FramePixels],
 ) -> Option<(ObjectPlacement, usize, f64)> {
+    let ShapeFit {
+        matrix,
+        scale,
+        translation,
+        centre,
+        fitting_frames,
+        heldout_frame,
+        iou,
+        best_score,
+        patch_count,
+    } = fit_shape(
+        request.frame_index,
+        bounds,
+        vertices,
+        faces,
+        observations,
+        up,
+        points,
+        baseline,
+        frames,
+        None,
+    )?;
+    let frames = fitting_frames
+        .iter()
+        .map(|t| t.to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let reason=format!("Registered candidate to silhouettes in frames {frames}; fitting silhouette/depth score {best_score:.2} with {patch_count} matched image patch depths, independent frame {} silhouette IoU {iou:.2}",heldout_frame);
+    let mut placement = placed_transform(
+        request,
+        matrix,
+        scale,
+        translation,
+        centre,
+        up,
+        bounds.max[2] - bounds.min[2],
+        supports,
+        ScaleSource::MultiViewSilhouettes,
+        0,
+        reason,
+    );
+    placement.silhouette_registration = Some(SilhouetteRegistration {
+        matched_patch_depths: patch_count,
+        fitting_frames,
+        heldout_frame,
+        heldout_mask_iou: iou,
+    });
+    Some((placement, heldout_frame, iou))
+}
+
+pub(crate) struct ShapeFit {
+    pub matrix: Matrix3<f64>,
+    pub scale: f64,
+    pub translation: [f64; 3],
+    centre: [f64; 3],
+    pub fitting_frames: Vec<usize>,
+    pub heldout_frame: usize,
+    pub iou: f64,
+    pub best_score: f64,
+    patch_count: usize,
+}
+
+/// Shared registration for generated meshes and local shape templates. The
+/// held-out mask is rasterized only after the optimizer has selected a pose.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn fit_shape(
+    primary_frame: usize,
+    bounds: MeshBounds,
+    vertices: &[[f64; 3]],
+    faces: &[[u32; 3]],
+    observations: &[(&SemanticObservation, &FrameCamera)],
+    up: [f64; 3],
+    points: &[[f64; 3]],
+    baseline: Option<&ObjectPlacement>,
+    frames: &[crate::multi_view_objects::FramePixels],
+    convex_normals: Option<&[Vector3<f64>]>,
+) -> Option<ShapeFit> {
     let mut views: Vec<_> = observations
         .iter()
         .copied()
@@ -262,13 +373,13 @@ pub(super) fn fit(
     let candidate_holdouts: Vec<_> = views
         .iter()
         .enumerate()
-        .filter(|(_, (_, cam))| cam.frame_index != request.frame_index)
+        .filter(|(_, (_, cam))| cam.frame_index != primary_frame)
         .map(|(index, _)| index)
         .collect();
     let heldout = views.remove(candidate_holdouts[candidate_holdouts.len() / 2]);
     let primary = views
         .iter()
-        .find(|(_, cam)| cam.frame_index == request.frame_index)?
+        .find(|(_, cam)| cam.frame_index == primary_frame)?
         .1;
     let mut targets = Vec::new();
     // Bound the optimizer cost while retaining time-separated evidence.
@@ -279,7 +390,25 @@ pub(super) fn fit(
         fit_views.push((obs, cam));
         targets.push(Target::new(obs, cam, points)?);
     }
-    let start = triangulate(&targets)?;
+    let start = triangulate(&targets).or_else(|| {
+        // With small parallax, intersecting mask centroids can be unstable.
+        // Only catalog fits backed by a surface may use measured foreground
+        // depth instead. Require a transverse baseline of at least one pixel.
+        convex_normals?;
+        let target = targets.iter().max_by_key(|t| t.front.len())?;
+        let (eye, ray) = target.ray();
+        let mut depths: Vec<_> = target
+            .front
+            .iter()
+            .map(|&p| (Vector3::from(p) - eye).dot(&ray))
+            .collect();
+        depths.sort_by(f64::total_cmp);
+        let depth = *depths.get(depths.len() / 2)?;
+        let separated = targets
+            .iter()
+            .any(|t| (t.ray().0 - eye).cross(&ray).norm() * target.camera.focal_pixels > depth);
+        (depth > 0. && separated).then_some(eye + ray * depth)
+    })?;
     let mut ranked: Vec<_> = (0..targets.len()).collect();
     ranked.sort_by_key(|&i| std::cmp::Reverse(targets[i].area * targets[i].cell * targets[i].cell));
     let mut stereo_factors = Vec::new();
@@ -331,12 +460,18 @@ pub(super) fn fit(
         ]);
     let up_axis = Unit::new_normalize(Vector3::from(up));
     let centre = Vector3::from([0, 1, 2].map(|i| (bounds.min[i] + bounds.max[i]) * 0.5));
+    let stride = vertices.len().div_ceil(1536).max(1);
+    let sampled_normals =
+        convex_normals.map(|normals| normals.iter().step_by(stride).copied().collect::<Vec<_>>());
     let sampled: Vec<_> = vertices
         .iter()
-        .step_by(vertices.len().div_ceil(1536).max(1))
+        .step_by(stride)
         .map(|p| base * (Vector3::from(*p) - centre))
         .collect();
     let dimensions = Vector3::from(bounds.max) - Vector3::from(bounds.min);
+    if convex_normals.is_some_and(|n| n.len() != vertices.len()) {
+        return None;
+    }
     let mut scales = Vec::new();
     for t in &targets {
         let (_, depth) = project(t.camera, start.into())?;
@@ -359,7 +494,16 @@ pub(super) fn fit(
         let matrix = r.matrix() * base;
         let scores: Vec<_> = targets
             .iter()
-            .map(|t| t.score(&world, p.centre, &matrix, dimensions * p.scale * 0.5))
+            .map(|t| {
+                t.score(
+                    &world,
+                    p.centre,
+                    &matrix,
+                    dimensions * p.scale * 0.5,
+                    sampled_normals.as_deref(),
+                    None,
+                )
+            })
             .collect();
         (scores.iter().sum::<f64>() / scores.len() as f64
             + scores.iter().copied().fold(f64::INFINITY, f64::min))
@@ -444,39 +588,81 @@ pub(super) fn fit(
             }
         }
     }
-    let matrix = rotation(best.yaw).matrix() * base;
+    let mut matrix = rotation(best.yaw).matrix() * base;
+    if convex_normals.is_some() {
+        // Refine all three angles and translations against triangle coverage
+        // in fitting views. Camera up is only an initial guess for a loose object.
+        let masks: Vec<_> = fit_views
+            .iter()
+            .map(|(obs, cam)| crate::multi_view_objects::View::new(cam, obs))
+            .collect::<Option<_>>()?;
+        let overlap = |p: Pose, r: Matrix3<f64>| {
+            let world: Vec<_> = vertices
+                .iter()
+                .map(|v| (p.centre + r * (Vector3::from(*v) - centre) * p.scale).into())
+                .collect();
+            let scores: Vec<_> = masks
+                .iter()
+                .zip(&targets)
+                .map(|(m, t)| {
+                    let iou = crate::multi_view_objects::mask_iou(m, &world, faces);
+                    t.score(
+                        &world,
+                        p.centre,
+                        &r,
+                        dimensions * p.scale * 0.5,
+                        convex_normals,
+                        Some(iou),
+                    )
+                })
+                .collect();
+            (scores.iter().sum::<f64>() / scores.len() as f64
+                + scores.iter().copied().fold(f64::INFINITY, f64::min))
+                * 0.5
+        };
+        best_score = overlap(best, matrix);
+        for step in [0.08, 0.04, 0.02, 0.01, 0.005, 0.0025] {
+            for axis in 0..7 {
+                let (old, orientation) = (best, matrix);
+                for delta in [-step, step] {
+                    let mut pose = old;
+                    let mut r = orientation;
+                    match axis {
+                        0..=2 => {
+                            pose.centre +=
+                                Vector3::from([right, down, forward][axis]) * (old.scale * delta)
+                        }
+                        3 => pose.scale *= 1. + delta,
+                        _ => {
+                            r *= Rotation3::from_scaled_axis(Vector3::ith(axis - 4, 2. * delta))
+                                .matrix()
+                        }
+                    }
+                    let value = overlap(pose, r);
+                    if value > best_score {
+                        (best_score, best, matrix) = (value, pose, r);
+                    }
+                }
+            }
+        }
+    }
     let t = best.centre - matrix * centre * best.scale;
     let world: Vec<_> = vertices
         .iter()
         .map(|v| (matrix * Vector3::from(*v) * best.scale + t).into())
         .collect();
     let iou = crate::multi_view_objects::heldout_mesh_iou(heldout.1, heldout.0, &world, faces)?;
-    let frames = targets
-        .iter()
-        .map(|t| t.camera.frame_index.to_string())
-        .collect::<Vec<_>>()
-        .join(", ");
-    let reason=format!("Registered candidate to silhouettes in frames {frames}; fitting silhouette/depth score {best_score:.2} with {patch_count} matched image patch depths, independent frame {} silhouette IoU {iou:.2}",heldout.1.frame_index);
-    let mut placement = placed_transform(
-        request,
+    Some(ShapeFit {
         matrix,
-        best.scale,
-        t.into(),
-        best.centre.into(),
-        up,
-        dimensions.z,
-        supports,
-        ScaleSource::MultiViewSilhouettes,
-        0,
-        reason,
-    );
-    placement.silhouette_registration = Some(SilhouetteRegistration {
-        matched_patch_depths: patch_count,
+        scale: best.scale,
+        translation: t.into(),
+        centre: best.centre.into(),
         fitting_frames: targets.iter().map(|t| t.camera.frame_index).collect(),
         heldout_frame: heldout.1.frame_index,
-        heldout_mask_iou: iou,
-    });
-    Some((placement, heldout.1.frame_index, iou))
+        iou,
+        best_score,
+        patch_count,
+    })
 }
 
 #[cfg(test)]
@@ -561,6 +747,8 @@ mod tests {
                 Vector3::new(0., 0., z),
                 &Matrix3::identity(),
                 Vector3::new(1., 1., 1.),
+                None,
+                None,
             )
         };
         assert!(score(5.) > score(7.) + 0.6);

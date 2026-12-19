@@ -109,7 +109,7 @@ pub struct PlacedMesh<'a> {
 }
 
 impl PlacedMesh<'_> {
-    fn to_scene(&self, point: [f64; 3]) -> [f64; 3] {
+    pub(crate) fn to_scene(&self, point: [f64; 3]) -> [f64; 3] {
         let r = &self.rotation;
         [0, 1, 2].map(|row| {
             self.scale
@@ -118,7 +118,7 @@ impl PlacedMesh<'_> {
         })
     }
 
-    fn to_mesh(&self, point: [f64; 3]) -> [f64; 3] {
+    pub(crate) fn to_mesh(&self, point: [f64; 3]) -> [f64; 3] {
         let r = &self.rotation;
         let d = [0, 1, 2].map(|axis| point[axis] - self.translation[axis]);
         // Rᵀ d / scale
@@ -174,6 +174,41 @@ pub fn validate_placement(
     views: &[(&SemanticObservation, &FrameCamera)],
     points: &[[f64; 3]],
 ) -> PlacementValidation {
+    validate_visible(placed, views, points, |_, _| true)
+}
+
+/// Closed convex catalog surfaces have known outward normals. The hidden
+/// hemisphere cannot contradict a foreground depth measurement.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn validate_convex_placement(
+    placed: &PlacedMesh,
+    normals: &[nalgebra::Vector3<f64>],
+    views: &[(&SemanticObservation, &FrameCamera)],
+    points: &[[f64; 3]],
+) -> PlacementValidation {
+    let centres: BTreeMap<_, _> = views
+        .iter()
+        .map(|(_, c)| {
+            let r = nalgebra::Matrix3::from_row_slice(&c.rotation);
+            let eye = -r.transpose() * nalgebra::Vector3::from(c.translation);
+            (
+                c.frame_index,
+                nalgebra::Vector3::from(placed.to_mesh(eye.into())),
+            )
+        })
+        .collect();
+    validate_visible(placed, views, points, |camera, index| {
+        let ray = centres[&camera.frame_index] - nalgebra::Vector3::from(placed.vertices[index]);
+        normals[index].dot(&ray) > 0.
+    })
+}
+
+fn validate_visible(
+    placed: &PlacedMesh,
+    views: &[(&SemanticObservation, &FrameCamera)],
+    points: &[[f64; 3]],
+    visible_from: impl Fn(&FrameCamera, usize) -> bool,
+) -> PlacementValidation {
     let (mesh_low, mesh_high) = bounds(placed.vertices);
     let height = placed.scale * (mesh_high[2] - mesh_low[2]);
     // Scene geometry that is not the placed object itself.
@@ -210,7 +245,9 @@ pub fn validate_placement(
         }
         let projected: Vec<([f64; 2], f64)> = scene_vertices
             .iter()
-            .filter_map(|vertex| project(camera, *vertex))
+            .enumerate()
+            .filter(|(index, _)| visible_from(camera, index * step))
+            .filter_map(|(_, vertex)| project(camera, *vertex))
             .filter(|(pixel, _)| {
                 observation.mask.as_ref().is_none_or(|m| {
                     pixel[0] >= 0.

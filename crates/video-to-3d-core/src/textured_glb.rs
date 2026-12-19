@@ -214,15 +214,18 @@ pub fn encode_textured_glb_with_camera_provider(
     partition: Option<&ObjectSurfacePartition>,
     camera_provider: Option<&CameraProviderMetadata>,
 ) -> Result<Vec<u8>, String> {
-    encode_textured_glb_controlled(
+    let mut never_cancel = || false;
+    let mut control = crate::ReconstructionControl::new(&mut never_cancel);
+    let mut surface = build_textured_surface(
         evidence,
         bake,
         collider,
         partition,
         camera_provider,
         None,
-        &mut crate::ReconstructionControl::new(&mut || false),
-    )
+        &mut control,
+    )?;
+    surface.pack(&mut control)
 }
 
 /// Internal cancelable export for a previously validated native assembly mesh.
@@ -231,15 +234,9 @@ pub(crate) fn encode_textured_glb_with_cancel(
     bake: &SurfaceMaterialBake,
     mut is_canceled: impl FnMut() -> bool,
 ) -> Result<Vec<u8>, String> {
-    encode_textured_glb_controlled(
-        evidence,
-        bake,
-        None,
-        None,
-        None,
-        None,
-        &mut crate::ReconstructionControl::new(&mut is_canceled),
-    )
+    let mut control = crate::ReconstructionControl::new(&mut is_canceled);
+    let mut surface = build_textured_surface(evidence, bake, None, None, None, None, &mut control)?;
+    surface.pack(&mut control)
 }
 
 /// Shared centered pinhole calibration, also for exports without seam materials.
@@ -249,7 +246,15 @@ pub(crate) struct GridCalibration {
     pub focal_pixels: f64,
 }
 
-pub(crate) fn encode_textured_glb_controlled(
+#[cfg(not(target_arch = "wasm32"))]
+mod catalog;
+
+pub(crate) struct SurfaceDocument {
+    document: Value,
+    bin: Vec<u8>,
+}
+
+pub(crate) fn build_textured_surface(
     evidence: &ReconstructionEvidenceView<'_>,
     bake: &SurfaceMaterialBake,
     collider: Option<&CoarseCollider>,
@@ -257,7 +262,7 @@ pub(crate) fn encode_textured_glb_controlled(
     camera_provider: Option<&CameraProviderMetadata>,
     calibration: Option<GridCalibration>,
     control: &mut crate::ReconstructionControl<'_>,
-) -> Result<Vec<u8>, String> {
+) -> Result<SurfaceDocument, String> {
     control.check()?;
     // A collider is exported only when it is exactly what this evidence yields, so stale
     // or foreign collision geometry can never be paired with this surface.
@@ -585,43 +590,56 @@ pub(crate) fn encode_textured_glb_controlled(
     if let Some(provider) = camera_provider {
         document["asset"]["extras"]["video_to_3d"]["camera_provider"] = serde_json::json!(provider);
     }
-    pack_scene_glb(document, gltf.bin, control)
+    Ok(SurfaceDocument {
+        document,
+        bin: gltf.bin,
+    })
 }
 
 pub(crate) fn pack_scene_glb(
-    mut document: Value,
-    mut bin: Vec<u8>,
+    document: Value,
+    bin: Vec<u8>,
     control: &mut crate::ReconstructionControl<'_>,
 ) -> Result<Vec<u8>, String> {
-    while !bin.len().is_multiple_of(4) {
-        bin.push(0);
-    }
-    document["buffers"] = json!([{ "byteLength": bin.len() }]);
+    SurfaceDocument { document, bin }.pack(control)
+}
 
-    let mut json_chunk = serde_json::to_vec(&document).map_err(|error| error.to_string())?;
-    while !json_chunk.len().is_multiple_of(4) {
-        json_chunk.push(b' ');
-    }
-    let total = 12 + 8 + json_chunk.len() + 8 + bin.len();
-    let total = u32::try_from(total).map_err(|_| "textured GLB exceeds 4 GiB".to_owned())?;
-    let mut glb = Vec::with_capacity(total as usize);
-    glb.extend_from_slice(&GLB_MAGIC.to_le_bytes());
-    glb.extend_from_slice(&2u32.to_le_bytes());
-    glb.extend_from_slice(&total.to_le_bytes());
-    glb.extend_from_slice(&(json_chunk.len() as u32).to_le_bytes());
-    glb.extend_from_slice(&CHUNK_JSON.to_le_bytes());
-    for chunk in json_chunk.chunks(64 * 1024) {
+impl SurfaceDocument {
+    pub(crate) fn pack(
+        &mut self,
+        control: &mut crate::ReconstructionControl<'_>,
+    ) -> Result<Vec<u8>, String> {
+        let Self { document, bin } = self;
+        while !bin.len().is_multiple_of(4) {
+            bin.push(0);
+        }
+        document["buffers"] = json!([{ "byteLength": bin.len() }]);
+
+        let mut json_chunk = serde_json::to_vec(&document).map_err(|error| error.to_string())?;
+        while !json_chunk.len().is_multiple_of(4) {
+            json_chunk.push(b' ');
+        }
+        let total = 12 + 8 + json_chunk.len() + 8 + bin.len();
+        let total = u32::try_from(total).map_err(|_| "textured GLB exceeds 4 GiB".to_owned())?;
+        let mut glb = Vec::with_capacity(total as usize);
+        glb.extend_from_slice(&GLB_MAGIC.to_le_bytes());
+        glb.extend_from_slice(&2u32.to_le_bytes());
+        glb.extend_from_slice(&total.to_le_bytes());
+        glb.extend_from_slice(&(json_chunk.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&CHUNK_JSON.to_le_bytes());
+        for chunk in json_chunk.chunks(64 * 1024) {
+            control.check()?;
+            glb.extend_from_slice(chunk);
+        }
+        glb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&CHUNK_BIN.to_le_bytes());
+        for chunk in bin.chunks(64 * 1024) {
+            control.check()?;
+            glb.extend_from_slice(chunk);
+        }
         control.check()?;
-        glb.extend_from_slice(chunk);
+        Ok(glb)
     }
-    glb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
-    glb.extend_from_slice(&CHUNK_BIN.to_le_bytes());
-    for chunk in bin.chunks(64 * 1024) {
-        control.check()?;
-        glb.extend_from_slice(chunk);
-    }
-    control.check()?;
-    Ok(glb)
 }
 
 /// Box corners and outward counter-clockwise faces in the glTF frame.

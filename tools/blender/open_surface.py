@@ -77,14 +77,17 @@ def pack(path, destination, frame):
         raise ValueError("imported surface face count differs from the export")
     for obj in meshes:
         role = obj.get("video_to_3d", {}).get("role")
-        if role in {"observed_object_surface", "learned_object_surface"}:
+        if role in {"observed_object_surface", "learned_object_surface", "catalog_object_surface"}:
             if obj.data.users != 1 or obj.parent:
                 raise ValueError("expected an independent object mesh")
             center = sum((Vector(c) for c in obj.bound_box), Vector()) / 8
             obj.data.transform(Matrix.Translation(-center))
             obj.matrix_world = obj.matrix_world @ Matrix.Translation(center)
     scene["reconstruction_provider"] = meta["provider"]["id"]
-    scene["geometry_origin"] = meta["provider"]["class"]
+    scene["geometry_origin"] = meta.get("geometry_origin", meta["provider"]["class"])
+    if "catalog" in meta:
+        scene["catalog_review_required"] = True
+        scene["generated_triangles"] = meta["catalog"]["generated_triangles"]
     scene["reconstruction_version"] = meta["provider"]["version"] or ""
     scene["scale"] = str(meta["scale"])
     add_camera(scene, meta, strongest if frame is None else frame)
