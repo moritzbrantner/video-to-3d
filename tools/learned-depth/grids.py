@@ -12,6 +12,20 @@ def select_frames(frames, limit):
     return [frames[round(i * (len(frames) - 1) / (count - 1))] for i in range(count)]
 
 
+def prediction_windows(frames, limit, windowed):
+    """Cover the sequence with evenly spaced windows, sharing at least 1/5 of each."""
+    single = select_frames(frames, limit)
+    if not windowed or len(frames) <= limit:
+        return [single]
+    if len(frames) > 120 or limit < 12:
+        raise ValueError("windowed inference requires at most 120 frames and a 12–36 view limit")
+    step = limit * 4 // 5
+    span = len(frames) - limit
+    gaps = (span + step - 1) // step
+    starts = [round(i * span / gaps) for i in range(gaps + 1)]
+    return [frames[start:start + limit] for start in starts]
+
+
 def model_size(width, height):
     # Both providers use 14-pixel patches. Keep the token count inside the
     # measured 36x27 grid, including for square and portrait video.
@@ -20,7 +34,7 @@ def model_size(width, height):
     return tuple(14 * max(1, math.floor(side * scale + 1e-9)) for side in (width, height))
 
 
-def write_grids(output: Path, records, model, revision, predictions, stride):
+def sampled_grids(records, predictions, stride):
     import numpy as np
     views = []
     for record, (pose, intrinsic, depth, mask) in zip(records, predictions, strict=True):
@@ -35,5 +49,12 @@ def write_grids(output: Path, records, model, revision, predictions, stride):
                           width=w, height=h, focal_pixels=float(intrinsic[0, 0]) * w / cols,
                           orientation=pose[:3, :3].reshape(-1).tolist(), center=pose[:3, 3].tolist(),
                           depth=samples.reshape(-1).tolist()))
-    output.write_text(json.dumps(dict(version=1, model=model, revision=revision, stride=stride, views=views),
-                                 separators=(",", ":"), allow_nan=False))
+    return views
+
+
+def write_predictions(output: Path, model, revision, stride, windows):
+    data = dict(version=1, model=model, revision=revision, stride=stride, views=windows[0])
+    if len(windows) > 1:
+        data.update(version=2, window_sizes=[len(w) for w in windows],
+                    views=[view for window in windows for view in window])
+    output.write_text(json.dumps(data, separators=(",", ":"), allow_nan=False))

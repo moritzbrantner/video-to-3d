@@ -1,5 +1,7 @@
 """Contract checks that require neither model weights nor CUDA."""
 import importlib.util
+import json
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -21,6 +23,31 @@ class LearnedGridTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 grids.select_frames(frames, limit)
 
+    def test_windows_cover_every_sample_with_overlap_and_bound_each_pass(self):
+        for limit in (12, 24, 36):
+            for count in range(3, 121):
+                frames = list(range(count))
+                windows = grids.prediction_windows(frames, limit, True)
+                self.assertEqual(set().union(*windows), set(frames))
+                self.assertTrue(all(len(w) <= limit for w in windows))
+                for left, right in zip(windows, windows[1:]):
+                    self.assertGreaterEqual(len(set(left) & set(right)), limit / 5)
+                    self.assertLess(left[0], right[0])
+                self.assertEqual(grids.prediction_windows(frames, limit, False), [grids.select_frames(frames, limit)])
+        self.assertEqual([w[0] for w in grids.prediction_windows(list(range(87)), 36, True)], [0, 26, 51])
+        with self.assertRaises(ValueError):
+            grids.prediction_windows(list(range(121)), 36, True)
+
+    def test_window_manifest_preserves_boundaries_and_repeated_context(self):
+        windows = grids.prediction_windows(list(range(87)), 36, True)
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "grids.json"
+            grids.write_predictions(path, "model", "revision", 3, windows)
+            result = json.loads(path.read_text())
+            self.assertEqual(result["version"], 2)
+            self.assertEqual(result["window_sizes"], [36, 36, 36])
+            self.assertEqual(result["views"], windows[0] + windows[1] + windows[2])
+
     def test_patch_budget_in_landscape_portrait_and_square(self):
         self.assertEqual(grids.model_size(360, 270), (504, 378))
         self.assertEqual(grids.model_size(480, 640), (378, 504))
@@ -30,8 +57,6 @@ class LearnedGridTests(unittest.TestCase):
             self.assertLessEqual(x * y, 504 * 378)
 
     def test_depth_samples_are_bound_to_source_pixels(self):
-        import json
-        import tempfile
         try:
             import numpy as np
         except ImportError:
@@ -46,7 +71,9 @@ class LearnedGridTests(unittest.TestCase):
         prediction = (pose, np.eye(3) * 10, depth, mask)
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp) / "grids.json"
-            grids.write_grids(path, [record], "model", "revision", [prediction], 2)
+            window = grids.sampled_grids([record], [prediction], 2)
+            grids.write_predictions(path, "model", "revision", 2, [window])
+            self.assertEqual(json.loads(path.read_text())["version"], 1)
             result = json.loads(path.read_text())["views"][0]
             self.assertEqual(result["frame"], 23)
             self.assertEqual(result["content_hash"], "source")
@@ -54,7 +81,7 @@ class LearnedGridTests(unittest.TestCase):
             self.assertEqual(result["focal_pixels"], 5.)
             self.assertEqual(result["depth"], [0, 15, 19, 51, 0, 59])
             with self.assertRaises(ValueError):
-                grids.write_grids(path, [record], "model", "revision", [], 2)
+                grids.sampled_grids([record], [], 2)
 
     def test_int8_preserves_zero_rows_and_per_output_scale(self):
         from unittest.mock import patch

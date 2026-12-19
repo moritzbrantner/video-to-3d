@@ -28,7 +28,11 @@ if [ "$profile" = da3-base ]; then
 fi
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
-"$python" "$here/infer.py" "$1" "$scratch/grids.json" --profile "$profile" >&2
+windows=
+if [ "${VIDEO_TO_3D_LEARNED_WINDOWS:-0}" = 1 ] && [ "${3:-}" = --registration ]; then
+  windows=--windowed
+fi
+"$python" "$here/infer.py" "$1" "$scratch/grids.json" --profile "$profile" ${windows:+"$windows"} >&2
 manifest=$1
 output=$2
 shift 2

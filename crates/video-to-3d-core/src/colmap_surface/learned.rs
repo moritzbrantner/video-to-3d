@@ -17,6 +17,8 @@ pub struct LearnedDepth {
     model: String,
     revision: String,
     stride: usize,
+    #[serde(default)]
+    window_sizes: Vec<usize>,
     views: Vec<Prediction>,
 }
 
@@ -34,6 +36,56 @@ struct Prediction {
     depth: Vec<f32>,
 }
 
+/// A repeated prediction is context, never a second observation. At overlaps
+/// prefer the prediction furthest from a window edge, breaking ties by time.
+/// Poses from different forward passes have unrelated coordinate systems.
+fn window_views(
+    views: Vec<Prediction>,
+    sizes: &[usize],
+    count: usize,
+) -> Result<Vec<Prediction>, String> {
+    if !(2..=13).contains(&sizes.len())
+        || !(3..=120).contains(&count)
+        || sizes.iter().any(|n| !(3..=36).contains(n))
+        || sizes.iter().sum::<usize>() != views.len()
+    {
+        return Err("invalid learned window sizes".into());
+    }
+    let mut selected = std::collections::BTreeMap::new();
+    let mut iter = views.into_iter();
+    let mut previous = 0..0;
+    for &size in sizes {
+        let start = iter.as_slice()[0].frame;
+        if start >= count
+            || start + size > count
+            || (previous.end == 0 && start != 0)
+            || (previous.end > 0
+                && (start <= previous.start
+                    || start + 1 >= previous.end
+                    || start + size <= previous.end))
+        {
+            return Err("learned windows must advance with overlapping frames".into());
+        }
+        for (i, view) in iter.by_ref().take(size).enumerate() {
+            if view.frame != start + i {
+                return Err("learned window frames must be consecutive".into());
+            }
+            let margin = i.min(size - 1 - i);
+            if selected
+                .get(&view.frame)
+                .is_none_or(|(best, _)| margin > *best)
+            {
+                selected.insert(view.frame, (margin, view));
+            }
+        }
+        previous = start..start + size;
+    }
+    if selected.len() != count {
+        return Err("learned windows do not cover the sample".into());
+    }
+    Ok(selected.into_values().map(|(_, view)| view).collect())
+}
+
 pub fn export_learned(
     request: &ReconstructionRequest,
     learned: LearnedDepth,
@@ -46,9 +98,14 @@ pub fn export_learned(
         model,
         revision,
         stride,
+        window_sizes,
         mut views,
     } = learned;
-    if version != 1 || !(3..=36).contains(&views.len()) || revision.trim().is_empty() {
+    if !matches!(version, 1 | 2)
+        || !(2..=64).contains(&stride)
+        || revision.trim().is_empty()
+        || (version == 1 && (!window_sizes.is_empty() || !(3..=36).contains(&views.len())))
+    {
         return Err("unsupported learned depth version, view count or checkpoint".into());
     }
     let provider = ReconstructionProviderDescriptor::new(
@@ -56,22 +113,37 @@ pub fn export_learned(
         ReconstructionProviderClass::LearnedMultiView,
         Some(revision),
     )?;
-    views.sort_by_key(|v| v.frame);
-    let mut cameras = Vec::with_capacity(views.len());
-    let mut focals = Vec::with_capacity(views.len());
+    let predictions = views.len();
+    let windowed = version == 2;
+    if windowed && registration.is_none() {
+        return Err("overlapping depth windows need a shared sparse registration".into());
+    }
     for view in &views {
-        let frame = request
+        let image = request
             .frames
             .get(view.frame)
             .ok_or("learned camera has no sampled frame")?;
-        if (view.width, view.height) != (frame.width, frame.height)
-            || view.content_hash != ContentHash::of_bytes(&frame.rgba)
+        if view.depth.len()
+            != (image.width as usize).div_ceil(stride) * (image.height as usize).div_ceil(stride)
+            || view.depth.iter().any(|z| !z.is_finite() || *z < 0.)
+            || (view.width, view.height) != (image.width, image.height)
+            || view.content_hash != ContentHash::of_bytes(&image.rgba)
         {
             return Err(format!(
                 "learned depth does not match sampled frame {}",
                 view.frame
             ));
         }
+    }
+    if windowed {
+        views = window_views(views, &window_sizes, request.frames.len())?;
+    } else {
+        views.sort_by_key(|v| v.frame);
+    }
+    let mut cameras = Vec::with_capacity(views.len());
+    let mut focals = Vec::with_capacity(views.len());
+    for view in &views {
+        let frame = &request.frames[view.frame];
         let rotation = Matrix3::from_row_slice(&view.orientation).transpose();
         let extent = f64::from(frame.width.max(frame.height));
         if !view
@@ -113,6 +185,12 @@ pub fn export_learned(
             anchored = true;
         }
     }
+    if windowed && !anchored {
+        return Err(
+            "cannot combine depth windows without reliable landmark scale on every sampled frame"
+                .into(),
+        );
+    }
     let maps = views
         .into_iter()
         .enumerate()
@@ -131,19 +209,27 @@ pub fn export_learned(
             }
         })
         .collect();
-    export_grids(
+    let (bytes, mut report) = export_grids(
         request,
         cameras,
         focal,
         DepthGrids {
-            version,
+            version: 1,
             stride,
             reference_stride: None,
             maps,
         },
         inventory,
         Source::Learned { provider, anchored },
-    )
+    )?;
+    if windowed {
+        report.diagnostics.learned_windows = Some(super::WindowDiagnostics {
+            batches: window_sizes.len(),
+            predictions,
+            unique_frames: request.frames.len(),
+        });
+    }
+    Ok((bytes, report))
 }
 
 /// Use only landmarks actually observed in each view and retained by sparse
@@ -258,12 +344,68 @@ mod tests {
             },
             LearnedDepth {
                 version: 1,
+                window_sizes: vec![],
                 model: "test/plane".into(),
                 revision: "test-int8".into(),
                 stride: 4,
                 views,
             },
         )
+    }
+
+    #[test]
+    fn windows_share_context_but_each_frame_gets_one_vote() {
+        let inputs = |first: std::ops::Range<usize>, second: std::ops::Range<usize>| {
+            [first, second]
+                .into_iter()
+                .enumerate()
+                .flat_map(|(batch, range)| {
+                    range.map(move |frame| {
+                        let mut view = plane().1.views.pop().unwrap();
+                        view.frame = frame;
+                        view.depth.fill((batch + 1) as f32);
+                        view
+                    })
+                })
+                .collect()
+        };
+        let merged = window_views(inputs(0..5, 2..7), &[5, 5], 7).unwrap();
+        assert_eq!(
+            merged.iter().map(|v| v.frame).collect::<Vec<_>>(),
+            (0..7).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            merged.iter().map(|v| v.depth[0]).collect::<Vec<_>>(),
+            [1., 1., 1., 1., 2., 2., 2.]
+        );
+        assert!(window_views(inputs(0..5, 5..10), &[5, 5], 10).is_err());
+        assert!(window_views(inputs(0..5, 2..7), &[5, 6], 7).is_err());
+        assert!(window_views(inputs(0..5, 2..7), &[5, 5], 8).is_err());
+        let mut wrong = inputs(0..5, 2..7);
+        wrong[6].frame = 4;
+        assert!(window_views(wrong, &[5, 5], 7).is_err());
+        let (request, mut input) = plane();
+        input.version = 2;
+        assert!(export_learned(&request, input, None, None)
+            .err()
+            .unwrap()
+            .contains("shared sparse registration"));
+    }
+
+    #[test]
+    fn windowed_reference_budget_preserves_endpoints_and_stereo_selection() {
+        use crate::EvidenceOrigin::{GeometricMultiView, LearnedMultiView};
+        for n in 3..=120 {
+            let indices = super::super::reference_slots(n, LearnedMultiView);
+            assert_eq!(indices.len(), n.min(36));
+            assert_eq!(indices.first(), Some(&0));
+            assert_eq!(indices.last(), Some(&(n - 1)));
+            assert!(indices.windows(2).all(|p| p[0] < p[1]));
+        }
+        assert_eq!(
+            super::super::reference_slots(87, GeometricMultiView),
+            (0..87).step_by(3).collect::<Vec<_>>()
+        );
     }
 
     #[test]

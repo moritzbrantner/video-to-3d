@@ -9,7 +9,7 @@ from pathlib import Path
 import sys
 import time
 
-from grids import model_size, select_frames, write_grids
+from grids import model_size, prediction_windows, sampled_grids, write_predictions
 
 MAP = "facebook/map-anything-apache"
 DA3 = "depth-anything/DA3-BASE"
@@ -112,8 +112,11 @@ def main():
     parser.add_argument("output", type=Path)
     parser.add_argument("--profile", choices=["int8", "bf16", "da3-base"], default="int8")
     parser.add_argument("--views", type=int, default=36)
+    parser.add_argument("--windowed", action="store_true", help="cover all sampled frames using a shared sparse registration")
     args = parser.parse_args()
-    records = select_frames(json.loads(args.manifest.read_text())["frames"], args.views)
+    frames = json.loads(args.manifest.read_text())["frames"]
+    windows = prediction_windows(frames, args.views, args.windowed)
+    records = windows[0]
     width, height = records[0]["width"], records[0]["height"]
     size = model_size(width, height)
     os.environ.setdefault("PYTORCH_ALLOC_CONF", "expandable_segments:True")
@@ -139,15 +142,23 @@ def main():
         snapshot = snapshot_download(model, revision=revision, allow_patterns=["config.json", "model.safetensors"])
     started = time.monotonic()
     predict = depth_anything(Path(snapshot)) if model == DA3 else map_anything(snapshot, args.profile)
-    images = load_images(args.manifest, records, size)
     torch.cuda.synchronize()
     loaded = time.monotonic()
-    with torch.inference_mode():
-        predictions = list(predict(images))
-    elapsed = time.monotonic() - loaded
     stride = max(2, round(max(width, height) / 120))
-    write_grids(args.output, records, model, revision + "-" + args.profile, predictions, stride)
-    print(json.dumps(dict(model=model, revision=revision, profile=args.profile, views=len(records),
+    grids = []
+    elapsed = 0.
+    with torch.inference_mode():
+        for window in windows:
+            images = load_images(args.manifest, window, size)
+            start = time.monotonic()
+            predictions = list(predict(images))
+            elapsed += time.monotonic() - start
+            grids.append(sampled_grids(window, predictions, stride))
+            del predictions, images
+    write_predictions(args.output, model, revision + "-" + args.profile, stride, grids)
+    print(json.dumps(dict(model=model, revision=revision, profile=args.profile,
+                          views=len(frames) if len(windows) > 1 else len(records),
+                          windows=len(windows), predictions=sum(map(len, grids)),
                           input_size=size, device=torch.cuda.get_device_name(), torch=torch.__version__,
                           load_seconds=round(loaded-started, 3), inference_seconds=round(elapsed, 3),
                           peak_allocated_bytes=torch.cuda.max_memory_allocated(),
