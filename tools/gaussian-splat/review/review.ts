@@ -1,0 +1,246 @@
+import { SparkRenderer, SplatFileType, SplatMesh } from "@sparkjsdev/spark";
+import * as THREE from "three";
+import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
+import { RoomEnvironment } from "three/examples/jsm/environments/RoomEnvironment.js";
+import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
+
+type Mode = "mesh" | "splat" | "off";
+type Point = [number, number, number];
+type Region = { id: string; label: string; layer: "shell" | "object" };
+type Camera = { id: number; position: Point; forward: Point };
+type Layer = {
+  id: string;
+  mesh: THREE.Object3D;
+  splat?: SplatMesh;
+  select: HTMLSelectElement;
+  focus: HTMLButtonElement;
+};
+
+const el = (id: string) => document.getElementById(id)!;
+const vector = ([x, y, z]: Point) => new THREE.Vector3(x, z, -y);
+const decode = (encoded: string) => Uint8Array.from(atob(encoded), c => c.charCodeAt(0));
+const hint = el("hint");
+const view = el("view") as HTMLSelectElement;
+const presets = Array.from(document.querySelectorAll<HTMLButtonElement>("[data-mode]"));
+const options = { mesh: "Mesh", splat: "Splat", off: "Hide" } as const;
+
+async function start() {
+  const { recipe, layers, blobs, glb } = JSON.parse(el("payload").textContent!);
+  el("payload").remove();
+  el("title").textContent = recipe.scene + " / review";
+  el("notes").textContent = recipe.assumption;
+  el("source").textContent = recipe.source;
+  const stage = el("stage");
+  const scene = new THREE.Scene();
+  scene.background = new THREE.Color(0x30363c);
+  const camera = new THREE.PerspectiveCamera(67, 1, .018, 90);
+  const renderer = new THREE.WebGLRenderer({ antialias: false });
+  stage.append(renderer.domElement);
+  const controls = new OrbitControls(camera, renderer.domElement);
+  controls.minDistance = .03;
+  controls.maxDistance = 35;
+  controls.enableDamping = true;
+  const pmrem = new THREE.PMREMGenerator(renderer);
+  const room = new RoomEnvironment();
+  scene.environment = pmrem.fromScene(room, .04).texture;
+  scene.environmentIntensity = .72;
+  room.dispose();
+  pmrem.dispose();
+  const key = new THREE.DirectionalLight(0xffefd6, 1.8);
+  key.position.set(2, 4, 3);
+  scene.add(key, new THREE.HemisphereLight(0xfffffa, 0x9e8d7a, .85));
+  const gltf = await new GLTFLoader().parseAsync(decode(glb).buffer, "");
+  scene.add(gltf.scene);
+  const shell = new THREE.Group();
+  scene.add(shell);
+  const objects = new Map<string, THREE.Object3D>();
+  const regions: Region[] = recipe.objects;
+  for (const spec of regions) {
+    const mesh = gltf.scene.getObjectByName(spec.id);
+    if (!mesh) {
+      throw new Error("Missing mesh " + spec.id);
+    }
+    if (mesh.userData.recipe_hash !== layers.recipe_hash) {
+      throw new Error("Different placement recipe for " + spec.id);
+    }
+    if (spec.layer === "shell") {
+      shell.attach(mesh);
+    } else {
+      objects.set(spec.id, mesh);
+    }
+  }
+  objects.set("environment", shell);
+  const spark = new SparkRenderer({ renderer });
+  scene.add(spark);
+  const transform = recipe.transform;
+  const [x, y, z] = transform.rotation;
+  // Blender is Z-up. The GLB and Three.js are Y-up.
+  const matrix = new THREE.Matrix4().set(
+    x[0], x[1], x[2], 0,
+    z[0], z[1], z[2], 0,
+    -y[0], -y[1], -y[2], 0,
+    0, 0, 0, 1,
+  );
+  matrix.multiply(new THREE.Matrix4().makeScale(transform.scale, transform.scale, transform.scale));
+  const [ox, oy, oz] = transform.origin;
+  matrix.multiply(new THREE.Matrix4().makeTranslation(-ox, -oy, -oz));
+  const groups: Layer[] = [];
+  let solo: Layer | undefined;
+  let previous: { position: THREE.Vector3; target: THREE.Vector3; fov: number } | undefined;
+  const cameras: Camera[] = recipe.cameras;
+  for (const cam of cameras) {
+    view.add(new Option("Capture " + cam.id, String(cam.id), false, cam.id === recipe.reference));
+  }
+  for (const item of recipe.views) {
+    view.add(new Option(item.id, item.id));
+  }
+  function frame(position: THREE.Vector3, target: THREE.Vector3, fov: number) {
+    camera.position.copy(position);
+    camera.fov = fov;
+    camera.updateProjectionMatrix();
+    controls.target.copy(target);
+    controls.update();
+  }
+  function reset() {
+    if (solo) {
+      const bounds = new THREE.Box3().setFromObject(solo.mesh);
+      const sphere = bounds.getBoundingSphere(new THREE.Sphere());
+      const direction = new THREE.Vector3(.5, .37, 1).applyQuaternion(solo.mesh.getWorldQuaternion(new THREE.Quaternion()));
+      frame(sphere.center.clone().addScaledVector(direction.normalize(), sphere.radius * 2.85), sphere.center, 47);
+      return;
+    }
+    const pose = cameras.find(c => String(c.id) === view.value);
+    if (pose) {
+      const eye = vector(pose.position);
+      frame(eye, eye.clone().addScaledVector(vector(pose.forward), 2.1), 65);
+    } else {
+      const { camera: c } = recipe.views.find((v: { id: string }) => v.id === view.value);
+      frame(vector(c.position), vector(c.target), 360 / Math.PI * Math.atan(18 * c.height / (c.width * c.lens)));
+    }
+  }
+  function update() {
+    let count = 0;
+    let meshes = 0;
+    for (const layer of groups) {
+      const show = !solo || solo === layer;
+      layer.mesh.visible = show && layer.select.value === "mesh";
+      layer.focus.setAttribute("aria-pressed", String(solo === layer));
+      if (layer.mesh.visible) {
+        meshes++;
+      }
+      if (layer.splat) {
+        layer.splat.visible = show && layer.select.value === "splat";
+        if (layer.splat.visible) {
+          count += layers.counts[layer.id];
+        }
+      }
+    }
+    for (const p of presets) {
+      const active = !solo && groups.every(g => g.select.value === modeFor(g, p.dataset.mode as Mode));
+      p.setAttribute("aria-pressed", String(active));
+    }
+    const stats = [count ? count.toLocaleString() + " splats" : "", meshes ? meshes + " mesh layer" + (meshes === 1 ? "" : "s") : ""];
+    hint.textContent = stats.filter(Boolean).join("  ·  ") || "All layers hidden";
+    if (solo) {
+      hint.textContent = solo.focus.firstChild!.textContent + "  /  " + hint.textContent;
+    }
+  }
+  function focus(layer?: Layer) {
+    if (!solo && layer) {
+      previous = { position: camera.position.clone(), target: controls.target.clone(), fov: camera.fov };
+    }
+    solo = layer;
+    if (layer) {
+      if (layer.select.value === "off") {
+        layer.select.value = "mesh";
+      }
+      reset();
+    } else if (previous) {
+      frame(previous.position, previous.target, previous.fov);
+      previous = undefined;
+    }
+    update();
+  }
+  function modeFor(layer: Layer, mode: Mode) {
+    if (mode === "off" && layer.id === "environment") {
+      return "mesh";
+    }
+    return mode === "splat" && !layer.splat ? "mesh" : mode;
+  }
+  function preset(mode: Mode) {
+    focus();
+    for (const layer of groups) {
+      layer.select.value = modeFor(layer, mode);
+    }
+    update();
+  }
+  const warnings: string[] = [];
+  for (const [id, mesh] of objects) {
+    const label = regions.find(r => r.id === id)?.label ?? "Room shell";
+    const line = document.createElement("div");
+    const focusButton = document.createElement("button");
+    focusButton.textContent = label;
+    const desc = document.createElement("small");
+    focusButton.append(desc);
+    const select = document.createElement("select");
+    select.setAttribute("aria-label", label + " display");
+    const layer: Layer = { id, mesh, select, focus: focusButton };
+    if (blobs[id]) {
+      try {
+        const splat = new SplatMesh({ fileBytes: decode(blobs[id]), fileType: SplatFileType.PLY, lod: false });
+        splat.applyMatrix4(matrix);
+        await splat.initialized;
+        scene.add(splat);
+        layer.splat = splat;
+      } catch (error) {
+        console.error(error);
+        warnings.push(label);
+      }
+    }
+    desc.textContent = layer.splat ? layers.counts[id].toLocaleString() + " splats" : "Mesh only";
+    for (const [value, name] of Object.entries(options)) {
+      const option = new Option(name, value);
+      option.disabled = value === "splat" && !layer.splat;
+      select.add(option);
+    }
+    groups.push(layer);
+    focusButton.onclick = () => focus(solo === layer ? undefined : layer);
+    select.onchange = update;
+    line.append(focusButton, select);
+    el("items").append(line);
+  }
+  el("status").textContent = "Capture uses trained appearance. Meshes are inferred. " +
+    layers.overlaps + " splats fell in multiple regions and were assigned by priority. Boundaries may leak." +
+    (warnings.length ? " Splat load failed for " + warnings.join(", ") : "");
+  for (const p of presets) {
+    p.onclick = () => preset(p.dataset.mode as Mode);
+  }
+  view.onchange = () => {
+    focus();
+    reset();
+  };
+  el("reset").onclick = reset;
+  window.addEventListener("keydown", event => {
+    if (event.key === "Escape") {
+      focus();
+    }
+  });
+  const resize = () => {
+    camera.aspect = stage.clientWidth / stage.clientHeight;
+    camera.updateProjectionMatrix();
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1.5));
+    renderer.setSize(stage.clientWidth, stage.clientHeight, false);
+  };
+  new ResizeObserver(resize).observe(stage);
+  resize();
+  reset();
+  preset("splat");
+  renderer.setAnimationLoop(() => {
+    controls.update();
+    renderer.render(scene, camera);
+  });
+}
+start().catch(error => {
+  hint.textContent = "Could not open scene. " + error.message;
+  console.error(error);
+});
