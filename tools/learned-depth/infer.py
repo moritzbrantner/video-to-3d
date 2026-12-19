@@ -13,7 +13,9 @@ from grids import model_size, prediction_windows, sampled_grids, write_predictio
 
 MAP = "facebook/map-anything-apache"
 DA3 = "depth-anything/DA3-BASE"
-REVISIONS = {MAP: "00f9c245bbcb60522d1ed7f9e9d88462c6e3f38a",
+DVLT = "nvidia/dvlt"
+REVISIONS = {DVLT: "c4e33d824c3f997d39bb9cbbde4e2cc4f1dd8846",
+             MAP: "00f9c245bbcb60522d1ed7f9e9d88462c6e3f38a",
              DA3: "f4a6c9b3c95e41c82048423d3493a81ec3fa810e"}
 
 
@@ -86,7 +88,31 @@ def depth_anything(snapshot):
     return predict
 
 
-def load_images(manifest, records, size):
+def deja_view(snapshot):
+    import numpy as np
+    from accelerate import Accelerator
+    from dvlt.model.dvlt.model import DVLT
+
+    accelerator = Accelerator(mixed_precision="bf16")
+    # Keep joint attention over every view. Only the high-resolution
+    # per-frame decoders are chunked to bound temporary activations.
+    network = DVLT(img_size=504, load_patch_embed_weights=False, decode_chunk_size=3)
+    network.load_pretrained(str(snapshot), strict=True)
+    network.setup_test(accelerator)
+
+    def predict(images):
+        with accelerator.autocast():
+            output = network.predict({"images": images[None].cuda()}, accelerator)
+        cameras = output["cameras"][0]
+        poses = cameras.camera_to_worlds.float().cpu().numpy()
+        intrinsics = cameras.get_intrinsics_matrices().float().cpu().numpy()
+        depths = output["depths"][0].float().cpu().numpy()
+        for pose, intrinsic, depth in zip(poses, intrinsics, depths, strict=True):
+            yield pose, intrinsic, depth, np.isfinite(depth) & (depth > 0)
+    return predict
+
+
+def load_images(manifest, records, size, *, normalize=True):
     import numpy as np
     import torch
     from PIL import Image
@@ -102,15 +128,16 @@ def load_images(manifest, records, size):
         image = Image.frombytes("RGBA", (record["width"], record["height"]), rgba).convert("RGB")
         images.append(np.asarray(image.resize(size, Image.Resampling.BICUBIC)))
     rgb = torch.tensor(np.stack(images)).float() / 255
-    rgb = (rgb - torch.tensor([.485, .456, .406])) / torch.tensor([.229, .224, .225])
-    return rgb.permute(0, 3, 1, 2)
+    if normalize:
+        rgb = (rgb - torch.tensor([.485, .456, .406])) / torch.tensor([.229, .224, .225])
+    return rgb.permute(0, 3, 1, 2).contiguous()
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("manifest", type=Path)
     parser.add_argument("output", type=Path)
-    parser.add_argument("--profile", choices=["int8", "bf16", "da3-base"], default="int8")
+    parser.add_argument("--profile", choices=["int8", "bf16", "da3-base", "dvlt"], default="int8")
     parser.add_argument("--views", type=int, default=36)
     parser.add_argument("--windowed", action="store_true", help="cover all sampled frames using a shared sparse registration")
     args = parser.parse_args()
@@ -131,7 +158,7 @@ def main():
     if budget <= 0:
         raise RuntimeError("insufficient free GPU memory for learned reconstruction")
     torch.cuda.set_per_process_memory_fraction(budget / total)
-    model = DA3 if args.profile == "da3-base" else MAP
+    model = {"da3-base": DA3, "dvlt": DVLT}.get(args.profile, MAP)
     revision = REVISIONS[model]
     try:
         snapshot = snapshot_download(model, revision=revision, local_files_only=True)
@@ -141,7 +168,12 @@ def main():
     except FileNotFoundError:
         snapshot = snapshot_download(model, revision=revision, allow_patterns=["config.json", "model.safetensors"])
     started = time.monotonic()
-    predict = depth_anything(Path(snapshot)) if model == DA3 else map_anything(snapshot, args.profile)
+    if model == DVLT:
+        predict = deja_view(snapshot)
+    elif model == DA3:
+        predict = depth_anything(Path(snapshot))
+    else:
+        predict = map_anything(snapshot, args.profile)
     torch.cuda.synchronize()
     loaded = time.monotonic()
     stride = max(2, round(max(width, height) / 120))
@@ -149,7 +181,7 @@ def main():
     elapsed = 0.
     with torch.inference_mode():
         for window in windows:
-            images = load_images(args.manifest, window, size)
+            images = load_images(args.manifest, window, size, normalize=model != DVLT)
             start = time.monotonic()
             predictions = list(predict(images))
             elapsed += time.monotonic() - start

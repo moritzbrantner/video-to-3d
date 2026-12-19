@@ -125,7 +125,8 @@ async function learnedSurface(request: Request, scratch: string) {
   if (!verifiedTriangleCount(report) || !report.preview || !report.textured_triangles) {
     throw new Error("No textured learned surface passed the cross-view checks.");
   }
-  const label = profile === "da3-base" ? "Depth Anything 3 Base" : "MapAnything " + profile.toUpperCase();
+  const label = profile === "dvlt" ? "NVIDIA DVLT"
+    : profile === "da3-base" ? "Depth Anything 3 Base" : "MapAnything " + profile.toUpperCase();
   const calibration = report.preview.anchored ? " used COLMAP cameras and landmark scale." :
     " estimated its own cameras and scale.";
   const windows = report.diagnostics.learned_windows;
