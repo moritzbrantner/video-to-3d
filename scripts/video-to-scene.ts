@@ -12,7 +12,11 @@ assert((await stat(video)).isFile(), `Expected a local video file: ${video}`);
 const stem = basename(video, extname(video));
 await mkdir(outputDirectory, { recursive: true });
 const inventory = resolve(outputDirectory, stem + ".objects.json");
-for (const extension of [".glb", ".ply"]) {
+const blender = process.env.VIDEO_TO_3D_BLENDER;
+const learnedPath = resolve(outputDirectory, stem + ".learned.glb");
+const blendPath = resolve(outputDirectory, stem + ".learned.blend");
+let savedEstimate = false;
+for (const extension of [".glb", ".ply", ".learned.glb", ...(blender ? [".learned.blend"] : [])]) {
   assert(!await Bun.file(resolve(outputDirectory, stem + extension)).exists(), "Scene already exists. Choose a fresh output directory.");
 }
 const server = await startLocalStudio(inventory);
@@ -69,10 +73,23 @@ async function convert() {
       assert(response.ok, `Unable to export object library (HTTP ${response.status})`);
       console.log("Unplaced object library: " + resolve(outputDirectory, stem + ".object-library.glb"));
     }
+    const learnedStatus = page.getByTestId("learned-status");
+    if (await learnedStatus.count()) { console.log(await learnedStatus.innerText()); }
+    const estimate = page.getByRole("button", { name: "Export AI estimate GLB", exact: true });
+    const hasEstimate = await estimate.count() > 0;
+    if (hasEstimate && !savedEstimate) {
+      const [download] = await Promise.all([page.waitForEvent("download"), estimate.click()]);
+      const path = await download.path();
+      assert(path, "Learned surface download failed");
+      await copyFile(path, learnedPath, constants.COPYFILE_EXCL);
+      savedEstimate = true;
+      console.log("Separate AI estimate: " + learnedPath);
+    }
     const points = page.getByRole("button", { name: "Export point cloud (PLY)" });
     const hasSurface = await surface.count() > 0 && await surface.isEnabled();
     const button = hasSurface ? surface : points;
     if (!await button.count() || !await button.isEnabled()) {
+      if (savedEstimate) { console.log("Only learned scene geometry was available."); return; }
       if (modelCount > 0) {
         console.log("Individual object meshes are available. Scene geometry could not be exported.");
         return;
@@ -121,6 +138,13 @@ try {
     }
     console.warn("The browser closed during conversion. Reopening the video and reusing matching local detections.");
     await convert();
+  }
+  if (blender && savedEstimate) {
+    const child = Bun.spawn([blender, "--background", "--factory-startup", "--python-exit-code", "1",
+      "--python", resolve("tools/blender/open_surface.py"), "--", learnedPath, blendPath],
+      { stdout: "inherit", stderr: "inherit" });
+    assert(await child.exited === 0 && await Bun.file(blendPath).exists(), "Blender could not pack the AI estimate.");
+    console.log("Editable AI estimate with source cameras: " + blendPath);
   }
 } catch (error) {
   console.error(error instanceof Error ? error.message : String(error));
