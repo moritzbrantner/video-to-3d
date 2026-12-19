@@ -31,6 +31,7 @@ export async function reconstructStudioFrames(
   let result: ReconstructionResult;
   let registration: string | null;
   let incrementalViews: number | undefined;
+  let removedViews = 0;
   try {
     const response = await post("/local/register-cameras", sampledFramesForm(frames));
     registration = response.headers.get("X-Video-To-3D-Registration");
@@ -39,6 +40,12 @@ export async function reconstructStudioFrames(
     if (!result.sparse_camera_provider) { throw new Error("Missing validated sparse camera provenance"); }
     if (evidence && typeof evidence === "object" && "registration_diagnostics" in evidence) {
       const diagnostics = evidence.registration_diagnostics;
+      if (diagnostics && typeof diagnostics === "object" && "removed_unsupported_frames" in diagnostics) {
+        const removed = diagnostics.removed_unsupported_frames;
+        if (typeof removed === "number" && Number.isSafeInteger(removed) && removed > 0) {
+          removedViews = removed;
+        }
+      }
       if (diagnostics && typeof diagnostics === "object" &&
           "mapper" in diagnostics && diagnostics.mapper === "global" &&
           "incremental_registered_frames" in diagnostics) {
@@ -55,9 +62,12 @@ export async function reconstructStudioFrames(
     return { result: await reconstructFrames(frames), nativeSurface: null };
   }
   const acceptedViews = result.accepted_camera_evidence.length;
-  const status = incrementalViews === undefined
+  let status = incrementalViews === undefined
     ? `Local COLMAP registered ${acceptedViews} of ${frames.length} cameras.`
     : `Global COLMAP registration increased coverage from ${incrementalViews} to ${acceptedViews} of ${frames.length} cameras.`;
+  if (removedViews) {
+    status += ` Excluded ${removedViews} cameras with too few unambiguous landmarks.`;
+  }
   if (registration) {
     onRegistered(result);
     try {
@@ -68,8 +78,10 @@ export async function reconstructStudioFrames(
       if (!Number.isSafeInteger(denseTriangles) || denseTriangles <= 0) {
         throw new Error("COLMAP did not report a validated dense surface.");
       }
-      if (denseTriangles < result.mesh_triangles.length) {
-        throw new Error(`COLMAP recovered ${denseTriangles} triangles. Rust recovered ${result.mesh_triangles.length} triangles from the same registered cameras.`);
+      // Deduplication can remove most overlapping faces without reducing scene coverage.
+      const verified = Number(response.headers.get("X-Video-To-3D-Dense-Verified-Triangles") ?? denseTriangles);
+      if (!Number.isSafeInteger(verified) || verified < result.mesh_triangles.length) {
+        throw new Error(`COLMAP verified ${verified} triangles before merging views. Rust recovered ${result.mesh_triangles.length} triangles from the same registered cameras.`);
       }
       const nativeSurface = await response.blob();
       const report = response.headers.get("X-Video-To-3D-Dense-Report");

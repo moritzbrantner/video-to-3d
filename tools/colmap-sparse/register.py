@@ -13,9 +13,8 @@ import pycolmap
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from colmap_golden import solve
-from tracks import choose_exportable_seed
 from revisits import revisit_pairs
-from global_recovery import recover_globally
+from global_recovery import recover_globally, supported_component
 
 
 def register(manifest, work):
@@ -52,14 +51,15 @@ def register(manifest, work):
     )
     if not maps:
         raise ValueError("COLMAP did not register three overlapping views")
-    model_id, model = max(maps.items(), key=lambda item: (item[1].num_reg_images(), item[1].num_points3D()))
-    if model.num_reg_images() < 3:
-        raise ValueError("COLMAP did not register three overlapping views")
-    registered = sorted((model.images[key] for key in model.reg_image_ids()), key=lambda i: i.name)
-    camera = model.cameras[registered[0].camera_id]
-    first, second, unambiguous_ids = choose_exportable_seed(
-        model, registered, check_global_parallax=diagnostics.get("mapper") == "global"
+    model_id, model, removed, registered, seed = supported_component(
+        maps, global_mapper=diagnostics.get("mapper") == "global"
     )
+    if removed:
+        # PatchMatch must use exactly the same camera set as the Rust evidence handoff.
+        model.write(work / "sparse" / str(model_id))
+        diagnostics["removed_unsupported_frames"] = removed
+    camera = model.cameras[registered[0].camera_id]
+    first, second, unambiguous_ids = seed
     ordered = [first, second] + [i for i in registered if i.image_id not in (first.image_id, second.image_id)]
     origin = first.projection_center()
     basis = first.cam_from_world().rotation.matrix()
@@ -79,7 +79,7 @@ def register(manifest, work):
         landmarks.append(dict(xyz=(basis @ (point.xyz-origin)/scale).tolist(), rgb=point.color.tolist(), observations=observations))
     (work / "selected-model.txt").write_text(f"sparse/{model_id}\n", encoding="utf-8")
     print(
-        f"COLMAP registered {len(cameras)}/{len(frames)} frames in the largest of {len(maps)} "
+        f"COLMAP registered {len(cameras)}/{len(frames)} frames in the best supported of {len(maps)} "
         f"model(s), with {len(landmarks)} unambiguous tracks and "
         f"{model.compute_mean_reprojection_error():.2f}px mean model reprojection error.",
         file=sys.stderr,
