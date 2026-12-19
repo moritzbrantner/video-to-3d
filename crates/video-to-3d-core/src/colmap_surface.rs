@@ -2,7 +2,7 @@
 //! reference grids to the shared topology, provenance, material and GLB exporters.
 use crate::multi_view::RegisteredCamera;
 use crate::registered_sparse::RegisteredSparseInput;
-use crate::surface_materials::{bake_surface_materials, ReferenceImage};
+use crate::surface_materials::{bake_surface_materials_with_seams, ReferenceImage, SeamProjection};
 use crate::textured_glb::{encode_textured_glb_with_camera_provider, CameraProviderMetadata};
 use crate::*;
 use nalgebra::Vector3;
@@ -25,6 +25,18 @@ struct Grid {
     frame: usize,
     sources: Vec<usize>,
     depth: Vec<f32>,
+    // Unfiltered hypotheses from the first stereo pass. Never override geometric depth.
+    photometric: Option<Vec<f32>>,
+}
+
+impl Grid {
+    fn sample(&self, index: usize) -> f32 {
+        if self.depth[index] > 0. {
+            self.depth[index]
+        } else {
+            self.photometric.as_ref().map_or(0., |p| p[index])
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -47,6 +59,7 @@ pub struct SurfaceDiagnostics {
     pub verification: VerificationFunnel,
     pub meshing: MeshingFunnel,
     pub topology: SurfaceTopology,
+    pub fusion: FusionDiagnostics,
     /// The verification check that rejected the most reference samples.
     pub dominant_rejection: Option<&'static str>,
 }
@@ -108,8 +121,18 @@ pub struct MeshingFunnel {
     pub exported_triangles: usize,
 }
 
-/// Connectivity of the exported surface. Separate reference views do not share vertices, so
-/// each meshed reference view is at least one island even where two views observed the same wall.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct FusionDiagnostics {
+    pub recovered_samples: usize,
+    pub rejected_single_source: usize,
+    pub input_triangles: usize,
+    pub fused_pairs: usize,
+    pub removed_duplicate_triangles: usize,
+    pub remaining_overlap_triangles: usize,
+    pub stitched_seam_triangles: usize,
+}
+
+/// Connectivity before the GLB encoder splits vertices at material and object boundaries.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct SurfaceTopology {
     pub islands: usize,
@@ -190,13 +213,14 @@ fn verify_patch(
     let source_center = source.camera.camera_center();
     let ref_center = reference.camera.camera_center();
     let min_parallax_cos = 0.5_f64.to_radians().cos();
-    for (i, &z) in reference.grid.depth.iter().enumerate() {
+    for i in 0..reference.grid.depth.len() {
         let x = (i % cols) * stride;
         let y = (i / cols) * stride;
         if !x.is_multiple_of(reference_stride) || !y.is_multiple_of(reference_stride) {
             continue;
         }
         funnel.reference_samples += 1;
+        let z = reference.grid.sample(i);
         if z <= 0. {
             funnel.missing_reference_depth += 1;
             continue;
@@ -231,7 +255,7 @@ fn verify_patch(
             funnel.outside_source += 1;
             continue;
         }
-        let other = f64::from(source.grid.depth[row * cols + col]);
+        let other = f64::from(source.grid.sample(row * cols + col));
         // Require an independent measurement in the source map. A foreground/background
         // transition, an unobserved pixel, or an inconsistent depth cannot create topology.
         if other <= 0. {
@@ -352,6 +376,10 @@ pub fn export(
             .ok_or("unregistered geometric depth map")?;
         if grid.depth.len() != length
             || grid.depth.iter().any(|z| !z.is_finite() || *z < 0.)
+            || grid
+                .photometric
+                .as_ref()
+                .is_some_and(|p| p.len() != length || p.iter().any(|z| !z.is_finite() || *z < 0.))
             || grid.sources.len() > 4
             || grid.sources.contains(&grid.frame)
             || views
@@ -399,7 +427,23 @@ pub fn export(
             candidates.push((source, patch));
         }
         let previous_len = triangles.len();
-        let union = verified_union(candidates);
+        let mut union = verified_union(candidates);
+        // Where geometric filtering left a hole, require independent agreement in two
+        // other views. Repeating a camera id does not add a vote.
+        let cols = (width as usize).div_ceil(grids.stride);
+        union.retain(|sample| {
+            let i = (sample.site.y as usize / grids.stride) * cols
+                + sample.site.x as usize / grids.stride;
+            if reference.grid.depth[i] > 0. {
+                return true;
+            }
+            if sample.sources.len() < 2 {
+                diagnostics.fusion.rejected_single_source += 1;
+                return false;
+            }
+            diagnostics.fusion.recovered_samples += 1;
+            true
+        });
         diagnostics.meshing.multiply_verified_samples += union
             .iter()
             .filter(|sample| sample.sources.len() > 1)
@@ -467,8 +511,7 @@ pub fn export(
         return Err("COLMAP stereo produced no cross-view verified surface triangles".into());
     }
     diagnostics.meshing.meshed_reference_views = references.len();
-    diagnostics.meshing.exported_triangles = triangles.len();
-    diagnostics.topology = surface_topology(points.len(), &triangles);
+    diagnostics.fusion.input_triangles = triangles.len();
     diagnostics.dominant_rejection = diagnostics.verification.dominant_rejection();
     let evidence_cameras = cameras
         .iter()
@@ -497,7 +540,38 @@ pub fn export(
         &points,
         &triangles,
     )?;
-    let bake = bake_surface_materials(&evidence, &sites, &references)?;
+    let groups = crate::surface_fusion::PatchGroups::from_evidence(&evidence, &mut control)?;
+    let ReconstructionEvidenceView {
+        provider,
+        scale,
+        cameras: evidence_cameras,
+        regions,
+        ..
+    } = evidence;
+    let merge = groups.merge_grid_patches(&mut points, &mut triangles, &mut control)?;
+    diagnostics.fusion.fused_pairs = merge.fused_pairs;
+    diagnostics.fusion.removed_duplicate_triangles = merge.removed_duplicate_triangles;
+    diagnostics.fusion.remaining_overlap_triangles = merge.remaining_overlap_triangles;
+    diagnostics.fusion.stitched_seam_triangles = merge.stitched_seam_triangles;
+    diagnostics.meshing.exported_triangles = triangles.len();
+    diagnostics.topology = surface_topology(points.len(), &triangles);
+    let evidence = ReconstructionEvidenceView::new(
+        provider,
+        scale,
+        evidence_cameras,
+        regions,
+        &points,
+        &triangles,
+    )?
+    .with_triangle_sources(&merge.triangle_sources)?;
+    let bake = bake_surface_materials_with_seams(
+        &evidence,
+        &sites,
+        &references,
+        Some(SeamProjection {
+            focal_pixels: focal as f32,
+        }),
+    )?;
     let partition = inventory
         .map(|(inventory, hash)| {
             crate::object_surface::partition_object_surfaces(
@@ -656,11 +730,14 @@ mod tests {
             frame: 0,
             sources: vec![1],
             depth: vec![5.; 24],
+            photometric: None,
         };
         let wrong = Grid {
             frame: 1,
             sources: vec![0],
             depth: vec![8.; 24],
+            // A matching hypothesis cannot overrule contradictory geometric measurements.
+            photometric: Some(vec![5.; 24]),
         };
         let reference = View {
             camera: &first,

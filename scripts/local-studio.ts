@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { link, mkdir, mkdtemp, rename, rm, writeFile } from "node:fs/promises";
 import { rmSync } from "node:fs";
 import type { ModelCandidate, ObjectModels } from "../apps/web/src/localObjects";
-import { denseDiagnosticSummary } from "./dense-report";
+import { denseDiagnosticSummary, verifiedTriangleCount } from "./dense-report";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve, sep } from "node:path";
 
@@ -268,7 +268,9 @@ export async function startLocalStudio(savedInventory?: string) {
           }
           const report = JSON.parse(document);
           const headers = new Headers({ "Content-Type": "model/gltf-binary" });
-          if (Number.isSafeInteger(report.triangles) && report.triangles > 0) {
+          const verified = verifiedTriangleCount(report);
+          if (verified !== null) {
+            headers.set("X-Video-To-3D-Dense-Verified-Triangles", String(verified));
             headers.set("X-Video-To-3D-Dense-Triangles", String(report.triangles));
           }
           if (Number.isSafeInteger(report.textured_triangles) && Number.isSafeInteger(report.object_surfaces)) {

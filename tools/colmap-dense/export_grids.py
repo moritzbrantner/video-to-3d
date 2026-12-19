@@ -11,6 +11,17 @@ import numpy as np
 import pycolmap
 
 
+def sample_depth(path, u, v, scale):
+    depth = pycolmap.DepthMap()
+    depth.read(path)
+    raw = depth.to_array()
+    ok = (u >= 0) & (v >= 0) & (u < raw.shape[1]) & (v < raw.shape[0])
+    z = np.zeros(len(u), dtype="f4")
+    z[ok] = raw[v[ok], u[ok]] / scale
+    z[~np.isfinite(z) | (z <= 0)] = 0
+    return z.astype(float).round(6).tolist()
+
+
 def export_grids(registered, sparse, workspace, output):
     registration = json.loads(registered.read_text())
     model = pycolmap.Reconstruction(sparse)
@@ -47,15 +58,15 @@ def export_grids(registered, sparse, workspace, output):
         plane = source.cam_from_img(grid)
         xy = np.floor(target.img_from_cam(np.column_stack((plane, np.ones(len(grid)))))).astype(int)
         u, v = xy.T
-        depth = pycolmap.DepthMap()
-        depth.read(workspace / "stereo/depth_maps" / (im.name + ".geometric.bin"))
-        raw = depth.to_array()
-        ok = (u >= 0) & (v >= 0) & (u < raw.shape[1]) & (v < raw.shape[0])
-        z = np.zeros(len(grid), dtype='f4')
-        z[ok] = raw[v[ok], u[ok]] / scale
-        z[~np.isfinite(z) | (z <= 0)] = 0
+        directory = workspace / "stereo/depth_maps"
+        geometric = directory / (im.name + ".geometric.bin")
+        photometric = directory / (im.name + ".photometric.bin")
         others = sorted((k for k in tracks if k != n and images[k].name in measured), key=lambda k: (-len(tracks[n] & tracks[k]), k))
-        maps.append(dict(frame=n, sources=[k for k in others[:4] if len(tracks[n] & tracks[k]) >= 8], depth=z.astype(float).round(6).tolist()))
+        item = dict(frame=n, sources=[k for k in others[:4] if len(tracks[n] & tracks[k]) >= 8],
+                    depth=sample_depth(geometric, u, v, scale))
+        if photometric.is_file():
+            item["photometric"] = sample_depth(photometric, u, v, scale)
+        maps.append(item)
     with output.open("w") as f:
         json.dump(dict(version=1, stride=stride, reference_stride=reference_stride, maps=maps), f, separators=(",", ":"), allow_nan=False)
 

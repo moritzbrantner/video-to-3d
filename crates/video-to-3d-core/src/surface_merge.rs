@@ -252,7 +252,7 @@ pub(super) fn merge_fused_patches(
     )
 }
 
-#[cfg(test)]
+#[cfg(any(test, not(target_arch = "wasm32")))]
 pub(super) fn merge_fused_patches_with_control(
     points: &[Point3],
     triangles: &mut Vec<MeshTriangle>,

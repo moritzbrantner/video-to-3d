@@ -509,6 +509,62 @@ mod tests {
     }
 
     #[test]
+    fn overlapping_stereo_views_export_one_connected_textured_plane() {
+        let (request, input) = fixture();
+        let maps: Vec<_> = (0..3)
+            .map(|frame| {
+                serde_json::json!({
+                    "frame":frame, "sources":[(frame+1)%3, (frame+2)%3],
+                    "depth":vec![5.0;30*23]
+                })
+            })
+            .collect();
+        let grids = serde_json::from_value(serde_json::json!({
+            "version":1,"stride":4,"maps":maps
+        }))
+        .unwrap();
+        let (_, report) = crate::colmap_surface::export(&request, input, grids, None).unwrap();
+        assert_eq!(report.diagnostics.topology.islands, 1);
+        assert!(report.diagnostics.fusion.fused_pairs > 0);
+        assert!(report.diagnostics.fusion.removed_duplicate_triangles > 0);
+        assert_eq!(report.diagnostics.fusion.recovered_samples, 0);
+        assert!(report.textured_triangles > 0);
+        assert_eq!(
+            report.diagnostics.topology.largest_island_triangles,
+            report.triangles
+        );
+    }
+
+    #[test]
+    fn photometric_depth_needs_two_distinct_corroborating_sources() {
+        let run = |sources: &[usize], other_depth: f32, length: usize| {
+            let (request, input) = fixture();
+            let maps: Vec<_> = (0..3)
+                .map(|frame| {
+                    serde_json::json!({
+                        "frame":frame, "sources":if frame==0 {sources} else {&[]},
+                        "depth":vec![0.0;30*23],
+                        "photometric":vec![if frame==2 {other_depth} else {5.};length]
+                    })
+                })
+                .collect();
+            let grids = serde_json::from_value(serde_json::json!({
+                "version":1,"stride":4,"maps":maps
+            }))
+            .unwrap();
+            crate::colmap_surface::export(&request, input, grids, None)
+        };
+        let (_, report) = run(&[1, 2], 5., 30 * 23).unwrap();
+        assert!(report.diagnostics.fusion.recovered_samples > 0);
+        assert!(report.diagnostics.fusion.rejected_single_source > 0);
+        assert!(run(&[1], 5., 30 * 23).is_err());
+        assert!(run(&[1, 1], 5., 30 * 23).is_err());
+        assert!(run(&[1, 2], 8., 30 * 23).is_err());
+        assert!(run(&[1, 2], 5., 30 * 23 - 1).is_err());
+        assert!(run(&[1, 2], -1., 30 * 23).is_err());
+    }
+
+    #[test]
     fn checked_tracks_drive_the_shared_camera_dense_and_mesh_contract() {
         let (request, input) = fixture();
         let result = reconstruct_browser_with_registered_geometry(&request, input).unwrap();
