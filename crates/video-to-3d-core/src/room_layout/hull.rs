@@ -2,9 +2,12 @@
 //! placement validation and held-out silhouette test in the registered gauge.
 use super::*;
 mod atlas;
+mod axial;
 mod contour;
 mod occlusion;
 mod planar;
+pub(super) use atlas::tile_uv;
+pub(super) use planar::Solid;
 #[cfg(test)]
 mod tests;
 use crate::{
@@ -30,6 +33,7 @@ pub(super) struct Surface {
     pub colors: Vec<[u8; 3]>,
     pub atlas: Option<Value>,
     pub plane: Option<Plane>,
+    pub axial: bool,
     pub origin: crate::EvidenceOrigin,
 }
 
@@ -107,6 +111,32 @@ pub(super) fn floor_contact(fit: &Fit, plane: &Plane, floor: f64, tops: &[Fit]) 
     })
 }
 
+// Half-open outer row bounds of a validated foreground mask. A tangent
+// can only touch the first or the last foreground pixel on a scanline.
+fn outer_rows(mask: &SemanticMask) -> Vec<(u32, u32, u32)> {
+    let width = u64::from(mask.width);
+    let mut rows: Vec<(u32, u32, u32)> = vec![];
+    let mut offset = 0;
+    for (i, &count) in mask.counts.iter().enumerate() {
+        let end = offset + count;
+        if i % 2 == 1 {
+            while offset < end {
+                let row = offset / width;
+                let next = end.min((row + 1) * width);
+                let right = (next - row * width) as u32;
+                if let Some(last) = rows.last_mut().filter(|r| r.0 == row as u32) {
+                    last.2 = right;
+                } else {
+                    rows.push((row as u32, (offset % width) as u32, right));
+                }
+                offset = next;
+            }
+        }
+        offset = end;
+    }
+    rows
+}
+
 pub(super) fn carve(
     views: &[View],
     observations: &BTreeMap<usize, &SemanticObservation>,
@@ -115,16 +145,7 @@ pub(super) fn carve(
     request: &ReconstructionRequest,
     constraints: Constraints<'_>,
 ) -> Result<(Fit, Surface), String> {
-    let cameras: Vec<_> = views
-        .iter()
-        .map(|v| FrameCamera {
-            frame_index: v.frame,
-            rotation: std::array::from_fn(|i| v.rotation[(i / 3, i % 3)]),
-            translation: (-v.rotation * v.eye).into(),
-            principal_point: v.size.map(|x| x * 0.5),
-            focal_pixels: v.f,
-        })
-        .collect();
+    let cameras: Vec<_> = views.iter().map(View::camera).collect();
     let masks: Vec<_> = cameras
         .iter()
         .map(|cam| {
@@ -186,6 +207,7 @@ pub(super) fn carve(
             atlas::paint(&candidate.mesh.vertices, views, &cameras, &masks, request).ok()?;
         Some((candidate, atlas))
     });
+    let mut axial = false;
     let (mesh, score, plane, atlas) = if let Some((candidate, atlas)) = textured {
         result.holdout_frame = Some(views[views.len() / 2].frame);
         result.holdout_mask_iou = Some(candidate.check);
@@ -195,6 +217,24 @@ pub(super) fn carve(
             Some(candidate.plane),
             Some(atlas),
         )
+    } else if let Some((mesh, score, check)) = constraints
+        .contact
+        .is_none()
+        .then(|| {
+            axial::fit(
+                views,
+                &masks,
+                &checked,
+                points,
+                baseline.map_or(0., |(_, q)| q),
+            )
+        })
+        .flatten()
+    {
+        axial = true;
+        result.holdout_frame = Some(views[views.len() / 2].frame);
+        result.holdout_mask_iou = Some(check);
+        (mesh, score, None, None)
     } else {
         attempt?;
         let original_score = baseline.map_or(0., |(_, q)| q);
@@ -255,6 +295,7 @@ pub(super) fn carve(
             faces,
             colors,
             plane,
+            axial,
             atlas,
             origin,
             check,

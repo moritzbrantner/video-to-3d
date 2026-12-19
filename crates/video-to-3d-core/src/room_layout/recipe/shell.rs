@@ -6,6 +6,7 @@ fn part(id: &str, kind: &str, pos: V, angle: i32, params: Value) -> Value {
 }
 
 pub(super) struct WallEvidence<'a> {
+    pub profiles: &'a [(f64, f64)],
     pub backs: &'a [(V, f64, bool)],
     pub landmarks: &'a [[f64; 3]],
     pub scale: f64,
@@ -54,12 +55,24 @@ impl WallEvidence<'_> {
     }
 }
 
+// Only infer a shared upper support when two separate suspended
+// profiles end within a few pixels of the top of the scene.
+fn ceiling(profiles: &[(f64, f64)], top: f64) -> Option<f64> {
+    let mut ends = profiles.iter().filter_map(|&(base, end)| {
+        (base > 0.25 * top && (end - top).abs() <= 0.002 * top).then_some(end)
+    });
+    let first = ends.next()?;
+    let second = ends.next()?;
+    Some(ends.fold(first.min(second), f64::min))
+}
+
 pub(super) fn build(
     accepted: &[Candidate],
     mut windows: Vec<Candidate>,
     objects: &mut Vec<Value>,
     diagnostics: &mut Vec<Value>,
     wall_evidence: Option<WallEvidence<'_>>,
+    projection: Option<wall_patch::Projection<'_>>,
 ) -> Result<(Value, Value), String> {
     let grounded = wall_evidence.is_some();
     let mut lo = V::repeat(f64::INFINITY);
@@ -76,10 +89,13 @@ pub(super) fn build(
     let padding = if small { 0.35 } else { 0.6 };
     let mut min = lo - V::new(padding, padding, 0.);
     let mut max = hi + V::new(padding, padding, 0.);
+    let aligned = wall_evidence
+        .as_ref()
+        .and_then(|e| ceiling(e.profiles, hi.z));
     let height = if small {
         1.5
     } else if grounded {
-        hi.z * 1.08
+        aligned.unwrap_or(hi.z * 1.08)
     } else {
         hi.z.max(2.6)
     };
@@ -188,6 +204,12 @@ pub(super) fn build(
         let mut params = json!({"width":width,"height":height});
         if grounded {
             params["trim_scale"] = json!(height / 2.6);
+            if let Some(patch) = projection
+                .as_ref()
+                .and_then(|projection| projection.paint(origin, angle, width, height))
+            {
+                params["patch"] = patch;
+            }
         }
         if let Some(window) = openings.get(&angle) {
             let span = window.dims.x;
@@ -256,13 +278,17 @@ pub(super) fn build(
         }
     }
     if !small {
-        objects.push(part(
+        let mut slab = part(
             "ceiling",
             "slab",
             mid + V::z() * (height + 0.03),
             0,
             json!({"size":[size.x,size.y,0.06],"finish":"ceiling"}),
-        ));
+        );
+        if aligned.is_some() {
+            slab["aligned_tops"] = json!(true);
+        }
+        objects.push(slab);
     }
     let target = mid + V::z() * (if small || grounded { hi.z * 0.45 } else { 1.14 });
     let view = |id: &str, eye: V| json!({"id":id,"camera":{"position":eye.as_slice(),"target":target.as_slice(),"width":1440,"height":960,"lens":if small{26}else{21}}});
@@ -315,6 +341,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn ceiling_requires_repeated_elevated_endpoints() {
+        assert_eq!(ceiling(&[(0.6, 1.), (0.5, 0.999)], 1.), Some(0.999));
+        assert_eq!(ceiling(&[(0.6, 1.), (0., 1.)], 1.), None);
+        assert_eq!(ceiling(&[(0.6, 1.), (0.5, 0.98)], 1.), None);
+    }
+
+    #[test]
     fn side_boundary_needs_an_aligned_back_and_distributed_support() {
         for scale in [0.1, 5.] {
             let backs = [(V::x(), 2., false), (V::x(), 1.99, false)];
@@ -332,6 +365,7 @@ mod tests {
             let supports = |rise, count| {
                 WallEvidence {
                     backs: &backs[..count],
+                    profiles: &[],
                     landmarks: &points(rise),
                     scale,
                     floor: 2.,

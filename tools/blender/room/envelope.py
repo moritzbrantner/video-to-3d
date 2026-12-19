@@ -21,7 +21,7 @@ def floor(w, width, length, plank=.092):
         x += span
 
 
-def wall(w, width, height, opening=None, trim_scale=1.):
+def wall(w, width, height, opening=None, trim_scale=1., patch=None):
     b = w.box
 
     def section(x, z, length, rise):
@@ -32,6 +32,14 @@ def wall(w, width, height, opening=None, trim_scale=1.):
                 b('Skirting', (x, -.009*s, .052*s), (length, .019*s, .104*s), 'white')
                 b('Cap', (x, -.009*s, .104*s), (length, .02*s, .014*s), 'white', .004*s)
 
+    if patch:
+        from sampled import sampled
+        face = sampled(w, patch['vertices'], patch['faces'], patch['colors'], atlas=patch['atlas'])
+        face.name = 'Exposed wall surface'
+        face['geometry_origin'] = patch['origin']
+        face['component'] = 'wall_patch'
+        face['held_frame'] = patch['held_frame']
+        face['visible_fraction'] = patch['covered'] / patch['total']
     if not opening:
         section(0, 0, width, height)
         return

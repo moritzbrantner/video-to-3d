@@ -23,6 +23,16 @@ pub(super) struct Fit {
 }
 
 impl View {
+    pub fn camera(&self) -> crate::object_identity::FrameCamera {
+        crate::object_identity::FrameCamera {
+            frame_index: self.frame,
+            rotation: std::array::from_fn(|i| self.rotation[(i / 3, i % 3)]),
+            translation: (-self.rotation * self.eye).into(),
+            principal_point: self.size.map(|x| x * 0.5),
+            focal_pixels: self.f,
+        }
+    }
+
     fn constraints(&self) -> Vec<V> {
         let mut planes = vec![];
         for (i, p) in self.bounds.iter().enumerate() {

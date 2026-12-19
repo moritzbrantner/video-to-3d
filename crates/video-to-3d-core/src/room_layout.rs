@@ -324,6 +324,7 @@ pub fn infer_with_catalog(
         }
     }
     let scene = recipe::Scene {
+        regions: &regions,
         landmarks: landmarks.as_deref().unwrap_or_default(),
         grounded,
         axes,

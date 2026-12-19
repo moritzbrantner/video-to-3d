@@ -5,7 +5,7 @@ use super::*;
 use crate::placement_validation::PlacedMesh;
 
 #[derive(Clone, Copy, Debug)]
-pub(super) struct Solid {
+pub(in crate::room_layout) struct Solid {
     pub center: V,
     pub size: V,
     pub axis: usize,
@@ -20,7 +20,7 @@ impl Solid {
         Self::box_vertices(self.center, self.size)
     }
 
-    pub(super) fn box_vertices(center: V, size: V) -> Vec<[f64; 3]> {
+    pub(in crate::room_layout) fn box_vertices(center: V, size: V) -> Vec<[f64; 3]> {
         (0..8)
             .map(|i| {
                 (center + V::from_fn(|k, _| size[k] * if i & (1 << k) == 0 { -0.5 } else { 0.5 }))

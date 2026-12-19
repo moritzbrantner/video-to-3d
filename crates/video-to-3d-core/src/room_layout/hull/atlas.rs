@@ -51,6 +51,17 @@ impl Source<'_> {
     }
 }
 
+pub(in crate::room_layout) fn tile_uv(tile: usize, size: usize, border: usize) -> [[f64; 2]; 6] {
+    let (x0, y0) = (tile % 3 * size, tile / 3 * size);
+    let side = (size - 2 * border) as f64;
+    [(0., 0.), (1., 0.), (1., 1.), (0., 0.), (1., 1.), (0., 1.)].map(|(x, y)| {
+        [
+            ((x0 + border) as f64 + x * side) / (3 * size) as f64,
+            1. - ((y0 + border) as f64 + y * side) / (2 * size) as f64,
+        ]
+    })
+}
+
 pub(super) fn paint(
     vertices: &[[f64; 3]],
     views: &[View],
@@ -82,12 +93,7 @@ pub(super) fn paint(
         );
         let (x0, y0) = (tile % 3 * TILE, tile / 3 * TILE);
         let side = (TILE - 2 * BORDER) as f64;
-        for (x, y) in [(0., 0.), (1., 0.), (1., 1.), (0., 0.), (1., 1.), (0., 1.)] {
-            uv.push([
-                ((x0 + BORDER) as f64 + x * side) / WIDTH as f64,
-                1. - ((y0 + BORDER) as f64 + y * side) / HEIGHT as f64,
-            ]);
-        }
+        uv.extend(tile_uv(tile, TILE, BORDER));
         let mut ranked: Vec<_> = sources
             .iter()
             .map(|s| (s.quality(a, u, v), s))

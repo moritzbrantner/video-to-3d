@@ -5,25 +5,10 @@ use nalgebra::{SMatrix, SVector};
 type Row = SVector<f64, 6>;
 
 fn constraints(view: &View, mask: &SemanticMask, rows: &mut Vec<(Row, f64)>) {
-    // A linear support function reaches its maximum at one of the
-    // endpoints of a foreground run. Split runs crossing a row boundary.
-    let width = u64::from(mask.width);
-    let mut endpoints = vec![];
-    let mut offset = 0;
-    for (i, &count) in mask.counts.iter().enumerate() {
-        let end = offset + count;
-        if i % 2 == 1 {
-            while offset < end {
-                let row = offset / width;
-                let next = end.min((row + 1) * width);
-                for x in [offset % width, (next - 1) % width] {
-                    endpoints.push([x as f64 + 0.5, row as f64 + 0.5]);
-                }
-                offset = next;
-            }
-        }
-        offset = end;
-    }
+    let endpoints: Vec<_> = outer_rows(mask)
+        .into_iter()
+        .flat_map(|(row, l, r)| [l, r - 1].map(|x| [x as f64 + 0.5, row as f64 + 0.5]))
+        .collect();
     for i in 0..32 {
         let (y, x) = (std::f64::consts::TAU * f64::from(i) / 32.).sin_cos();
         let dot = |[u, v]: [f64; 2]| (u - view.size[0] * 0.5) * x + (v - view.size[1] * 0.5) * y;
