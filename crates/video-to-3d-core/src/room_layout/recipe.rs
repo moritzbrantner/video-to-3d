@@ -2,10 +2,16 @@ use super::*;
 use crate::multi_view::RegisteredCamera;
 use catalog::{depth, right, Candidate};
 
+mod backing;
 mod paint;
+mod recess;
 mod shell;
+mod wall_patch;
 
 pub(super) struct Scene<'a> {
+    pub regions: &'a [crate::SurfaceEvidenceRegion],
+    pub landmarks: &'a [[f64; 3]],
+    pub grounded: bool,
     pub axes: M,
     pub basis: &'a Basis,
     pub cameras: &'a [RegisteredCamera],
@@ -48,6 +54,9 @@ fn support_height(tracks: &[Track], scale: f64) -> f64 {
 fn diagnostic(t: &Track, reason: &str, candidate: Option<&Candidate>) -> Value {
     let mut value = json!({"track":t.id,"label":t.label,"reason":reason,"held_frame":t.held.frame,
         "fit_frames":t.views.iter().map(|v|v.frame).collect::<Vec<_>>()});
+    if !t.partial_frames.is_empty() {
+        value["partial_frames"] = json!(t.partial_frames);
+    }
     if let Some(c) = candidate {
         value["fit_iou"] = json!(c.score);
         value["held_iou"] = json!(c.held);
@@ -82,6 +91,9 @@ pub(super) fn assemble(
     scene: Scene,
 ) -> Result<Value, String> {
     let Scene {
+        regions,
+        landmarks,
+        grounded,
         axes,
         basis,
         cameras,
@@ -124,7 +136,12 @@ pub(super) fn assemble(
         (format!("Relative units. The longest dimension of {} is one unit. Room boundaries are inferred.",anchor.id),floor)
     };
     if !surfaces.is_empty() {
-        assumption.push_str(" Silhouette meshes approximate the volume shared by the masks. Hidden surfaces and colors are inferred.");
+        assumption.push_str(" Mask-derived shapes use fitted planes, rotational profiles or carved volumes. Hidden depth and unseen colors are inferred.");
+    }
+    if grounded {
+        assumption.push_str(
+            " A low plane of registered points and several object bases constrain the floor.",
+        );
     }
     let offset = V::z() * floor;
     for t in &mut tracks {
@@ -216,21 +233,111 @@ pub(super) fn assemble(
         &catalog.infill,
     );
     let mut objects = vec![];
+    let evidence = backing::Evidence {
+        landmarks,
+        regions,
+        scale,
+        floor,
+        request,
+    };
+    let cuts = if grounded {
+        recess::infer(&accepted, &surfaces, &evidence, inventory)
+    } else {
+        Default::default()
+    };
+    if !cuts.is_empty() {
+        assumption.push_str(
+            " Recesses use visible depth only. Hidden bottoms and rim thickness are inferred.",
+        );
+    }
+    let mut completion = if grounded {
+        backing::infer(&accepted, &surfaces, &evidence, inventory)
+    } else {
+        Default::default()
+    };
+    if !completion.additions.is_empty() {
+        assumption.push_str(" Inferred backing pieces move with the fitted fronts. Silhouette scores include the backing. The separate front score excludes it.");
+    }
+    let mut backs = vec![];
+    let mut profiles = vec![];
     for a in &accepted {
         diagnostics.retain(|d| d["track"] != a.track.id);
         let mut row = diagnostic(a.track, "proposed", Some(a));
         if let Some(support) = supports.get(a.track.id) {
             row["support"] = support.clone();
         }
+        if let Some(plane) = surfaces.get(a.track.id).and_then(|s| s.plane.as_ref()) {
+            row["plane"] = json!(plane);
+            if plane.axis != 2 && (plane.back_landmarks > 0 || plane.contour) {
+                let mut outward = V::zeros();
+                outward[plane.axis] = -plane.front_sign;
+                let (lo, hi) = a.bounds();
+                backs.push((
+                    outward,
+                    lo.dot(&outward).max(hi.dot(&outward)),
+                    plane.back_landmarks > 0,
+                ));
+            }
+        }
+        match surfaces.get(a.track.id).and_then(|s| s.profile) {
+            Some(hull::Profile::Axial) => {
+                row["axial"] = json!(true);
+                profiles.push((a.base.z, a.base.z + a.dims.z));
+            }
+            Some(hull::Profile::Sweep { attached }) => {
+                row["attached"] = json!(attached);
+                row["swept"] = json!(true);
+            }
+            None => {}
+        }
+        if let Some(corrections) = surfaces
+            .get(a.track.id)
+            .and_then(|s| s.atlas.as_ref())
+            .and_then(|atlas| atlas["reduced_glare"].as_array())
+            .filter(|items| !items.is_empty())
+        {
+            row["reduced_glare"] = json!(corrections);
+        }
+        let backing = completion.additions.remove(a.track.id);
+        let cut = cuts.get(a.track.id);
+        if let Some(cut) = cut {
+            row["recess"] = cut.info.clone();
+        }
+        let overlap = cut
+            .and_then(|c| c.score)
+            .unwrap_or_else(|| backing.as_ref().map_or(a.held, |b| b.overlap));
+        row["held_iou"] = json!(overlap);
+        if let Some(info) = completion.diagnostics.remove(a.track.id) {
+            row["backing"] = info;
+        }
         diagnostics.push(row);
         let (lo, hi) = a.bounds();
         let pad = (hi - lo) * 0.035;
+        let mut bounds = vec![[
+            lo.x - pad.x,
+            lo.y - pad.y,
+            lo.z - pad.z,
+            hi.x + pad.x,
+            hi.y + pad.y,
+            hi.z + pad.z,
+        ]];
         let mut params = relations::finishes(a, &accepted);
         let origin = if let Some(mut surface) = surfaces.remove(a.track.id) {
             for p in &mut surface.vertices {
                 *p = (V::from(*p).component_mul(&a.dims) + V::z() * a.dims.z * 0.5).into();
             }
-            params = json!({"vertices":surface.vertices,"faces":surface.faces,"colors":surface.colors,"smooth":true});
+            if let Some(cut) = cut {
+                cut.apply(&mut surface, a.dims);
+                bounds[0][2] += cut.bottom();
+            }
+            params = json!({"vertices":surface.vertices,"faces":surface.faces,"colors":surface.colors,"smooth":surface.plane.is_none()});
+            if let Some(atlas) = surface.atlas {
+                params["atlas"] = atlas;
+            }
+            if let Some(body) = backing {
+                bounds.push(body.extent);
+                params["backing"] = body.mesh;
+            }
             surface.origin
         } else {
             if a.track.spec.fit == Mode::Sampled {
@@ -267,8 +374,8 @@ pub(super) fn assemble(
             "box"
         };
         objects.push(json!({"id":a.track.id,"geometry_origin":origin,"metric":metric,"label":label,"source_label":a.track.label,"kind":a.kind,"position":a.base.as_slice(),
-            "angle":a.angle,"layer":"object","params":params,"bounds":[[lo.x-pad.x,lo.y-pad.y,lo.z-pad.z,hi.x+pad.x,hi.y+pad.y,hi.z+pad.z]],
-            "fit_iou":a.score,"held_iou":a.held,"held_frame":a.track.held.frame,"held_bounds":a.track.held.bounds}));
+            "angle":a.angle,"layer":"object","params":params,"bounds":bounds,
+            "fit_iou":a.score,"held_iou":overlap,"held_frame":a.track.held.frame,"held_bounds":a.track.held.bounds}));
     }
     // Express all original Brush records in the room frame without transforming
     // the PLY buffers. The registration's first baseline has length one.
@@ -283,7 +390,41 @@ pub(super) fn assemble(
         "forward":(axes*c.rotation.row(2).transpose()).as_slice()})
         })
         .collect();
-    let (lights, views) = shell::build(&accepted, windows, &mut objects, &mut diagnostics)?;
+    let mut views: Vec<_> = accepted.iter().flat_map(|a| &a.track.views).collect();
+    views.sort_by_key(|v| v.frame);
+    views.dedup_by_key(|v| v.frame);
+    let (lights, views) = shell::build(
+        &accepted,
+        windows,
+        &mut objects,
+        &mut diagnostics,
+        grounded.then_some(shell::WallEvidence {
+            backs: &backs,
+            profiles: &profiles,
+            landmarks,
+            scale,
+            floor,
+        }),
+        grounded.then_some(wall_patch::Projection {
+            evidence: &evidence,
+            barriers: &completion.barriers,
+            views,
+        }),
+    )?;
+    if objects.iter().any(|o| o["aligned_tops"] == true) {
+        assumption.push_str(" Ceiling height inferred from matching tops of suspended objects.");
+    }
+    let patches = objects
+        .iter()
+        .filter(|o| o["params"].get("patch").is_some())
+        .count();
+    if patches > 0 {
+        assumption.push_str(&format!(
+            " {patches} exposed wall regions use projected photos with inferred edges."
+        ));
+    } else if grounded {
+        assumption.push_str(" No exposed wall texture passed the coverage and color checks.");
+    }
     Ok(
         json!({"version":1,"scene":if tabletop {"Tabletop study"}else{"Automatic room"},"source":format!("{} registered cameras · {} semantic tracks",cameras.len(),inventory.tracks.len()),
         "assumption":assumption,"reference":reference,"objects":objects,"transform":transform,"cameras":cameras,

@@ -5,12 +5,76 @@ fn part(id: &str, kind: &str, pos: V, angle: i32, params: Value) -> Value {
     json!({"id":id,"label":id,"layer":"shell","kind":kind,"position":pos.as_slice(),"angle":angle,"params":params,"bounds":[]})
 }
 
+pub(super) struct WallEvidence<'a> {
+    pub profiles: &'a [(f64, f64)],
+    pub backs: &'a [(V, f64, bool)],
+    pub landmarks: &'a [[f64; 3]],
+    pub scale: f64,
+    pub floor: f64,
+}
+
+impl WallEvidence<'_> {
+    fn supports(&self, outward: V, edge: f64, height: f64) -> bool {
+        let mut aligned = 0;
+        let mut measured = 0;
+        for &(normal, position, has_rear_plane) in self.backs {
+            if normal.dot(&outward) > 0.99 && (edge - position).abs() < height * 0.025 {
+                aligned += 1;
+                measured += usize::from(has_rear_plane);
+            }
+        }
+        if measured >= 2 {
+            return true;
+        }
+        if aligned == 0 {
+            return false;
+        }
+        // A broad patch near a fitted exterior face can locate the wall.
+        // Permit a narrower exposed strip between two aligned objects.
+        let tangent = outward.cross(&V::z());
+        let mut across = Vec::new();
+        let mut up = Vec::new();
+        for &p in self.landmarks {
+            let p = V::from(p) / self.scale;
+            let inset = (edge - p.dot(&outward)) / height;
+            let z = (p.z - self.floor) / height;
+            if (-0.02..=0.09).contains(&inset) && (0.0..=1.0).contains(&z) {
+                across.push(tangent.dot(&p) / height);
+                up.push(z);
+            }
+        }
+        if up.len() < 30 {
+            return false;
+        }
+        let span = |mut a: Vec<f64>| {
+            a.sort_unstable_by(f64::total_cmp);
+            a[a.len() * 9 / 10] - a[a.len() / 10]
+        };
+        let (width, rise) = (span(across), span(up));
+        (width >= 0.5 && rise >= 0.35) || (aligned >= 2 && width >= 0.3 && rise >= 0.10)
+    }
+}
+
+// Only infer a shared upper support when two separate suspended
+// profiles end within a few pixels of the top of the scene.
+fn ceiling(profiles: &[(f64, f64)], top: f64) -> Option<f64> {
+    let mut ends = profiles.iter().filter_map(|&(base, end)| {
+        (base > 0.25 * top && (end - top).abs() <= 0.002 * top).then_some(end)
+    });
+    let first = ends.next()?;
+    let second = ends.next()?;
+    Some(ends.fold(first.min(second), f64::min))
+}
+
 pub(super) fn build(
     accepted: &[Candidate],
     mut windows: Vec<Candidate>,
     objects: &mut Vec<Value>,
     diagnostics: &mut Vec<Value>,
+    wall_evidence: Option<WallEvidence<'_>>,
+    projection: Option<wall_patch::Projection<'_>>,
 ) -> Result<(Value, Value), String> {
+    let grounded = wall_evidence.is_some();
     let mut lo = V::repeat(f64::INFINITY);
     let mut hi = -lo;
     for a in accepted {
@@ -25,7 +89,16 @@ pub(super) fn build(
     let padding = if small { 0.35 } else { 0.6 };
     let mut min = lo - V::new(padding, padding, 0.);
     let mut max = hi + V::new(padding, padding, 0.);
-    let height = if small { 1.5 } else { hi.z.max(2.6) };
+    let aligned = wall_evidence
+        .as_ref()
+        .and_then(|e| ceiling(e.profiles, hi.z));
+    let height = if small {
+        1.5
+    } else if grounded {
+        aligned.unwrap_or(hi.z * 1.08)
+    } else {
+        hi.z.max(2.6)
+    };
     let mut openings = BTreeMap::new();
     windows.sort_by(|a, b| b.quality().total_cmp(&a.quality()));
     for a in windows {
@@ -60,10 +133,16 @@ pub(super) fn build(
         let back = accepted
             .iter()
             .any(|a| a.angle == angle && a.wall_aligned());
+        let edge = hi.dot(&y).max(lo.dot(&y));
+        let fitted_wall = wall_evidence
+            .as_ref()
+            .is_some_and(|e| e.supports(y, edge, height));
         let plane = if let Some(window) = openings.get(&angle) {
-            window.base.dot(&y).max(hi.dot(&y).max(lo.dot(&y)) + 0.012)
+            window.base.dot(&y).max(edge + 0.012)
+        } else if fitted_wall {
+            edge + height * 0.001
         } else if back {
-            hi.dot(&y).max(lo.dot(&y)) + 0.012
+            edge + 0.012
         } else if angle == 0 || angle == 90 {
             min.dot(&y).max(max.dot(&y))
         } else {
@@ -123,6 +202,15 @@ pub(super) fn build(
         let origin = x * mid.dot(&x) + depth(angle) * plane;
         let width = size.dot(&x.abs());
         let mut params = json!({"width":width,"height":height});
+        if grounded {
+            params["trim_scale"] = json!(height / 2.6);
+            if let Some(patch) = projection
+                .as_ref()
+                .and_then(|projection| projection.paint(origin, angle, width, height))
+            {
+                params["patch"] = patch;
+            }
+        }
         if let Some(window) = openings.get(&angle) {
             let span = window.dims.x;
             let low = window.base.z;
@@ -190,15 +278,19 @@ pub(super) fn build(
         }
     }
     if !small {
-        objects.push(part(
+        let mut slab = part(
             "ceiling",
             "slab",
             mid + V::z() * (height + 0.03),
             0,
             json!({"size":[size.x,size.y,0.06],"finish":"ceiling"}),
-        ));
+        );
+        if aligned.is_some() {
+            slab["aligned_tops"] = json!(true);
+        }
+        objects.push(slab);
     }
-    let target = mid + V::z() * (if small { hi.z * 0.45 } else { 1.14 });
+    let target = mid + V::z() * (if small || grounded { hi.z * 0.45 } else { 1.14 });
     let view = |id: &str, eye: V| json!({"id":id,"camera":{"position":eye.as_slice(),"target":target.as_slice(),"width":1440,"height":960,"lens":if small{26}else{21}}});
     let eye = mid
         + V::new(
@@ -211,7 +303,13 @@ pub(super) fn build(
                 } else {
                     0.50
                 }),
-            if small { 0.84 } else { 1.62 },
+            if small {
+                0.84
+            } else if grounded {
+                height * 0.68
+            } else {
+                1.62
+            },
         );
     let entry = mid
         + V::new(
@@ -224,10 +322,61 @@ pub(super) fn build(
                 } else {
                     0.57
                 }),
-            if small { 0.56 } else { 1.49 },
+            if small {
+                0.56
+            } else if grounded {
+                height * 0.6
+            } else {
+                1.49
+            },
         );
     Ok((
         json!(lights),
         json!([view("entry", entry), view("angle", eye)]),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ceiling_requires_repeated_elevated_endpoints() {
+        assert_eq!(ceiling(&[(0.6, 1.), (0.5, 0.999)], 1.), Some(0.999));
+        assert_eq!(ceiling(&[(0.6, 1.), (0., 1.)], 1.), None);
+        assert_eq!(ceiling(&[(0.6, 1.), (0.5, 0.98)], 1.), None);
+    }
+
+    #[test]
+    fn side_boundary_needs_an_aligned_back_and_distributed_support() {
+        for scale in [0.1, 5.] {
+            let backs = [(V::x(), 2., false), (V::x(), 1.99, false)];
+            let points = |rise: f64| {
+                (0..100)
+                    .map(|i| {
+                        [
+                            1.94 * scale,
+                            f64::from(i % 10) * 0.1 * scale,
+                            (f64::from(i / 10) * rise + 2.) * scale,
+                        ]
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let supports = |rise, count| {
+                WallEvidence {
+                    backs: &backs[..count],
+                    profiles: &[],
+                    landmarks: &points(rise),
+                    scale,
+                    floor: 2.,
+                }
+                .supports(V::x(), 2., 1.)
+            };
+            assert!(supports(0.1, 1));
+            assert!(!supports(0.1, 0));
+            assert!(!supports(0.02, 1));
+            assert!(supports(0.02, 2));
+            assert!(!supports(0.001, 2));
+        }
+    }
 }

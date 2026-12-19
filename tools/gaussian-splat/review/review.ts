@@ -7,7 +7,17 @@ import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
 type Mode = "mesh" | "splat" | "off";
 type Point = [number, number, number];
 type Region = { metric?: "silhouette" | "inset" | "box"; id: string; label: string; layer: "shell" | "object"; held_iou?: number; held_frame?: number };
-type Diagnostic = { label: string; track: string; reason: string; held_iou?: number };
+type Diagnostic = {
+  label: string; track: string; reason: string; held_iou?: number;
+  axial?: boolean;
+  swept?: boolean;
+  attached?: boolean;
+  recess?: { insert?: string; host?: string; exposed_iou?: number; landmarks?: number };
+  reduced_glare?: { face: number; before: number; after: number }[];
+  plane?: { landmarks: number; back_landmarks: number; contour?: boolean; floor_contact?: boolean; occluded_frames?: number[] };
+  backing?: { front_iou?: number; reason?: string; neighbors?: number; matching?: number; checked?: number; floor_contact?: boolean };
+  partial_frames?: number[];
+};
 type Camera = { id: number; position: Point; forward: Point };
 type Layer = {
   id: string;
@@ -31,10 +41,10 @@ async function start() {
   el("title").textContent = recipe.scene + " / review";
   el("notes").textContent = recipe.assumption;
   el("source").textContent = recipe.source;
-  if (recipe.diagnostics) {
+  const diagnostics: Diagnostic[] = recipe.diagnostics ?? [];
+  if (diagnostics.length) {
     const details = document.createElement("details");
     const summary = document.createElement("summary");
-    const diagnostics: Diagnostic[] = recipe.diagnostics;
     const omitted = diagnostics.filter(d => d.reason !== "proposed" && d.reason !== "opening");
     summary.textContent = omitted.length + " tracks without a separate model";
     details.append(summary);
@@ -222,7 +232,38 @@ async function start() {
       if (extent === "inset") {
         desc.textContent += " · Only the inset was measured";
       } else if (extent === "silhouette") {
-        desc.textContent += " · Shape from masks";
+        const info = diagnostics.find(d => d.track === id);
+        const plane = info?.plane;
+        desc.textContent += plane
+          ? (plane.contour ? " · Fitted from outlines · " : " · Flat face from ") + plane.landmarks + " landmarks" +
+            (plane.back_landmarks ? " · Depth inferred from a nearby plane" : info?.backing?.neighbors ? "" : " · Depth uncertain")
+          : info?.axial ? " · Rotation inferred from upright outlines"
+          : info?.swept ? " · Round section inferred along a curved outline" : " · Carved from masks";
+        if (info?.swept) desc.textContent += info.attached ? " · Fitted to support" : " · Contact uncertain";
+        for (const change of info?.reduced_glare ?? []) {
+          desc.textContent += " · Reduced glare on face " + (change.face + 1) + " · Color error " +
+            change.before.toFixed(1) + " → " + change.after.toFixed(1) + " / 255";
+        }
+        if (info?.recess?.exposed_iou !== undefined) {
+          desc.textContent += " · Exposed contour " + Math.round(100 * info.recess.exposed_iou) +
+            "% · Shallow recess inferred from " + info.recess.landmarks + " tracked points · Bottom uncertain";
+        } else if (info?.recess?.insert) {
+          desc.textContent += " · Inferred pocket for " + info.recess.insert;
+        }
+        const backing = info?.backing;
+        if (backing?.reason) {
+          desc.textContent += " · " + backing.reason;
+        } else if (backing?.front_iou !== undefined) {
+          desc.textContent += " · Front alone " + Math.round(100 * backing.front_iou) + "% · Backing inferred from " + backing.neighbors +
+            " aligned objects · " + backing.matching + "/" + backing.checked + " color samples matched";
+        }
+        if (plane?.floor_contact || backing?.floor_contact) desc.textContent += " · Inferred floor contact";
+        if (plane?.occluded_frames?.length) {
+          desc.textContent += " · Partial occlusion in frames " + plane.occluded_frames.join(", ");
+        }
+        if (info?.partial_frames?.length) {
+          desc.textContent += " · Partial views omitted " + info.partial_frames.join(", ");
+        }
       }
     }
     for (const [value, name] of Object.entries(options)) {

@@ -43,6 +43,7 @@ pub(crate) struct View<'a> {
     cam: &'a FrameCamera,
     obs: &'a SemanticObservation,
     mask: Vec<bool>,
+    area: usize,
     width: usize,
     height: usize,
 }
@@ -59,10 +60,46 @@ impl<'a> View<'a> {
         Some(Self {
             cam,
             obs,
+            area: mask.iter().filter(|&&b| b).count(),
             mask,
             width: rle.width as usize,
             height: rle.height as usize,
         })
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn reduced_camera(&self) -> FrameCamera {
+        let stride = ((self.width.max(self.height) as f64 / 160.)
+            .max((self.area as f64).sqrt() / 48.))
+        .round()
+        .max(1.);
+        FrameCamera {
+            principal_point: self.cam.principal_point.map(|v| v / stride),
+            focal_pixels: self.cam.focal_pixels / stride,
+            ..*self.cam
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn reduced(&self, cam: &'a FrameCamera) -> Self {
+        let stride = (self.cam.focal_pixels / cam.focal_pixels).round() as usize;
+        let width = self.width / stride;
+        let height = self.height / stride;
+        let mut mask = Vec::with_capacity(width * height);
+        for y in 0..height {
+            let start = (y * stride + stride / 2) * self.width;
+            for x in 0..width {
+                mask.push(self.mask[start + x * stride + stride / 2]);
+            }
+        }
+        Self {
+            cam,
+            obs: self.obs,
+            area: mask.iter().filter(|&&v| v).count(),
+            mask,
+            width,
+            height,
+        }
     }
 
     fn pixel(&self, xyz: [f64; 3]) -> Option<usize> {
@@ -73,9 +110,119 @@ impl<'a> View<'a> {
         Some(v as usize * self.width + u as usize)
     }
 
-    fn contains(&self, xyz: [f64; 3]) -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn surface_depth(&self, vertices: &[[f64; 3]], faces: &[[u32; 3]]) -> Vec<f64> {
+        let mut depth = vec![f64::INFINITY; self.mask.len()];
+        rasterize(
+            self,
+            vertices.iter().copied(),
+            faces.iter().copied(),
+            |i, z| depth[i] = depth[i].min(z),
+        );
+        depth
+    }
+
+    /// Camera-depth disagreement on supported mask pixels. Misses are
+    /// infinite so a smaller candidate cannot win by hiding bad samples.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn depth_errors(&self, mesh: &HullMesh, points: &[[f64; 3]], errors: &mut Vec<f64>) {
+        let depth = self.surface_depth(&mesh.vertices, &mesh.triangles);
+        for &p in points {
+            if let Some(i) = self.pixel(p).filter(|&i| self.mask[i]) {
+                if let Some((_, z)) = project(self.cam, p) {
+                    errors.push((depth[i] - z).abs());
+                }
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn covers_part_of(&self, target: &Self, depths: &[f64]) -> bool {
+        if self.width != target.width || self.height != target.height || self.area == 0 {
+            return false;
+        }
+        let mut overlap = 0;
+        let mut inside = 0;
+        for (i, &covered) in self.mask.iter().enumerate() {
+            if covered {
+                overlap += usize::from(target.mask[i]);
+                inside += usize::from(depths[i].is_finite());
+            }
+        }
+        overlap * 20 <= self.area && inside * 10 >= self.area * 9
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn depth_pair(&self, p: [f64; 3], depths: &[f64]) -> Option<(f64, f64)> {
+        let i = self.pixel(p)?;
+        (self.mask[i] && depths[i].is_finite()).then(|| (self.cam.camera_point(p)[2], depths[i]))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn into_mask(self) -> Vec<bool> {
+        self.mask
+    }
+
+    pub(crate) fn contains(&self, xyz: [f64; 3]) -> bool {
         self.pixel(xyz).is_some_and(|i| self.mask[i])
     }
+}
+
+/// Compare equally spaced visible pixels for closed surfaces. This prevents
+/// back faces and arbitrary differences in tessellation from getting votes.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn validate_surface(
+    placed: &PlacedMesh,
+    triangles: &[[u32; 3]],
+    views: &[View<'_>],
+    checked: &[(&SemanticObservation, &FrameCamera)],
+    points: &[[f64; 3]],
+    support: &[[f64; 3]],
+) -> PlacementValidation {
+    validate_visible_surface(
+        placed,
+        triangles,
+        views,
+        checked,
+        points,
+        support,
+        &std::collections::BTreeMap::new(),
+    )
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn validate_visible_surface(
+    placed: &PlacedMesh,
+    triangles: &[[u32; 3]],
+    views: &[View<'_>],
+    checked: &[(&SemanticObservation, &FrameCamera)],
+    points: &[[f64; 3]],
+    support: &[[f64; 3]],
+    hidden: &std::collections::BTreeMap<usize, Vec<bool>>,
+) -> PlacementValidation {
+    use crate::placement_validation::{validate_projections, MAX_VALIDATION_VERTICES};
+    validate_projections(placed, checked, points, support, |_, camera| {
+        let view = views
+            .iter()
+            .find(|v| v.cam.frame_index == camera.frame_index)
+            .unwrap();
+        let depth = view.surface_depth(placed.vertices, triangles);
+        let blocked = hidden.get(&camera.frame_index);
+        let covered = depth.iter().filter(|z| z.is_finite()).count();
+        let step = covered.div_ceil(MAX_VALIDATION_VERTICES).max(1);
+        depth
+            .into_iter()
+            .enumerate()
+            .filter(|(i, z)| z.is_finite() && (view.mask[*i] || !blocked.is_some_and(|b| b[*i])))
+            .step_by(step)
+            .map(|(i, z)| {
+                (
+                    [(i % view.width) as f64 + 0.5, (i / view.width) as f64 + 0.5],
+                    z,
+                )
+            })
+            .collect()
+    })
 }
 
 fn camera_axes(cam: &FrameCamera) -> [Vector3<f64>; 3] {
@@ -182,6 +329,28 @@ fn ray_at(camera: &FrameCamera, pixel: [f64; 2]) -> Vector3<f64> {
         + down * ((pixel[1] - camera.principal_point[1]) / camera.focal_pixels)
 }
 
+pub(crate) fn camera_separation(
+    center: Vector3<f64>,
+    eyes: impl IntoIterator<Item = Vector3<f64>>,
+) -> Result<f64, &'static str> {
+    let rays: Vec<_> = eyes
+        .into_iter()
+        .map(|eye| (center - eye).normalize())
+        .collect();
+    let min_cos = rays
+        .iter()
+        .enumerate()
+        .flat_map(|(i, a)| rays[..i].iter().map(move |b| a.dot(b)))
+        .fold(1.0, f64::min);
+    let separation = min_cos.clamp(-1., 1.).acos().to_degrees();
+    if separation < 2. {
+        return Err(
+            "The registered cameras have too little angular separation to constrain shape.",
+        );
+    }
+    Ok(separation)
+}
+
 // When SfM misses a thin or untextured object, intersect its measured silhouette
 // centre rays. An ill-conditioned or visibly inconsistent intersection supplies no depth.
 fn triangulated_depth(views: &[&View<'_>], reference: &FrameCamera) -> Option<f64> {
@@ -222,7 +391,9 @@ fn triangulated_depth(views: &[&View<'_>], reference: &FrameCamera) -> Option<f6
 pub(crate) enum Carving {
     Consensus,
     #[cfg(not(target_arch = "wasm32"))]
-    Intersection,
+    Intersection {
+        floor: Option<f64>,
+    },
 }
 
 pub(crate) fn reconstruct_one(
@@ -304,21 +475,7 @@ pub(crate) fn reconstruct_one(
                 * (forward
                     + right * ((x0 + x1) * 0.5 - cx) / f
                     + down * ((y0 + y1) * 0.5 - cy) / f);
-        let rays: Vec<_> = fit
-            .iter()
-            .map(|v| (center - camera_center(v.cam)).normalize())
-            .collect();
-        let min_cos = rays
-            .iter()
-            .enumerate()
-            .flat_map(|(i, a)| rays[..i].iter().map(move |b| a.dot(b)))
-            .fold(1.0, f64::min);
-        let separation = min_cos.clamp(-1., 1.).acos().to_degrees();
-        if separation < 2. {
-            return Err(
-                "The registered cameras have too little angular separation to constrain shape.",
-            );
-        }
+        let separation = camera_separation(center, fit.iter().map(|v| camera_center(v.cam)))?;
         // A monocular arc may leave the cone intersection unbounded behind the object.
         // Restrict depth to a region around the corroborated landmarks and apparent size.
         // A fixed coarse grid can discard a thin leg that spans several camera pixels.
@@ -359,14 +516,16 @@ pub(crate) fn reconstruct_one(
                         && match carving {
                             Carving::Consensus => inside * 5 >= available * 4,
                             #[cfg(not(target_arch = "wasm32"))]
-                            Carving::Intersection => inside == available,
+                            Carving::Intersection { floor } => {
+                                inside == available && floor.is_none_or(|z| point[2] >= z)
+                            }
                         };
                 }
             }
         }
         let (vertices, triangles) = surface_nets(&occupied, resolution, world);
         #[cfg(not(target_arch = "wasm32"))]
-        let vertices = if matches!(carving, Carving::Intersection) {
+        let vertices = if matches!(carving, Carving::Intersection { .. }) {
             relax(vertices, &triangles, step)
         } else {
             vertices
@@ -390,7 +549,13 @@ pub(crate) fn reconstruct_one(
         vertices: &vertices,
         reference_frame: reference.cam.frame_index,
     };
-    let mut validation = validate_placement(&placed, &checked, points);
+    let mut validation = match carving {
+        Carving::Consensus => validate_placement(&placed, &checked, points),
+        #[cfg(not(target_arch = "wasm32"))]
+        Carving::Intersection { .. } => {
+            validate_surface(&placed, &triangles, views, &checked, points, points)
+        }
+    };
     if let Some(index) = holdout {
         let test = &views[index];
         let iou = heldout_mesh_iou(test.cam, test.obs, &vertices, &triangles)
@@ -541,17 +706,7 @@ fn raster_iou(
 ) -> f64 {
     let mut raster = vec![false; view.mask.len()];
     let mut intersection = 0;
-    let mut union: usize = view
-        .obs
-        .mask
-        .as_ref()
-        .unwrap()
-        .counts
-        .iter()
-        .skip(1)
-        .step_by(2)
-        .map(|&n| n as usize)
-        .sum();
+    let mut union = view.area;
     rasterize(view, vertices, faces, |index, _| {
         if !raster[index] {
             raster[index] = true;
@@ -570,17 +725,16 @@ fn rasterize(
     faces: impl Iterator<Item = [u32; 3]>,
     mut visit: impl FnMut(usize, f64),
 ) {
-    let uv: Vec<_> = vertices.map(|p| project(view.cam, p)).collect();
+    use crate::object_identity::project_local;
+    let local: Vec<_> = vertices.map(|p| view.cam.camera_point(p)).collect();
+    let uv: Vec<_> = local.iter().map(|&p| project_local(view.cam, p)).collect();
     let edge = |a: [f64; 2], b: [f64; 2], x: f64, y: f64| {
         (b[0] - a[0]) * (y - a[1]) - (b[1] - a[1]) * (x - a[0])
     };
-    for face in faces {
-        let [Some((a, za)), Some((b, zb)), Some((c, zc))] = face.map(|i| uv[i as usize]) else {
-            continue;
-        };
+    let mut draw = |[(a, za), (b, zb), (c, zc)]: [([f64; 2], f64); 3]| {
         let signed_area = edge(a, b, c[0], c[1]);
         if signed_area.abs() < 1e-9 {
-            continue;
+            return;
         }
         let sign = signed_area.signum();
         let xs = a[0].min(b[0]).min(c[0]).floor().max(0.) as usize
@@ -597,6 +751,40 @@ fn rasterize(
                     visit(y * view.width + x, inv_depth.recip());
                 }
             }
+        }
+    };
+    for face in faces {
+        if let [Some(a), Some(b), Some(c)] = face.map(|i| uv[i as usize]) {
+            draw([a, b, c]);
+            continue;
+        }
+        // A close camera can pass one corner while the other end still
+        // fills the frame. Clip before dividing by camera depth.
+        let points = face.map(|i| local[i as usize]);
+        const NEAR: f64 = 1e-7;
+        let mut polygon = [([0.; 2], 0.); 4];
+        let mut n = 0;
+        for i in 0..3 {
+            let a = points[i];
+            let b = points[(i + 1) % 3];
+            if a[2] >= NEAR {
+                if let Some(p) = project_local(view.cam, a) {
+                    polygon[n] = p;
+                    n += 1;
+                }
+            }
+            if (a[2] >= NEAR) != (b[2] >= NEAR) {
+                let fraction = (NEAR - a[2]) / (b[2] - a[2]);
+                let mut hit = std::array::from_fn(|k| a[k] + fraction * (b[k] - a[k]));
+                hit[2] = NEAR;
+                if let Some(p) = project_local(view.cam, hit) {
+                    polygon[n] = p;
+                    n += 1;
+                }
+            }
+        }
+        for i in 2..n {
+            draw([polygon[0], polygon[i - 1], polygon[i]]);
         }
     }
 }

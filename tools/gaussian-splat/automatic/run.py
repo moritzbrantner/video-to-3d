@@ -29,13 +29,26 @@ def run(*args, output=None, gpu=False):
             subprocess.run(command, cwd=ROOT, check=True, stdout=stream)
 
 
-def detect(frames, root, prompts):
+def detect(frames, root, prompts, details=(), primary=None):
     data = json.loads(frames.read_text())
     source = data['frames']
-    count = min(18, len(source))
-    if count < 4:
+    if primary is not None:
+        # A supplied inventory may have sampled different indices, or run on every frame.
+        cached = json.loads(primary.read_text())
+        if set(cached['vocabulary']['terms']).intersection(details):
+            raise ValueError('Detail labels already present in cached inventory')
+        by_index = {f['frame_index']: f for f in source}
+        selected = []
+        for record in cached['frames']:
+            frame = by_index.get(record['frame_index'])
+            if frame is None or any(frame[key] != record[key] for key in ('width', 'height', 'content_hash')):
+                raise ValueError('Cached detection frames differ from the source')
+            selected.append(frame)
+    else:
+        count = min(18, len(source))
+        selected = [source[round(i*(len(source)-1)/max(1, count-1))] for i in range(count)]
+    if len(selected) < 4:
         raise ValueError('At least four frames are required to fit and check a placement')
-    selected = [source[round(i*(len(source)-1)/(count-1))] for i in range(count)]
     subset = root / 'sample'
     subset.mkdir()
     for frame in selected:
@@ -47,7 +60,16 @@ def detect(frames, root, prompts):
     index = subset / 'keyframes.json'
     index.write_text(json.dumps(dict(schema_version=data['schema_version'], frames=selected)))
     inventory = root / 'inventory.json'
-    run(BIN / 'video-to-3d', 'detect', index, *prompts, gpu=True, output=inventory)
+    if not details:
+        run(BIN / 'video-to-3d', 'detect', index, *prompts, gpu=True, output=inventory)
+    else:
+        # Keep additional terms from changing the original detection masks.
+        if primary is None:
+            primary = root / 'primary.json'
+            run(BIN / 'video-to-3d', 'detect', index, *prompts, gpu=True, output=primary)
+        detail = root / 'detail.json'
+        run(BIN / 'video-to-3d', 'detect', index, *details, gpu=True, output=detail)
+        run(EXAMPLES / 'room_layout', '--combine-inventories', primary, detail, output=inventory)
     evidence = json.loads(inventory.read_text())
     if not evidence.get('tracks'):
         raise ValueError(evidence.get('unavailable_reason') or 'No tracked masks in the shot')
@@ -66,7 +88,7 @@ def capture(args, root):
     count = len(json.loads(frames.read_text())['frames'])
     run('uv', 'run', '--script', GS / 'prepare.py', work, scene, '--frame', count//2,
         output=root / 'preparation.json')
-    inventory = detect(frames, root, args.prompts)
+    inventory = detect(frames, root, args.prompts, args.details)
     exports = root / 'exports'
     exports.mkdir()
     run(args.brush, scene, '--total-steps', 4800, '--max-splats', 240000,
@@ -98,11 +120,14 @@ def deliver(args, root, inputs):
 
 
 def configure(args):
-    catalog = json.loads(args.catalog.read_text())
+    catalog = json.loads((args.catalog or DEFAULT_CATALOG).read_text())
     if not isinstance(catalog, dict) or not isinstance(catalog.get('prompts'), dict):
         raise ValueError('Expected named detection vocabularies in the catalog')
     profiles = catalog['prompts']
-    for terms in profiles.values():
+    groups = catalog.get('detail_prompts', {})
+    if not isinstance(groups, dict) or not groups.keys() <= profiles.keys():
+        raise ValueError('Expected detail prompts for a known profile')
+    for terms in [*profiles.values(), *groups.values()]:
         if not isinstance(terms, list) or not all(isinstance(s, str) and s.strip() for s in terms):
             raise ValueError('Expected detection labels in each profile')
     if args.prompt:
@@ -113,7 +138,15 @@ def configure(args):
         prompts = list(dict.fromkeys(term for terms in profiles.values() for term in terms))
     if args.video and (not prompts or any(not s.strip() for s in prompts) or len(prompts) != len(set(prompts))):
         raise ValueError('Choose an available profile or supply distinct nonempty --prompt labels')
-    if args.silhouettes:
+    details = getattr(args, 'detail_prompt', None)
+    if not details and args.video and not args.prompt:
+        selected = [args.profile] if args.profile else list(profiles)
+        details = list(dict.fromkeys(t for name in selected for t in groups.get(name, [])))
+    args.details = details or []
+    if (len(set(args.details)) != len(args.details) or any(not t.strip() for t in args.details)
+            or (args.video and set(args.details).intersection(prompts))):
+        raise ValueError('Detail labels must be nonempty and distinct from the main vocabulary')
+    if args.catalog is None or args.silhouettes:
         catalog.update(models=[], infill=[])
     return catalog, prompts
 
@@ -130,9 +163,12 @@ def main():
     parser.add_argument('--width', type=int)
     parser.add_argument('--height', type=int)
     parser.add_argument('--profile', help='Use one detection vocabulary. Defaults to all profiles together.')
-    parser.add_argument('--catalog', type=Path, default=DEFAULT_CATALOG)
+    parser.add_argument('--catalog', type=Path,
+                        help='Use the supplied prompts and opt into its model templates. Defaults to masks only.')
     parser.add_argument('--prompt', action='append', help='Override the detection vocabulary. Repeat for more labels.')
-    parser.add_argument('--silhouettes', action='store_true', help='Carve all objects from masks without model templates')
+    parser.add_argument('--detail-prompt', action='append',
+                        help='Detect extra labels separately. Repeat for more. Also works on cached evidence.')
+    parser.add_argument('--silhouettes', action='store_true', help='Ignore model templates even with --catalog')
     parser.add_argument('--brush', default=os.getenv('BRUSH'))
     parser.add_argument('--blender', default=os.getenv('BLENDER', 'blender'))
     parser.add_argument('--runtime', type=Path, default=ROOT / 'target/room-runtime')
@@ -152,15 +188,16 @@ def main():
         catalog, args.prompts = configure(args)
     except (OSError, ValueError) as error:
         parser.error(str(error))
-    if args.video:
+    if args.video or args.details:
         os.environ.setdefault('VIDEO_TO_3D_SEMANTIC_SIDECAR', str(ROOT / 'tools/semantic-sidecar/video-to-3d-semantic-sidecar'))
         os.environ.setdefault('UV_PYTHON', '3.12')
+    if args.video:
         args.video = args.video.resolve(strict=True)
         args.brush = brush_runtime.resolve(args.brush, args.runtime.resolve())
     args.blender = Path(shutil.which(args.blender)).absolute()
     run('cargo', 'build', '--locked', '--release', '-p', 'video-to-3d-core',
         '--example', 'room_layout', '--example', 'splat_layers')
-    if args.video:
+    if args.video or args.details:
         run('cargo', 'build', '--locked', '--release', '-p', 'video-to-3d-cli')
     dependencies = {'three': '0.187.0', '@sparkjsdev/spark': '2.4.0'}
 
@@ -175,6 +212,8 @@ def main():
     (root / 'catalog.json').write_text(json.dumps(catalog, indent=2))
     run(EXAMPLES / 'room_layout', '--check-catalog', root / 'catalog.json')
     inputs = capture(args, root) if args.video else [p.resolve(strict=True) for p in args.evidence]
+    if not args.video and args.details:
+        inputs[2] = detect(inputs[0], root, [], args.details, primary=inputs[2])
     deliver(args, root, inputs)
 
 

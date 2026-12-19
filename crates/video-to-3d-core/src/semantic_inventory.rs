@@ -17,6 +17,7 @@ use crate::scene_artifacts::KeyframesArtifact;
 use crate::scene_project::ContentHash;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+mod passes;
 
 pub const SEMANTIC_INVENTORY_SCHEMA_VERSION: u32 = 1;
 

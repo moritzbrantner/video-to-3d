@@ -9,6 +9,8 @@ pub const DEFAULT_CATALOG: &str = include_str!("../../../../profiles/room-catalo
 pub struct Catalog {
     version: u8,
     prompts: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    detail_prompts: BTreeMap<String, Vec<String>>,
     models: Vec<Model>,
     #[serde(default)]
     pub(super) infill: Vec<Infill>,
@@ -120,6 +122,16 @@ impl Catalog {
         }
         for terms in c.prompts.values() {
             crate::semantic_inventory::validate_terms(terms)?;
+        }
+        for (profile, terms) in &c.detail_prompts {
+            let primary = c
+                .prompts
+                .get(profile)
+                .ok_or("Unknown detail prompt profile")?;
+            crate::semantic_inventory::validate_terms(terms)?;
+            if terms.iter().any(|term| primary.contains(term)) {
+                return Err("Detail prompts must be distinct from primary labels".into());
+            }
         }
         let mut labels = std::collections::BTreeSet::new();
         let positive = |x: &f64| *x > 0. && *x < 100.;

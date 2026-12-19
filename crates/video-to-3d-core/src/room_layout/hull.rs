@@ -1,35 +1,160 @@
 //! No family or nominal dimensions required. Reuse the shared carving,
 //! placement validation and held-out silhouette test in the registered gauge.
 use super::*;
+use crate::placement_validation::PlacedMesh;
+mod atlas;
+mod axial;
+mod contour;
+mod occlusion;
+mod planar;
+mod sweep;
+pub(super) use atlas::tile_uv;
+pub(super) use planar::Solid;
+pub(super) use sweep::attach;
+#[cfg(test)]
+mod tests;
 use crate::{
     multi_view_objects as mv, object_identity::FrameCamera, placement_validation::PlacementVerdict,
     semantic_inventory::SemanticObservation,
 };
+
+#[derive(serde::Serialize)]
+pub(super) struct Plane {
+    pub axis: usize,
+    pub front_sign: f64,
+    pub landmarks: usize,
+    pub back_landmarks: usize,
+    pub contour: bool,
+    pub occluded_frames: Vec<usize>,
+    pub floor_contact: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Profile {
+    Axial,
+    Sweep { attached: bool },
+}
 
 pub(super) struct Surface {
     pub vertices: Vec<[f64; 3]>,
     pub faces: Vec<[u32; 3]>,
     pub check: f64,
     pub colors: Vec<[u8; 3]>,
+    pub atlas: Option<Value>,
+    pub plane: Option<Plane>,
+    pub profile: Option<Profile>,
     pub origin: crate::EvidenceOrigin,
+}
+
+// Occluders or the image edge can leave only a strip at the beginning
+// or end of a track. Keep the original reserved mask out of the decision.
+// Never drop interior disagreements or choose a span by its validation score.
+pub(super) fn trim_partial_ends(views: &mut Vec<View>) -> Vec<usize> {
+    let held = views.remove(views.len() / 2);
+    let aspect = |v: &View| {
+        let [l, t, r, b] = v.bounds;
+        ((r - l) / (b - t)).ln()
+    };
+    let mut ratios = views.iter().map(aspect).collect::<Vec<_>>();
+    ratios.sort_unstable_by(f64::total_cmp);
+    let median = ratios[ratios.len() / 2];
+    let stable = |v: &View| (aspect(v) - median).abs() <= 1.9_f64.ln();
+    let first = views.iter().position(stable).unwrap();
+    let last = views.iter().rposition(stable).unwrap();
+    let mut removed = vec![];
+    if last >= first + 2 && views[first].frame < held.frame && views[last].frame > held.frame {
+        removed.extend(views.drain(..first).map(|v| v.frame));
+        removed.extend(views.drain(last + 1 - first..).map(|v| v.frame));
+    }
+    // Shared carving reserves the middle slot. The fitting sequence itself
+    // stays in capture order when a different number was clipped at each end.
+    views.insert(views.len().div_ceil(2), held);
+    removed
+}
+
+#[derive(Default)]
+pub(super) struct Constraints<'a> {
+    pub inventory: Option<&'a SemanticInventoryArtifact>,
+    pub floor: Option<f64>,
+    pub contact: Option<Contact>,
+}
+
+pub(super) struct Contact {
+    solid: planar::Solid,
+    score: f64,
+}
+
+pub(super) fn floor_contact(fit: &Fit, plane: &Plane, floor: f64, tops: &[Fit]) -> Option<Contact> {
+    let base = fit.center.z - fit.size.z * 0.5;
+    if (base - floor).abs() > fit.size.z * 0.18 {
+        return None;
+    }
+    let top = base + fit.size.z;
+    // A thin, contained horizontal face can locate the top of the support.
+    let top = tops
+        .iter()
+        .filter(|other| {
+            (0..2).all(|k| {
+                (other.center[k] - fit.center[k]).abs() + other.size[k] * 0.5 <= fit.size[k] * 0.5
+            })
+        })
+        .map(|other| other.center.z - other.size.z * 0.5)
+        .filter(|&z| z > top && z - top < fit.size.z * 0.10)
+        .min_by(f64::total_cmp)
+        .unwrap_or(top);
+    let mut center = fit.center;
+    let mut size = fit.size;
+    center.z = (floor + top) * 0.5;
+    size.z = top - floor;
+    Some(Contact {
+        solid: planar::Solid {
+            center,
+            size,
+            axis: plane.axis,
+            front_sign: plane.front_sign,
+            support: plane.landmarks,
+            back_support: plane.back_landmarks,
+            contour: plane.contour,
+        },
+        score: fit.score,
+    })
+}
+
+// Half-open outer row bounds of a validated foreground mask. A tangent
+// can only touch the first or the last foreground pixel on a scanline.
+fn outer_rows(mask: &SemanticMask) -> Vec<(u32, u32, u32)> {
+    let width = u64::from(mask.width);
+    let mut rows: Vec<(u32, u32, u32)> = vec![];
+    let mut offset = 0;
+    for (i, &count) in mask.counts.iter().enumerate() {
+        let end = offset + count;
+        if i % 2 == 1 {
+            while offset < end {
+                let row = offset / width;
+                let next = end.min((row + 1) * width);
+                let right = (next - row * width) as u32;
+                if let Some(last) = rows.last_mut().filter(|r| r.0 == row as u32) {
+                    last.2 = right;
+                } else {
+                    rows.push((row as u32, (offset % width) as u32, right));
+                }
+                offset = next;
+            }
+        }
+        offset = end;
+    }
+    rows
 }
 
 pub(super) fn carve(
     views: &[View],
     observations: &BTreeMap<usize, &SemanticObservation>,
     points: &[[f64; 3]],
+    regions: &[crate::SurfaceEvidenceRegion],
     request: &ReconstructionRequest,
+    constraints: Constraints<'_>,
 ) -> Result<(Fit, Surface), String> {
-    let cameras: Vec<_> = views
-        .iter()
-        .map(|v| FrameCamera {
-            frame_index: v.frame,
-            rotation: std::array::from_fn(|i| v.rotation[(i / 3, i % 3)]),
-            translation: (-v.rotation * v.eye).into(),
-            principal_point: v.size.map(|x| x * 0.5),
-            focal_pixels: v.f,
-        })
-        .collect();
+    let cameras: Vec<_> = views.iter().map(View::camera).collect();
     let masks: Vec<_> = cameras
         .iter()
         .map(|cam| {
@@ -52,30 +177,101 @@ pub(super) fn carve(
             )
         })
         .collect();
-    mv::reconstruct_one(
+    let checked: Vec<_> = cameras
+        .iter()
+        .map(|cam| (observations[&cam.frame_index], cam))
+        .collect();
+    let attempt = if constraints.contact.is_some() {
+        // Only the adjusted solid is under test. The caller retains the
+        // previous validated mesh if contact cannot be established.
+        Err("Contact conflicts with registered views.")
+    } else {
+        mv::reconstruct_one(
+            &masks,
+            points,
+            false,
+            &mut result,
+            &frames,
+            mv::Carving::Intersection {
+                floor: constraints.floor,
+            },
+        )
+    };
+    let original = result.mesh.take();
+    let baseline = original
+        .as_ref()
+        .filter(|m| m.validation.verdict != PlacementVerdict::Contradicted)
+        .map(|m| (m, training_iou(&masks, &m.vertices, &m.triangles)));
+    let alternative = planar::fit_solid(
+        views,
         &masks,
+        &checked,
         points,
-        false,
-        &mut result,
-        &frames,
-        mv::Carving::Intersection,
-    )?;
-    let mesh = result.mesh.take().ok_or("Empty silhouette surface")?;
-    if mesh.validation.verdict == PlacementVerdict::Contradicted {
-        let reasons = mesh
-            .validation
-            .views
-            .iter()
-            .filter(|v| v.verdict == crate::placement_validation::ViewVerdict::Contradicts)
-            .map(|v| format!("{} {}", v.frame_index, v.reason))
-            .collect::<Vec<_>>();
-        return Err(format!("{} {}", result.reason, reasons.join(", ")));
-    }
+        regions,
+        baseline,
+        &constraints,
+    );
+    let textured = alternative.and_then(|candidate| {
+        let atlas =
+            atlas::paint(&candidate.mesh.vertices, views, &cameras, &masks, request).ok()?;
+        Some((candidate, atlas))
+    });
+    let mut profile = None;
+    let (mesh, score, plane, atlas) = if let Some((candidate, atlas)) = textured {
+        result.holdout_frame = Some(views[views.len() / 2].frame);
+        result.holdout_mask_iou = Some(candidate.check);
+        (
+            candidate.mesh,
+            candidate.score,
+            Some(candidate.plane),
+            Some(atlas),
+        )
+    } else if let Some((mesh, score, check)) = constraints
+        .contact
+        .is_none()
+        .then(|| {
+            axial::fit(
+                views,
+                &masks,
+                &checked,
+                points,
+                baseline.map_or(0., |(_, q)| q),
+            )
+        })
+        .flatten()
+    {
+        profile = Some(Profile::Axial);
+        result.holdout_frame = Some(views[views.len() / 2].frame);
+        result.holdout_mask_iou = Some(check);
+        (mesh, score, None, None)
+    } else if let Some((mesh, score, check)) =
+        baseline.and_then(|b| sweep::fit(views, &masks, &checked, points, b))
+    {
+        profile = Some(Profile::Sweep { attached: false });
+        result.holdout_frame = Some(views[views.len() / 2].frame);
+        result.holdout_mask_iou = Some(check);
+        (mesh, score, None, None)
+    } else {
+        attempt?;
+        let original_score = baseline.map_or(0., |(_, q)| q);
+        let mesh = original.ok_or("Empty silhouette surface")?;
+        if mesh.validation.verdict == PlacementVerdict::Contradicted {
+            let reasons = mesh
+                .validation
+                .views
+                .iter()
+                .filter(|v| v.verdict == crate::placement_validation::ViewVerdict::Contradicts)
+                .map(|v| format!("{} {}", v.frame_index, v.reason))
+                .collect::<Vec<_>>();
+            return Err(format!("{} {}", result.reason, reasons.join(", ")));
+        }
+        (mesh, original_score, None, None)
+    };
     let check = result.holdout_mask_iou.ok_or("Missing silhouette check")?;
     let sources = views
         .iter()
         .enumerate()
-        .filter(|(i, _)| *i != masks.len() / 2)
+        .filter(|(i, _)| plane.is_none() && *i != masks.len() / 2)
         .map(|(_, v)| observations[&v.frame]);
     let (colored, _, origin) = mv::checked_surface(
         &mesh,
@@ -98,13 +294,6 @@ pub(super) fn carve(
     if size.min() <= 1e-8 || !size.iter().all(|n| n.is_finite()) {
         return Err("Degenerate silhouette surface".into());
     }
-    let score = masks
-        .iter()
-        .enumerate()
-        .filter(|(i, _)| *i != masks.len() / 2)
-        .map(|(_, m)| mv::mask_iou(m, &vertices, &faces))
-        .sum::<f64>()
-        / (masks.len() - 1) as f64;
     let center = (hi + lo) * 0.5;
     for p in &mut vertices {
         *p = (V::from(*p) - center).component_div(&size).into();
@@ -121,8 +310,59 @@ pub(super) fn carve(
             vertices,
             faces,
             colors,
+            plane,
+            profile,
+            atlas,
             origin,
             check,
         },
+    ))
+}
+
+fn training_iou(masks: &[mv::View<'_>], vertices: &[[f64; 3]], faces: &[[u32; 3]]) -> f64 {
+    masks
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| *i != masks.len() / 2)
+        .map(|(_, m)| mv::mask_iou(m, vertices, faces))
+        .sum::<f64>()
+        / (masks.len() - 1) as f64
+}
+
+fn validate_profile(
+    views: &[View],
+    masks: &[mv::View<'_>],
+    checked: &[(&SemanticObservation, &FrameCamera)],
+    points: &[[f64; 3]],
+    baseline: f64,
+    vertices: Vec<[f64; 3]>,
+    triangles: Vec<[u32; 3]>,
+) -> Option<(mv::HullMesh, f64, f64)> {
+    let held = views.len() / 2;
+    let score = training_iou(masks, &vertices, &triangles);
+    let placed = PlacedMesh {
+        rotation: [1., 0., 0., 0., 1., 0., 0., 0., 1.],
+        translation: [0.; 3],
+        scale: 1.,
+        vertices: &vertices,
+        reference_frame: views[0].frame,
+    };
+    let validation = mv::validate_surface(&placed, &triangles, masks, checked, points, points);
+    let check = mv::mask_iou(&masks[held], &vertices, &triangles);
+    if score < 0.7
+        || score < baseline
+        || check < 0.55
+        || validation.verdict != PlacementVerdict::Accepted
+    {
+        return None;
+    }
+    Some((
+        mv::HullMesh {
+            vertices,
+            triangles,
+            validation,
+        },
+        score,
+        check,
     ))
 }

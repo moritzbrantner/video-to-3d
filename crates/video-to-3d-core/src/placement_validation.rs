@@ -7,8 +7,8 @@
 //!
 //! Per view:
 //!
-//! - **Silhouette.** The share of projected mesh vertices inside the mask
-//!   (vertices hidden behind nearer scene geometry are left out, so partial
+//! - **Silhouette.** The share of projected surface samples inside the mask
+//!   (samples hidden behind nearer scene geometry are left out, so partial
 //!   occlusion does not count against it) and the IoU of the projected
 //!   bounding box with the observation box.
 //! - **Landmarks.** The object's own visible accepted points in this view
@@ -75,7 +75,7 @@ pub struct ViewResidual {
     pub observation: String,
     pub frame_index: usize,
     pub verdict: ViewVerdict,
-    /// Mesh vertices in front of this camera.
+    /// Projected surface samples, either mesh vertices or visible pixels.
     pub projected_vertices: usize,
     /// Visible projected vertices inside the original mask (or box).
     pub inside_share: Option<f64>,
@@ -209,18 +209,6 @@ fn validate_visible(
     points: &[[f64; 3]],
     visible_from: impl Fn(&FrameCamera, usize) -> bool,
 ) -> PlacementValidation {
-    let (mesh_low, mesh_high) = bounds(placed.vertices);
-    let height = placed.scale * (mesh_high[2] - mesh_low[2]);
-    // Scene geometry that is not the placed object itself.
-    let margin = [0, 1, 2].map(|axis| (mesh_high[axis] - mesh_low[axis]) * 0.05);
-    let outside_object = |point: &[f64; 3]| {
-        let local = placed.to_mesh(*point);
-        (0..3).any(|axis| {
-            local[axis] < mesh_low[axis] - margin[axis]
-                || local[axis] > mesh_high[axis] + margin[axis]
-        })
-    };
-    let scene: Vec<[f64; 3]> = points.iter().copied().filter(outside_object).collect();
     // A bounded, deterministic vertex sample keeps large meshes cheap.
     let step = placed
         .vertices
@@ -234,16 +222,8 @@ fn validate_visible(
         .map(|v| placed.to_scene(*v))
         .collect();
 
-    let mut residuals = Vec::new();
-    for (observation, camera) in views {
-        let mut grid: BTreeMap<(i64, i64), f64> = BTreeMap::new();
-        for point in &scene {
-            if let Some((pixel, depth)) = project(camera, *point) {
-                let nearest = grid.entry(cell(pixel)).or_insert(depth);
-                *nearest = nearest.min(depth);
-            }
-        }
-        let projected: Vec<([f64; 2], f64)> = scene_vertices
+    validate_projections(placed, views, points, points, |observation, camera| {
+        scene_vertices
             .iter()
             .enumerate()
             .filter(|(index, _)| visible_from(camera, index * step))
@@ -256,8 +236,43 @@ fn validate_visible(
                         && pixel[1] < f64::from(m.height)
                 })
             })
-            .collect();
-        let landmarks = front_points(observation, camera, points);
+            .collect()
+    })
+}
+
+/// Shared placement checks for sampled vertices and rasterized surfaces.
+/// Object tracks constrain landmark distance. The entire scene still
+/// participates in depth ordering and occlusion.
+pub(crate) fn validate_projections(
+    placed: &PlacedMesh,
+    views: &[(&SemanticObservation, &FrameCamera)],
+    points: &[[f64; 3]],
+    object_points: &[[f64; 3]],
+    samples: impl Fn(&SemanticObservation, &FrameCamera) -> Vec<([f64; 2], f64)>,
+) -> PlacementValidation {
+    let (mesh_low, mesh_high) = bounds(placed.vertices);
+    let height = placed.scale * (mesh_high[2] - mesh_low[2]);
+    // Scene geometry that is not the placed object itself.
+    let margin = [0, 1, 2].map(|axis| (mesh_high[axis] - mesh_low[axis]) * 0.05);
+    let outside_object = |point: &[f64; 3]| {
+        let local = placed.to_mesh(*point);
+        (0..3).any(|axis| {
+            local[axis] < mesh_low[axis] - margin[axis]
+                || local[axis] > mesh_high[axis] + margin[axis]
+        })
+    };
+    let scene: Vec<[f64; 3]> = points.iter().copied().filter(outside_object).collect();
+    let mut residuals = Vec::new();
+    for (observation, camera) in views {
+        let mut grid: BTreeMap<(i64, i64), f64> = BTreeMap::new();
+        for point in &scene {
+            if let Some((pixel, depth)) = project(camera, *point) {
+                let nearest = grid.entry(cell(pixel)).or_insert(depth);
+                *nearest = nearest.min(depth);
+            }
+        }
+        let projected = samples(observation, camera);
+        let landmarks = front_points(observation, camera, object_points);
         let landmark_residual = (height > 0.0)
             .then(|| {
                 median(

@@ -82,7 +82,7 @@ impl RegisteredObjectGeometry {
 }
 
 impl FrameCamera {
-    fn camera_point(&self, point: [f64; 3]) -> [f64; 3] {
+    pub(crate) fn camera_point(&self, point: [f64; 3]) -> [f64; 3] {
         let r = &self.rotation;
         [0, 1, 2].map(|row| {
             r[row * 3] * point[0]
@@ -315,7 +315,10 @@ pub(crate) fn inside(observation: &SemanticObservation, pixel: [f64; 2]) -> bool
 /// Localize an observation with the accepted points that project inside it.
 /// Pixel of a world point in `camera`, when in front of it.
 pub(crate) fn project(camera: &FrameCamera, point: [f64; 3]) -> Option<([f64; 2], f64)> {
-    let local = camera.camera_point(point);
+    project_local(camera, camera.camera_point(point))
+}
+
+pub(crate) fn project_local(camera: &FrameCamera, local: [f64; 3]) -> Option<([f64; 2], f64)> {
     (local[2] > 1.0e-9 && local.iter().all(|value| value.is_finite())).then(|| {
         (
             [

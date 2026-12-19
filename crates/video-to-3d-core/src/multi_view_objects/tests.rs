@@ -373,3 +373,79 @@ fn projected_depth_uses_triangle_interiors_and_inverse_depth() {
         assert!((depth - 4. / 3.).abs() < 1e-8);
     }
 }
+
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn visible_depth_is_invariant_to_hidden_tessellation_and_counts_misses() {
+    let cam = camera(0., 0);
+    let obs = sphere_mask(&cam, 0);
+    let view = View::new(&cam, &obs).unwrap();
+    let square = [
+        [-0.2, -0.2, 3.],
+        [0.2, -0.2, 3.],
+        [0.2, 0.2, 3.],
+        [-0.2, 0.2, 3.],
+    ];
+    let mut vertices = square.to_vec();
+    vertices.extend(square.map(|p| p.map(|v| v * 1.5)));
+    let mut faces = vec![[0, 1, 2], [0, 2, 3]];
+    let front = view.surface_depth(&vertices, &faces);
+    faces.extend([[4, 5, 6], [4, 6, 7], [4, 5, 6]]);
+    let both = view.surface_depth(&vertices, &faces);
+    assert!(front
+        .iter()
+        .zip(both)
+        .all(|(&a, b)| a == b || (a - b).abs() < 1e-10));
+    let mesh = HullMesh {
+        vertices,
+        triangles: faces,
+        validation: PlacementValidation {
+            verdict: PlacementVerdict::Approximate,
+            needs_review: true,
+            views: vec![],
+            reason: String::new(),
+        },
+    };
+    let mut errors = vec![];
+    view.depth_errors(
+        &mesh,
+        &[[0., 0., 3.], [0., 0., 4.5], [0.3, 0., 3.], [1., 0., 3.]],
+        &mut errors,
+    );
+    assert_eq!(errors.len(), 3);
+    assert!(errors[0] < 1e-9 && (errors[1] - 1.5).abs() < 1e-9 && errors[2].is_infinite());
+}
+
+#[test]
+fn close_triangle_crossing_camera_plane_keeps_visible_portion() {
+    let cam = camera(0., 0);
+    let obs = sphere_mask(&cam, 0);
+    let view = View::new(&cam, &obs).unwrap();
+    // At depth 0.5 the two cut edges already lie above the image.
+    let a = [-0.4, 0.3, 2.];
+    let b = [0.4, 0.3, 2.];
+    let c = [0., -0.8, -1.];
+    let render = |vertices: &[[f64; 3]], faces: &[[u32; 3]]| {
+        let mut pixels = vec![false; 96 * 96];
+        rasterize(
+            &view,
+            vertices.iter().copied(),
+            faces.iter().copied(),
+            |i, z| {
+                assert!(z.is_finite() && z > 0.);
+                pixels[i] = true;
+            },
+        );
+        pixels
+    };
+    let clipped = render(&[a, b, c], &[[0, 1, 2]]);
+    assert!(clipped[48 * 96 + 48]);
+    assert_eq!(
+        clipped,
+        render(
+            &[a, b, [0.2, -0.25, 0.5], [-0.2, -0.25, 0.5]],
+            &[[0, 1, 2], [0, 2, 3]]
+        )
+    );
+    assert!(!render(&[c, c, c], &[[0, 1, 2]]).into_iter().any(|b| b));
+}
