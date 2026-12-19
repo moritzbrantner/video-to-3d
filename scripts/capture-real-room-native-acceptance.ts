@@ -31,37 +31,39 @@ const browser = await chromium.launch({ channel: "chromium", headless: true });
 try {
   const page = await browser.newPage();
   await page.goto(`http://127.0.0.1:${server.port}`);
-  const captured = await page.evaluate(async () => {
+  const captured = await page.evaluate(async (plan: typeof expected.preparation.plan) => {
     const { sampleVideoWithInfo } = await import("/video.js");
     const response = await fetch("/carrier");
     if (!response.ok) throw new Error(`carrier HTTP ${response.status}`);
-    const result = await sampleVideoWithInfo(new File([await response.blob()], "approved-room.webm"));
+    const result = await sampleVideoWithInfo(new File([await response.blob()], "approved-room.webm"), plan);
     return { info: result.info, frames: await Promise.all(result.frames.map(async (frame: { width: number; height: number; rgba: Uint8Array; time: number; presentedTime: number; presentedTimeDecoded: boolean }) => ({
       width: frame.width, height: frame.height, requested_time: frame.time,
       presented_time: frame.presentedTime, presented_time_decoded: frame.presentedTimeDecoded,
       browser_hash: `sha256:${Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", frame.rgba))).map((byte) => byte.toString(16).padStart(2, "0")).join("")}`,
-      rgba: Array.from(frame.rgba),
+      // Avoid serializing millions of individual numbers through Playwright.
+      rgba: frame.rgba.toBase64(),
     }))) };
-  });
+  }, expected.preparation.plan);
   assert.equal(captured.info.displayWidth, 640);
   assert.equal(captured.info.displayHeight, 480);
   assert(Math.abs(captured.info.duration - 86.166667) <= 1 / 30);
   assert.equal(captured.frames.length, expected.preparation.plan.sampleCount);
-  const frames = captured.frames.map((frame: { width: number; height: number; rgba: number[]; browser_hash: string; requested_time: number; presented_time: number; presented_time_decoded: boolean }, index: number) => {
+  const frames = captured.frames.map((frame: { width: number; height: number; rgba: string; browser_hash: string; requested_time: number; presented_time: number; presented_time_decoded: boolean }, index: number) => {
     assert.equal(frame.width, 360);
     assert.equal(frame.height, 270);
-    assert.equal(frame.rgba.length, 360 * 270 * 4);
-    assert(frame.rgba.some((value) => value !== 0));
-    assert.equal(digest(Uint8Array.from(frame.rgba)), frame.browser_hash, "retained bytes must equal actual canvas bytes");
+    const rgba = Buffer.from(frame.rgba, "base64");
+    assert.equal(rgba.length, 360 * 270 * 4);
+    assert(rgba.some((value) => value !== 0));
+    assert.equal(digest(rgba), frame.browser_hash, "retained bytes must equal actual canvas bytes");
     assert(Math.abs(frame.requested_time - expected.preparation.plan.times[index]) <= 1 / 30);
-    assert.equal(frame.presented_time_decoded, true, "this fixed carrier must expose decoded timestamps");
+    assert.equal(frame.presented_time_decoded, true, `missing decoded timestamp at frame ${index}`);
     assert(Number.isFinite(frame.presented_time) && frame.presented_time >= 0 && frame.presented_time < captured.info.duration);
-    const { rgba, browser_hash, ...metadata } = frame;
+    const { rgba: encoded, browser_hash, ...metadata } = frame;
     return { ...metadata, frame_index: index, path: `frames/${String(index).padStart(3, "0")}.rgba`, byte_length: rgba.length, content_hash: browser_hash };
   });
   mkdirSync(resolve(output, "frames"), { recursive: true });
   for (const [index, frame] of frames.entries()) {
-    writeFileSync(resolve(output, frame.path), Uint8Array.from(captured.frames[index].rgba));
+    writeFileSync(resolve(output, frame.path), Buffer.from(captured.frames[index].rgba, "base64"));
   }
   const document = JSON.stringify({
     schema_version: 1, case_id: expected.id,
