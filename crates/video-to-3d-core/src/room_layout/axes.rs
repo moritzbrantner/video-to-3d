@@ -97,3 +97,65 @@ pub(super) fn estimate(
     let y = z.cross(&x);
     Ok(M::from_rows(&[x.transpose(), y.transpose(), z.transpose()]))
 }
+
+// An error of two degrees in the upright direction lifts small objects
+// clear of a long panel. Only correct shared drift on distinct surfaces.
+pub(super) fn consensus(spans: &[(usize, f64, &super::Fit)]) -> Option<(M, f64)> {
+    let &(axis, first, a) = spans.first()?;
+    if spans.len() < 2
+        || !spans.iter().any(|(_, _, b)| {
+            (a.center[1 - axis] - b.center[1 - axis]).abs()
+                > 0.5 * (a.size[1 - axis] + b.size[1 - axis])
+        })
+    {
+        return None;
+    }
+    if spans
+        .iter()
+        .any(|&(k, g, _)| k != axis || (g - first).abs() > 0.02)
+    {
+        return None;
+    }
+    // Correct only the drift shared by every surface.
+    if spans.iter().any(|(_, g, _)| g.signum() != first.signum()) {
+        return None;
+    }
+    let slope = spans
+        .iter()
+        .map(|(_, g, _)| *g)
+        .min_by(|a, b| a.abs().total_cmp(&b.abs()))?;
+    let angle = slope.atan();
+    let degrees = angle.to_degrees().abs();
+    if !(0.5..=3.).contains(&degrees) {
+        return None;
+    }
+    let (s, c) = angle.sin_cos();
+    let mut rotation = M::identity();
+    rotation[(axis, axis)] = c;
+    rotation[(2, 2)] = c;
+    rotation[(axis, 2)] = s;
+    rotation[(2, axis)] = -s;
+    Some((rotation, degrees))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn leveling_requires_separate_surfaces_with_consistent_slopes() {
+        let a = crate::room_layout::Fit {
+            center: V::zeros(),
+            size: V::new(1., 4., 0.1),
+            scale: 4.,
+            score: 0.9,
+            angle: 0,
+        };
+        let mut b = a.clone();
+        b.center.x = 1.2;
+        assert!(consensus(&[(1, 0.03, &a), (1, 0.03, &a)]).is_none());
+        assert!(consensus(&[(1, 0.03, &a), (1, -0.03, &b)]).is_none());
+        let (r, _) = consensus(&[(1, 0.03, &a), (1, 0.03, &b)]).unwrap();
+        assert!((r * V::new(0., 2., 0.06)).z.abs() < 1e-8);
+        assert!((r.determinant() - 1.).abs() < 1e-8);
+    }
+}

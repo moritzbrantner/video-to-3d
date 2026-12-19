@@ -68,6 +68,7 @@ pub(super) fn paint(
     cameras: &[FrameCamera],
     masks: &[mv::View<'_>],
     request: &ReconstructionRequest,
+    partial: bool,
 ) -> Result<Value, String> {
     let source = |i: usize| Source {
         view: &views[i],
@@ -81,6 +82,7 @@ pub(super) fn paint(
         .map(source)
         .collect();
     let mut corrections = vec![];
+    let mut inferred = None;
     let mut pixels = vec![[0u8; 4]; WIDTH * HEIGHT];
     let mut uv = vec![];
     let mut source_frames = vec![];
@@ -110,7 +112,9 @@ pub(super) fn paint(
             let ray = s.view.eye - (a + (u + v) * 0.5);
             u.cross(&v).normalize().dot(&ray.normalize()) < 0.4
         };
-        let compare = u.cross(&v).normalize().z > 0.95
+        let top = partial && u.cross(&v).normalize().z > 0.95;
+        let compare = !partial
+            && u.cross(&v).normalize().z > 0.95
             && ranked.len() >= 3
             && glancing(ranked[0].1)
             && held.quality(a, u, v) > 0.;
@@ -124,7 +128,7 @@ pub(super) fn paint(
                 for &(_, s) in &ranked {
                     if let Some(rgb) = s.color(p) {
                         samples.push(rgb);
-                        if !compare {
+                        if !compare && !top {
                             break;
                         }
                     }
@@ -132,6 +136,19 @@ pub(super) fn paint(
                 let Some(&original) = samples.first() else {
                     continue;
                 };
+                if top {
+                    // Ignore a lone glimpse at a silhouette edge. Keep
+                    // channel values together when choosing a median.
+                    if samples.len() >= 2 {
+                        samples.sort_by_key(|s| s.iter().map(|&x| u16::from(x)).sum::<u16>());
+                        tile_pixels.push((
+                            (y0 + y) * WIDTH + x0 + x,
+                            samples[samples.len() / 2],
+                            original,
+                        ));
+                    }
+                    continue;
+                }
                 let mut proposed = original;
                 if samples.len() >= 2 {
                     proposed = diffuse(&mut samples);
@@ -144,6 +161,9 @@ pub(super) fn paint(
                 }
                 tile_pixels.push(((y0 + y) * WIDTH + x0 + x, original, proposed));
             }
+        }
+        if top {
+            inferred = uniform_finish(&tile_pixels);
         }
         let improve = comparison.improves();
         if improve {
@@ -163,15 +183,47 @@ pub(super) fn paint(
     if observed == 0 {
         return Err("No visible face inside fitting masks".into());
     }
-    let mean = sums.map(|v| (v / observed) as u8);
+    let mean = inferred.unwrap_or_else(|| sums.map(|v| (v / observed) as u8));
     for p in &mut pixels {
         if p[3] == 0 {
             *p = [mean[0], mean[1], mean[2], 255];
+        } else if let Some(tone) = inferred {
+            for k in 0..3 {
+                p[k] = p[k].clamp(tone[k].saturating_sub(20), tone[k].saturating_add(20));
+            }
         }
     }
     let png =
         crate::textured_glb::encode_png_rgb(WIDTH as u32, HEIGHT as u32, pixels.as_flattened())?;
-    Ok(json!({"uv":uv,"png":png,"primary_frames":source_frames,"reduced_glare":corrections}))
+    let mut result =
+        json!({"uv":uv,"png":png,"primary_frames":source_frames,"reduced_glare":corrections});
+    if partial {
+        result["inferred_finish"] = json!(inferred.is_some());
+    }
+    Ok(result)
+}
+
+// A mostly uniform surface can be completed through small gaps
+// without copying the foreground objects onto its edges and underside.
+fn uniform_finish(samples: &[(usize, [u8; 3], [u8; 3])]) -> Option<[u8; 3]> {
+    let n = samples.len();
+    if n < TILE * TILE / 8 {
+        return None;
+    }
+    let mut tone = [0; 3];
+    for k in 0..3 {
+        let mut channel = samples.iter().map(|s| s.1[k]).collect::<Vec<_>>();
+        channel.sort_unstable();
+        // Median absolute deviation tolerates one-sided contamination
+        // from shadows without flattening a two-tone surface.
+        let median = channel[n / 2];
+        let close = channel.iter().filter(|v| v.abs_diff(median) <= 24).count();
+        if close <= n / 2 {
+            return None;
+        }
+        tone[k] = median;
+    }
+    Some(tone)
 }
 
 // A reflected window moves across a polished face as the camera moves.
@@ -210,6 +262,17 @@ impl Comparison {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn uniform_tone_requires_a_visible_majority() {
+        let n = TILE * TILE / 8;
+        let mut pixels = vec![(0, [180, 190, 200], [0; 3]); n];
+        assert_eq!(uniform_finish(&pixels[..n - 1]), None);
+        pixels[..n / 3].fill((0, [10, 20, 30], [0; 3]));
+        assert_eq!(uniform_finish(&pixels), Some([180, 190, 200]));
+        pixels[..n / 2].fill((0, [10, 20, 30], [0; 3]));
+        assert_eq!(uniform_finish(&pixels), None);
+    }
+
     #[test]
     fn changing_highlights_need_independent_improvement_over_enough_area() {
         let mut samples = [

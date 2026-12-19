@@ -19,7 +19,7 @@ def projected_image(mesh, tree, atlas):
     return node
 
 
-def sampled(w, vertices, faces, colors, smooth=False, atlas=None, backing=None):
+def sampled(w, vertices, faces, colors, smooth=False, atlas=None, backing=None, uprights=()):
     mesh = bpy.data.meshes.new('Sampled surface')
     mesh.from_pydata(vertices, [], faces)
     mesh.update()
@@ -41,6 +41,11 @@ def sampled(w, vertices, faces, colors, smooth=False, atlas=None, backing=None):
     obj = bpy.data.objects.new('Sampled shape', mesh)
     obj.parent = w.root
     bpy.context.scene.collection.objects.link(obj)
+    for part in uprights:
+        upright = sampled(w, part['vertices'], part['faces'], part['colors'])
+        upright.name = 'Inferred upright'
+        upright['component'] = 'upright'
+        upright['geometry_origin'] = part['origin']
     if backing:
         support = sampled(w, backing['vertices'], backing['faces'], None, atlas=backing['atlas'])
         support.name = 'Inferred backing'

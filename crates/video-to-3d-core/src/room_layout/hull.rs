@@ -4,10 +4,13 @@ use super::*;
 use crate::placement_validation::PlacedMesh;
 mod atlas;
 mod axial;
+mod component;
 mod contour;
 mod occlusion;
 mod planar;
+mod span;
 mod sweep;
+type Mesh = (Vec<[f64; 3]>, Vec<[u32; 3]>);
 pub(super) use atlas::tile_uv;
 pub(super) use planar::Solid;
 pub(super) use sweep::attach;
@@ -27,6 +30,8 @@ pub(super) struct Plane {
     pub contour: bool,
     pub occluded_frames: Vec<usize>,
     pub floor_contact: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub span: Option<span::Span>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -43,6 +48,7 @@ pub(super) struct Surface {
     pub atlas: Option<Value>,
     pub plane: Option<Plane>,
     pub profile: Option<Profile>,
+    pub removed_vertices: usize,
     pub origin: crate::EvidenceOrigin,
 }
 
@@ -68,6 +74,33 @@ pub(super) fn trim_partial_ends(views: &mut Vec<View>) -> Vec<usize> {
     }
     // Shared carving reserves the middle slot. The fitting sequence itself
     // stays in capture order when a different number was clipped at each end.
+    views.insert(views.len().div_ceil(2), held);
+    removed
+}
+
+// A detector may switch between the visible top and the supporting
+// structure near a track boundary. Require repeated weak endpoint masks,
+// and keep the original check view and every interior disagreement.
+pub(super) fn trim_weak_ends(
+    views: &mut Vec<View>,
+    confidence: impl Fn(usize) -> f64,
+) -> Vec<usize> {
+    if views.len() < 10 {
+        return vec![];
+    }
+    let held = views.remove(views.len() / 2);
+    let weak = |v: &&View| confidence(v.frame) < 0.70;
+    let run = |n: usize| if n >= 2 { n } else { 0 };
+    let left = run(views.iter().take_while(weak).count());
+    let right = run(views.iter().rev().take_while(weak).count());
+    let mut removed = vec![];
+    if left + right + 7 <= views.len()
+        && views[left].frame < held.frame
+        && views[views.len() - right - 1].frame > held.frame
+    {
+        removed.extend(views.drain(views.len() - right..).map(|v| v.frame));
+        removed.extend(views.drain(..left).map(|v| v.frame));
+    }
     views.insert(views.len().div_ceil(2), held);
     removed
 }
@@ -211,9 +244,23 @@ pub(super) fn carve(
         baseline,
         &constraints,
     );
+    let alternative = alternative.or_else(|| {
+        if constraints.contact.is_none() && baseline.is_none() {
+            span::fit(views, &masks, &checked, points, regions)
+        } else {
+            None
+        }
+    });
     let textured = alternative.and_then(|candidate| {
-        let atlas =
-            atlas::paint(&candidate.mesh.vertices, views, &cameras, &masks, request).ok()?;
+        let atlas = atlas::paint(
+            &candidate.mesh.vertices,
+            views,
+            &cameras,
+            &masks,
+            request,
+            candidate.plane.span.is_some(),
+        )
+        .ok()?;
         Some((candidate, atlas))
     });
     let mut profile = None;
@@ -267,6 +314,31 @@ pub(super) fn carve(
         }
         (mesh, original_score, None, None)
     };
+    let mut removed_vertices = 0;
+    let (mesh, score) = if plane.is_none() && profile.is_none() {
+        if let Some((vertices, triangles)) = component::dominant(&mesh.vertices, &mesh.triangles) {
+            let removed = mesh.vertices.len() - vertices.len();
+            if let Some((main, quality, check)) = validate_profile(
+                views,
+                &masks,
+                &checked,
+                points,
+                score - 0.10,
+                vertices,
+                triangles,
+            ) {
+                removed_vertices = removed;
+                result.holdout_mask_iou = Some(check);
+                (main, quality)
+            } else {
+                (mesh, score)
+            }
+        } else {
+            (mesh, score)
+        }
+    } else {
+        (mesh, score)
+    };
     let check = result.holdout_mask_iou.ok_or("Missing silhouette check")?;
     let sources = views
         .iter()
@@ -310,6 +382,7 @@ pub(super) fn carve(
             vertices,
             faces,
             colors,
+            removed_vertices,
             plane,
             profile,
             atlas,
