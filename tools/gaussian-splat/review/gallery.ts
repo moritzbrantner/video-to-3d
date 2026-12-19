@@ -39,7 +39,12 @@ function check(o: Assembly) {
   const info = recipe.diagnostics?.find((d: { track: string }) => d.track === o.id);
   const plane = info?.plane;
   const backing = info?.backing;
-  const method = plane?.surface_detail ? "<br>Thin surface detail · Contact and thickness inferred"
+  const fit = info?.depth_fit;
+  const percent = (n: number) => (100 * n).toFixed(1) + "%";
+  const method = fit ? (fit.slab ? "<br>Inferred top and thickness · " + percent(fit.adjusted_check) +
+    " excluding possible obstructions" : "<br>Carved from masks") + "<br>Depth fit from " + fit.landmarks +
+    " landmarks · Median fitting error " + percent(fit.before) + " → " + percent(fit.after) + " of face span"
+    : plane?.surface_detail ? "<br>Thin surface detail · Contact and thickness inferred"
     : plane
     ? (plane.contour ? "<br>Fitted from outlines · " : "<br>Fitted face · ") + (backing?.neighbors ? "inferred backing" : plane.back_landmarks ? "inferred depth" : "uncertain depth")
     : info?.axial ? "<br>Fitted rotational profile"

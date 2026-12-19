@@ -340,6 +340,9 @@ pub(super) fn assemble(
             row["removed_vertices"] = json!(surface.removed_vertices);
         }
         match surfaces.get(a.track.id).and_then(|s| s.profile) {
+            Some(hull::Profile::DepthFit(depth)) => {
+                row["depth_fit"] = json!(depth);
+            }
             Some(hull::Profile::Axial) => {
                 row["axial"] = json!(true);
                 profiles.push((a.base.z, a.base.z + a.dims.z));
@@ -372,6 +375,13 @@ pub(super) fn assemble(
         }
         let uprights = posts.remove(a.track.id);
         let mut fit_iou = a.score;
+        if let Some(hull::Profile::DepthFit(depth)) =
+            surfaces.get(a.track.id).and_then(|s| s.profile)
+        {
+            fit_iou = depth.raw_fit;
+            row["fit_iou"] = json!(fit_iou);
+        }
+
         if let Some(span) = surfaces
             .get(a.track.id)
             .and_then(|s| s.plane.as_ref())
@@ -422,7 +432,7 @@ pub(super) fn assemble(
                 cut.apply(&mut surface, a.dims);
                 bounds[0][2] += cut.bottom();
             }
-            params = json!({"vertices":surface.vertices,"faces":surface.faces,"colors":surface.colors,"smooth":surface.plane.is_none()});
+            params = json!({"vertices":surface.vertices,"faces":surface.faces,"colors":surface.colors,"smooth":surface.atlas.is_none()});
             if let Some(atlas) = surface.atlas {
                 params["atlas"] = atlas;
             }

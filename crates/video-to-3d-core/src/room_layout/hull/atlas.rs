@@ -62,6 +62,62 @@ pub(in crate::room_layout) fn tile_uv(tile: usize, size: usize, border: usize) -
     })
 }
 
+// Spread color only within this face. At coarser scales, larger gaps
+// inherit the surrounding tones without copying isolated sharp details.
+// Alpha records whether a texel has a source at the current resolution.
+fn fill_gaps(tile: &mut [[u8; 4]], side: usize) {
+    if side <= 1 || tile.iter().all(|p| p[3] != 0) {
+        return;
+    }
+    let half = side / 2;
+    let mut coarse = vec![[0u8; 4]; half * half];
+    for y in 0..half {
+        for x in 0..half {
+            let i = 2 * (y * side + x);
+            let mut sum = [0usize; 3];
+            let mut count = 0;
+            for j in [i, i + 1, i + side, i + side + 1] {
+                if tile[j][3] > 0 {
+                    for (dst, src) in sum.iter_mut().zip(tile[j]) {
+                        *dst += usize::from(src);
+                    }
+                    count += 1;
+                }
+            }
+            if count != 0 {
+                let rgb = sum.map(|c| (c / count) as u8);
+                coarse[y * half + x] = [rgb[0], rgb[1], rgb[2], 255];
+            }
+        }
+    }
+    fill_gaps(&mut coarse, half);
+    for (i, p) in tile.iter_mut().enumerate() {
+        if p[3] != 0 {
+            continue;
+        }
+        let (x, y) = (i % side, i / side);
+        let adjacent = |v: usize| {
+            if v.is_multiple_of(2) {
+                (v / 2).saturating_sub(1)
+            } else {
+                (v / 2 + 1).min(half - 1)
+            }
+        };
+        let base = coarse[y / 2 * half + x / 2];
+        let right = coarse[y / 2 * half + adjacent(x)];
+        let below = coarse[adjacent(y) * half + x / 2];
+        let corner = coarse[adjacent(y) * half + adjacent(x)];
+        for k in 0..4 {
+            p[k] = ((9 * u16::from(base[k])
+                + 3 * u16::from(right[k])
+                + 3 * u16::from(below[k])
+                + u16::from(corner[k])
+                + 8)
+                / 16) as u8;
+        }
+    }
+}
+
 pub(super) fn paint(
     vertices: &[[f64; 3]],
     views: &[View],
@@ -85,6 +141,7 @@ pub(super) fn paint(
         .collect();
     let mut corrections = vec![];
     let mut inferred = None;
+    let mut filled = false;
     let mut pixels = vec![[0u8; 4]; WIDTH * HEIGHT];
     let mut uv = vec![];
     let mut source_frames = vec![];
@@ -203,6 +260,20 @@ pub(super) fn paint(
             }
             observed += 1;
         }
+        if top && inferred.is_none() {
+            let rows = || (y0..y0 + TILE).map(|row| row * WIDTH + x0..row * WIDTH + x0 + TILE);
+            let mut tile = rows()
+                .flat_map(|r| pixels[r].iter().copied())
+                .collect::<Vec<_>>();
+            let known = tile.iter().filter(|p| p[3] > 0).count();
+            if (TILE * TILE / 8..TILE * TILE).contains(&known) {
+                fill_gaps(&mut tile, TILE);
+                for (range, row) in rows().zip(tile.as_chunks::<TILE>().0) {
+                    pixels[range].copy_from_slice(row);
+                }
+                filled = true;
+            }
+        }
     }
     if observed == 0 {
         return Err("No visible face inside fitting masks".into());
@@ -222,7 +293,7 @@ pub(super) fn paint(
     let mut result =
         json!({"uv":uv,"png":png,"primary_frames":source_frames,"reduced_glare":corrections});
     if partial {
-        result["inferred_finish"] = json!(upright || inferred.is_some());
+        result["inferred_finish"] = json!(upright || filled || inferred.is_some());
     }
     Ok(result)
 }
@@ -315,6 +386,20 @@ impl Comparison {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn color_pyramid_only_completes_unknown_pixels() {
+        let mut tile = [[0; 4]; 64];
+        fill_gaps(&mut tile, 8);
+        assert!(tile.iter().all(|p| p[3] == 0));
+        tile[0] = [255, 0, 0, 255];
+        tile[63] = [0, 0, 255, 255];
+        fill_gaps(&mut tile, 8);
+        assert_eq!(tile[0], [255, 0, 0, 255]);
+        assert_eq!(tile[63], [0, 0, 255, 255]);
+        assert!(tile.iter().all(|p| p[3] == 255 && p[1] == 0));
+        assert!(tile[1][0] > tile[62][0]);
+    }
+
     #[test]
     fn a_single_foreground_color_cannot_paint_a_panel() {
         assert_eq!(agreement(&[[0; 3], [200; 3]]), None);

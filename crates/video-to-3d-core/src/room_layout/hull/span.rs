@@ -13,7 +13,7 @@ pub(in crate::room_layout) struct Span {
     pub check: f64,
 }
 
-fn bounds(v: &View, mask: &SemanticMask, z: f64) -> Option<(V, V)> {
+pub(super) fn bounds(v: &View, mask: &SemanticMask, z: f64) -> Option<(V, V)> {
     let mut samples = [Vec::new(), Vec::new()];
     let step = (mask.width.max(mask.height) / 160).max(1) as usize;
     let mut start = 0;

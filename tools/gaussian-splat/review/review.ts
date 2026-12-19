@@ -18,6 +18,7 @@ type Panel = {
 type Diagnostic = {
   label: string; track: string; reason: string; held_iou?: number;
   removed_vertices?: number;
+  depth_fit?: { slab: boolean; landmarks: number; before: number; after: number; adjusted_check: number };
   inferred_finish?: boolean;
   uprights?: { check_frame: number }[];
   axial?: boolean;
@@ -248,8 +249,16 @@ async function start() {
         desc.textContent += plane
           ? (plane.contour ? " · Fitted from outlines · " : " · Flat face from ") + plane.landmarks + " landmarks" +
             (plane.back_landmarks ? " · Depth inferred from a nearby plane" : info?.backing?.neighbors ? "" : " · Depth uncertain")
+          : info?.depth_fit?.slab ? " · Inferred top and thickness"
           : info?.axial ? " · Rotation inferred from upright outlines"
           : info?.swept ? " · Round section inferred along a curved outline" : " · Carved from masks";
+        if (info?.depth_fit) {
+          const fit = info.depth_fit;
+          const percent = (n: number) => (n * 100).toFixed(1) + "%";
+          desc.textContent += " · Depth fit from " + fit.landmarks + " landmarks · Median fitting error " +
+            percent(fit.before) + " → " + percent(fit.after) + " of face span";
+          if (fit.slab) desc.textContent += " · Excluding possible obstructions " + percent(fit.adjusted_check);
+        }
         if (plane?.surface_detail) desc.textContent += " · Thin surface detail · Contact and thickness inferred";
         if (plane?.panel) {
           const p = plane.panel;

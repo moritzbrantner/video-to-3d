@@ -6,6 +6,7 @@ mod atlas;
 mod axial;
 mod component;
 mod contour;
+mod oblique;
 mod occlusion;
 mod panel;
 pub(super) use panel::recover_panels;
@@ -40,9 +41,10 @@ pub(super) struct Plane {
     pub panel: Option<panel::Panel>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 pub(super) enum Profile {
     Axial,
+    DepthFit(oblique::DepthFit),
     Sweep { attached: bool },
 }
 
@@ -270,7 +272,7 @@ pub(super) fn carve(
         Some((candidate, atlas))
     });
     let mut profile = None;
-    let (mesh, score, plane, atlas) = if let Some((candidate, atlas)) = textured {
+    let (mesh, score, plane, mut atlas) = if let Some((candidate, atlas)) = textured {
         result.holdout_frame = Some(views[views.len() / 2].frame);
         result.holdout_mask_iou = Some(candidate.check);
         (
@@ -345,11 +347,38 @@ pub(super) fn carve(
     } else {
         (mesh, score)
     };
+    let mut mesh = mesh;
+    let mut score = score;
+    if plane.is_none() && profile.is_none() {
+        if let Some((candidate, quality, depth)) =
+            oblique::fit(views, &masks, &checked, points, regions, (&mesh, score))
+        {
+            // A completed top has its own visibility and coverage checks.
+            // A compressed body should retain its original silhouette.
+            if depth.slab || depth.raw_check + 0.08 >= result.holdout_mask_iou.unwrap_or_default() {
+                if depth.slab {
+                    atlas = atlas::paint(
+                        &candidate.vertices,
+                        views,
+                        &cameras,
+                        &masks,
+                        request,
+                        Some(2),
+                    )
+                    .ok();
+                }
+                mesh = candidate;
+                score = quality;
+                profile = Some(Profile::DepthFit(depth));
+                result.holdout_mask_iou = Some(depth.raw_check);
+            }
+        }
+    }
     let check = result.holdout_mask_iou.ok_or("Missing silhouette check")?;
     let sources = views
         .iter()
         .enumerate()
-        .filter(|(i, _)| plane.is_none() && *i != masks.len() / 2)
+        .filter(|(i, _)| atlas.is_none() && *i != masks.len() / 2)
         .map(|(_, v)| observations[&v.frame]);
     let (colored, _, origin) = mv::checked_surface(
         &mesh,
