@@ -34,6 +34,7 @@ pub struct AppearanceCamera {
     rotation: [[f64; 3]; 3],
 }
 
+#[derive(Clone)]
 struct Track<'a> {
     id: &'a str,
     label: &'a str,
@@ -173,6 +174,7 @@ pub fn infer_with_catalog(
             tilt = Some(degrees);
         }
     }
+    hull::recover_panels(&mut solution, &regions, inventory, request);
     let Solution {
         tracks,
         diagnostics,

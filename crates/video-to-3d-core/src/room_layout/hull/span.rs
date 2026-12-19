@@ -242,22 +242,27 @@ fn estimate(
     Some(Estimate { solid, face, grade })
 }
 
-struct Visibility<'a> {
-    view: &'a View,
-    mask: &'a mv::View<'a>,
-    camera: &'a FrameCamera,
-    points: &'a [[f64; 3]],
-    regions: &'a [crate::SurfaceEvidenceRegion],
+pub(super) struct Visibility<'a> {
+    pub view: &'a View,
+    pub mask: &'a mv::View<'a>,
+    pub camera: &'a FrameCamera,
+    pub points: &'a [[f64; 3]],
+    pub regions: &'a [crate::SurfaceEvidenceRegion],
 }
 
 impl Visibility<'_> {
-    fn score(
+    pub fn score(
         &self,
         mask: &SemanticMask,
         depths: Vec<f64>,
+        use_envelope: bool,
         hidden: &mut BTreeMap<usize, Vec<bool>>,
     ) -> Option<[f64; 3]> {
-        let mut blocked = envelope(mask);
+        let mut blocked = if use_envelope {
+            envelope(mask)
+        } else {
+            vec![false; depths.len()]
+        };
 
         let mut start = 0;
         let mut intersection = 0;
@@ -297,7 +302,7 @@ impl Visibility<'_> {
                 if depths[j].is_finite() && depth < depths[j] * 0.96 && !self.mask.contains(p) {
                     patches.push((x as usize, y as usize));
                 }
-                if blocked[j]
+                if (blocked[j] || (!use_envelope && !self.mask.contains(p)))
                     && depths[j].is_finite()
                     && (region.reference_frame == Some(self.view.frame)
                         || region.source_frames.contains(&self.view.frame))
@@ -378,7 +383,7 @@ pub(super) fn fit(
             regions,
         };
         let depths = masks[i].surface_depth(&vertices, &triangles);
-        scores.push(visibility.score(obs.mask.as_ref()?, depths, &mut hidden)?);
+        scores.push(visibility.score(obs.mask.as_ref()?, depths, true, &mut hidden)?);
     }
     let mean = |k: usize| fitting().map(|i| scores[i][k]).sum::<f64>() / (views.len() - 1) as f64;
     let validation = solid.validate(masks, checked, points, &face, &hidden);
@@ -409,7 +414,9 @@ pub(super) fn fit(
             back_landmarks: 0,
             contour: false,
             floor_contact: false,
+            surface_detail: false,
             occluded_frames: hidden.into_keys().collect(),
+            panel: None,
             span: Some(Span {
                 grade,
                 raw_fit: mean(0),

@@ -7,6 +7,14 @@ import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
 type Mode = "mesh" | "splat" | "off";
 type Point = [number, number, number];
 type Region = { metric?: "silhouette" | "inset" | "box"; id: string; label: string; layer: "shell" | "object"; held_iou?: number; held_frame?: number };
+type Panel = {
+  other_track: string;
+  other_frame: number;
+  other_raw: number;
+  other_check: number;
+  check: number;
+  interior: number;
+};
 type Diagnostic = {
   label: string; track: string; reason: string; held_iou?: number;
   removed_vertices?: number;
@@ -17,7 +25,7 @@ type Diagnostic = {
   attached?: boolean;
   recess?: { insert?: string; host?: string; exposed_iou?: number; landmarks?: number };
   reduced_glare?: { face: number; before: number; after: number }[];
-  plane?: { span?: { check: number; coverage: number }; landmarks: number; back_landmarks: number; contour?: boolean; floor_contact?: boolean; occluded_frames?: number[] };
+  plane?: { surface_detail?: boolean; panel?: Panel; span?: { check: number; coverage: number }; landmarks: number; back_landmarks: number; contour?: boolean; floor_contact?: boolean; occluded_frames?: number[] };
   backing?: { front_iou?: number; reason?: string; neighbors?: number; matching?: number; checked?: number; floor_contact?: boolean };
   partial_frames?: number[];
 };
@@ -242,6 +250,14 @@ async function start() {
             (plane.back_landmarks ? " · Depth inferred from a nearby plane" : info?.backing?.neighbors ? "" : " · Depth uncertain")
           : info?.axial ? " · Rotation inferred from upright outlines"
           : info?.swept ? " · Round section inferred along a curved outline" : " · Carved from masks";
+        if (plane?.surface_detail) desc.textContent += " · Thin surface detail · Contact and thickness inferred";
+        if (plane?.panel) {
+          const p = plane.panel;
+          desc.textContent += " · Inferred panel joining " + id + " and " + p.other_track +
+            " · " + p.interior + " landmarks between ends · " + Math.round(100 * p.other_raw) +
+            "% silhouette overlap on frame " + p.other_frame + " · With possible obstructions excluded " +
+            Math.round(100 * p.check) + "% and " + Math.round(100 * p.other_check) + "%";
+        }
         if (plane?.span) {
           desc.textContent += " · Inferred horizontal surface · " + Math.round(100 * plane.span.coverage) +
             "% of mask covered · " + Math.round(100 * plane.span.check) +

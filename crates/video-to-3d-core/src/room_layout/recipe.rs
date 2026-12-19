@@ -100,6 +100,18 @@ fn hull_candidate<'a>(t: &'a Track<'a>, scale: f64, held: f64) -> Candidate<'a> 
     }
 }
 
+pub(super) fn selected_hulls<'a>(
+    tracks: impl Iterator<Item = (&'a Track<'a>, f64)>,
+    scale: f64,
+) -> Vec<Candidate<'a>> {
+    let candidates = tracks
+        .map(|(t, held)| hull_candidate(t, scale, held))
+        .collect();
+    let mut accepted = vec![];
+    choose(candidates, &mut accepted, &mut vec![]);
+    accepted
+}
+
 // Exclude rejected duplicates before selecting the lowest visible base.
 // An overextended rejected hull can otherwise leave every object floating.
 pub(super) fn visible_floor(
@@ -107,14 +119,11 @@ pub(super) fn visible_floor(
     surfaces: &BTreeMap<&str, hull::Surface>,
     scale: f64,
 ) -> Option<f64> {
-    let candidates = tracks
+    let hulls = tracks
         .iter()
         .filter(|t| t.spec.fit == Mode::Hull)
-        .map(|t| hull_candidate(t, scale, surfaces[t.id].check))
-        .collect();
-    let mut accepted = vec![];
-    choose(candidates, &mut accepted, &mut vec![]);
-    accepted
+        .map(|t| (t, surfaces[t.id].check));
+    selected_hulls(hulls, scale)
         .iter()
         .map(|a| (a.track.free.center.z - a.track.free.size.z * 0.5) / scale)
         .reduce(f64::min)
@@ -312,7 +321,9 @@ pub(super) fn assemble(
         if let Some(support) = supports.get(a.track.id) {
             row["support"] = support.clone();
         }
+        let mut surface_detail = false;
         if let Some(plane) = surfaces.get(a.track.id).and_then(|s| s.plane.as_ref()) {
+            surface_detail = plane.surface_detail;
             row["plane"] = json!(plane);
             if plane.axis != 2 && (plane.back_landmarks > 0 || plane.contour) {
                 let mut outward = V::zeros();
@@ -369,9 +380,20 @@ pub(super) fn assemble(
             fit_iou = span.raw_fit;
             row["fit_iou"] = json!(fit_iou);
         }
+        let panel = surfaces
+            .get(a.track.id)
+            .and_then(|s| s.plane.as_ref())
+            .and_then(|p| p.panel.as_ref());
+        if let Some(panel) = panel {
+            fit_iou = panel.raw_fit;
+            row["fit_iou"] = json!(fit_iou);
+        }
         let mut overlap = cut
             .and_then(|c| c.score)
             .unwrap_or_else(|| backing.as_ref().map_or(a.held, |b| b.overlap));
+        if let Some(panel) = panel {
+            overlap = panel.raw_check;
+        }
         if let Some(s) = &uprights {
             row["uprights"] = json!(s.evidence);
             overlap = s.overlap;
@@ -436,6 +458,9 @@ pub(super) fn assemble(
                 "Right"
             };
             label = format!("{side} {}", rule.name);
+        }
+        if surface_detail {
+            label = "surface detail".into();
         }
         let metric = if a.track.spec.fit == Mode::Hull {
             "silhouette"

@@ -7,6 +7,8 @@ mod axial;
 mod component;
 mod contour;
 mod occlusion;
+mod panel;
+pub(super) use panel::recover_panels;
 mod planar;
 mod span;
 mod sweep;
@@ -30,8 +32,12 @@ pub(super) struct Plane {
     pub contour: bool,
     pub occluded_frames: Vec<usize>,
     pub floor_contact: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub surface_detail: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub span: Option<span::Span>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub panel: Option<panel::Panel>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -258,7 +264,7 @@ pub(super) fn carve(
             &cameras,
             &masks,
             request,
-            candidate.plane.span.is_some(),
+            candidate.plane.span.as_ref().map(|_| 2),
         )
         .ok()?;
         Some((candidate, atlas))

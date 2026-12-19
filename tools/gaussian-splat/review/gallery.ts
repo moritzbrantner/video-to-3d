@@ -39,13 +39,19 @@ function check(o: Assembly) {
   const info = recipe.diagnostics?.find((d: { track: string }) => d.track === o.id);
   const plane = info?.plane;
   const backing = info?.backing;
-  const method = plane
+  const method = plane?.surface_detail ? "<br>Thin surface detail · Contact and thickness inferred"
+    : plane
     ? (plane.contour ? "<br>Fitted from outlines · " : "<br>Fitted face · ") + (backing?.neighbors ? "inferred backing" : plane.back_landmarks ? "inferred depth" : "uncertain depth")
     : info?.axial ? "<br>Fitted rotational profile"
     : info?.swept ? "<br>Fitted curved tube" + (info.attached ? " · Seated on support" : " · Contact uncertain")
     : extent === "silhouette" ? "<br>Carved from masks" : "";
   const recess = info?.recess?.host ? "<br>Inferred recess · Bottom uncertain"
     : info?.recess?.insert ? "<br>Inferred pocket" : "";
+  const panel = plane?.panel;
+  const joined = panel ? "<br>Inferred from opposite ends · " + panel.interior + " landmarks between ends" +
+    "<br>Frame " + panel.other_frame + " · " + Math.round(100 * panel.other_raw) +
+    "% silhouette overlap<br>Excluding possible obstructions · " + Math.round(100 * panel.check) +
+    "% and " + Math.round(100 * panel.other_check) + "%" : "";
   const span = plane?.span ? "<br>Inferred surface · " + Math.round(100 * plane.span.check) +
     "% top overlap with possible obstructions excluded · Thickness uncertain" +
     (info.uprights?.length ? "<br>" + info.uprights.length + " inferred uprights" : "<br>No supports confirmed") : "";
@@ -54,7 +60,7 @@ function check(o: Assembly) {
   const glare = info?.reduced_glare?.length ? "<br>Reduced glare across views" : "";
   const front = backing?.front_iou === undefined ? "" : "<br>Front alone " + Math.round(100 * backing.front_iou) + "%";
   const contact = plane?.floor_contact || info?.backing?.floor_contact ? "<br>Inferred floor contact" : "";
-  return `<div class="check">${link}<span>${o.id} · Frame ${o.held_frame}<br>${Math.round(100 * o.held_iou)}% ${extent} overlap${front}${method}${contact}${glare}${recess}${span}${finish}${trimmed}</span></div>`;
+  return `<div class="check">${link}<span>${o.id} · Frame ${o.held_frame}<br>${Math.round(100 * o.held_iou)}% ${extent} overlap${front}${method}${contact}${glare}${recess}${joined}${span}${finish}${trimmed}</span></div>`;
 }
 const html = `<!doctype html><html lang="en"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">

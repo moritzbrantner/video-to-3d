@@ -68,8 +68,10 @@ pub(super) fn paint(
     cameras: &[FrameCamera],
     masks: &[mv::View<'_>],
     request: &ReconstructionRequest,
-    partial: bool,
+    partial_axis: Option<usize>,
 ) -> Result<Value, String> {
+    let partial = partial_axis.is_some();
+    let upright = partial_axis.is_some_and(|k| k != 2);
     let source = |i: usize| Source {
         view: &views[i],
         camera: &cameras[i],
@@ -112,7 +114,7 @@ pub(super) fn paint(
             let ray = s.view.eye - (a + (u + v) * 0.5);
             u.cross(&v).normalize().dot(&ray.normalize()) < 0.4
         };
-        let top = partial && u.cross(&v).normalize().z > 0.95;
+        let top = partial_axis == Some(2) && u.cross(&v).normalize().z > 0.95;
         let compare = !partial
             && u.cross(&v).normalize().z > 0.95
             && ranked.len() >= 3
@@ -128,7 +130,7 @@ pub(super) fn paint(
                 for &(_, s) in &ranked {
                     if let Some(rgb) = s.color(p) {
                         samples.push(rgb);
-                        if !compare && !top {
+                        if !compare && !top && !upright {
                             break;
                         }
                     }
@@ -136,6 +138,12 @@ pub(super) fn paint(
                 let Some(&original) = samples.first() else {
                     continue;
                 };
+                if upright {
+                    if let Some(tone) = agreement(&samples) {
+                        tile_pixels.push(((y0 + y) * WIDTH + x0 + x, tone, original));
+                    }
+                    continue;
+                }
                 if top {
                     // Ignore a lone glimpse at a silhouette edge. Keep
                     // channel values together when choosing a median.
@@ -160,6 +168,22 @@ pub(super) fn paint(
                     }
                 }
                 tile_pixels.push(((y0 + y) * WIDTH + x0 + x, original, proposed));
+            }
+        }
+        if upright {
+            // Very sparse agreement is insufficient to identify markings.
+            // Use the common fallback for the entire unknown face.
+            let Some(tone) = dominant(&tile_pixels) else {
+                continue;
+            };
+            for pixel in &mut tile_pixels {
+                for (channel, mid) in pixel.1.iter_mut().zip(tone) {
+                    *channel = (*channel).clamp(mid.saturating_sub(14), mid.saturating_add(14));
+                }
+            }
+            for row in y0..y0 + TILE {
+                pixels[row * WIDTH + x0..row * WIDTH + x0 + TILE]
+                    .fill([tone[0], tone[1], tone[2], 255]);
             }
         }
         if top {
@@ -198,9 +222,38 @@ pub(super) fn paint(
     let mut result =
         json!({"uv":uv,"png":png,"primary_frames":source_frames,"reduced_glare":corrections});
     if partial {
-        result["inferred_finish"] = json!(inferred.is_some());
+        result["inferred_finish"] = json!(upright || inferred.is_some());
     }
     Ok(result)
+}
+
+// A second view must agree before a texel on an inferred panel
+// can be painted. A single foreground leak must not paint the back.
+fn agreement(samples: &[[u8; 3]]) -> Option<[u8; 3]> {
+    let mut best = None;
+    let mut count = 1;
+    for rgb in samples {
+        let n = samples
+            .iter()
+            .filter(|other| (0..3).all(|k| rgb[k].abs_diff(other[k]) <= 22))
+            .count();
+        if n > count {
+            best = Some(*rgb);
+            count = n;
+        }
+    }
+    best
+}
+
+fn dominant(samples: &[(usize, [u8; 3], [u8; 3])]) -> Option<[u8; 3]> {
+    if samples.len() < TILE * TILE / 32 {
+        return None;
+    }
+    Some([0, 1, 2].map(|k| {
+        let mut channel = samples.iter().map(|s| s.1[k]).collect::<Vec<_>>();
+        let i = channel.len() / 2;
+        *channel.select_nth_unstable(i).1
+    }))
 }
 
 // A mostly uniform surface can be completed through small gaps
@@ -262,6 +315,12 @@ impl Comparison {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_single_foreground_color_cannot_paint_a_panel() {
+        assert_eq!(agreement(&[[0; 3], [200; 3]]), None);
+        assert_eq!(agreement(&[[12; 3], [170; 3], [175; 3]]), Some([170; 3]));
+    }
+
     #[test]
     fn uniform_tone_requires_a_visible_majority() {
         let n = TILE * TILE / 8;

@@ -453,7 +453,9 @@ pub(super) fn fit_solid(
                 contour: solid.contour,
                 occluded_frames,
                 floor_contact: constraints.contact.is_some(),
+                surface_detail: false,
                 span: None,
+                panel: None,
             },
         })
     };
