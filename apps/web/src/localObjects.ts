@@ -33,21 +33,38 @@ export type CatalogReview = {
   }[];
 };
 
-export async function readSurface(response: Response): Promise<{ blob: Blob; catalog?: CatalogReview }> {
+export type OutlineReview = {
+  blob: Blob | null;
+  error: string | null;
+  items: {
+    object: string; label: string; camera: Pick<EvidenceCamera, "frame_index" | "rotation" | "translation"> & { focal_pixels: number };
+    bbox: number[]; depth: number; anchors: number; coverage: number; checks: [number, number][];
+    triangles: number; edges: number; reason: string;
+  }[];
+};
+
+export async function readSurface(response: Response): Promise<{ blob: Blob; catalog?: CatalogReview; outlines?: OutlineReview }> {
   if (!response.headers.get("Content-Type")?.startsWith("multipart/form-data")) {
     return { blob: await response.blob() };
   }
   const form = await response.formData();
   const blob = form.get("surface");
   if (!(blob instanceof Blob)) { throw new Error("Missing source surface."); }
-  const variant = form.get("catalog");
-  const matches = JSON.parse(String(form.get("matches")));
-  const error = form.get("error");
-  return { blob, catalog: {
-    blob: variant instanceof Blob ? variant : null,
-    error: typeof error === "string" ? error : null,
-    matches,
-  } };
+  const file = (key: string) => {
+    const value = form.get(key);
+    return value instanceof Blob ? value : null;
+  };
+  return {
+    blob,
+    catalog: form.has("matches") ? {
+      blob: file("catalog"), error: form.get("error") as string | null,
+      matches: JSON.parse(String(form.get("matches"))),
+    } : undefined,
+    outlines: form.has("outlines") ? {
+      blob: file("outlineScene"), error: form.get("outlineError") as string | null,
+      items: JSON.parse(String(form.get("outlines"))),
+    } : undefined,
+  };
 }
 
 /** Preserve every observed export. Only request a separate estimate for weak coverage. */
@@ -137,7 +154,7 @@ export async function reconstructStudioFrames(
       if (!Number.isSafeInteger(verified) || verified < result.mesh_triangles.length) {
         throw new Error(`COLMAP verified ${verified} triangles before merging views. Rust recovered ${result.mesh_triangles.length} triangles from the same registered cameras.`);
       }
-      const { blob: nativeSurface, catalog } = await readSurface(response);
+      const { blob: nativeSurface, catalog, outlines } = await readSurface(response);
       const report = response.headers.get("X-Video-To-3D-Dense-Report");
       onStatus(status + " COLMAP dense geometry passed Rust validation." + (report ? " " + report : ""));
       const referenceViews = Number(response.headers.get("X-Video-To-3D-Dense-References"));
@@ -145,7 +162,7 @@ export async function reconstructStudioFrames(
         throw new Error("Missing COLMAP surface reference count.");
       }
       const coverage = Number(response.headers.get("X-Video-To-3D-Dense-Coverage") ?? 1);
-      return { result, nativeSurface, referenceViews, coverage, calibration, catalog };
+      return { result, nativeSurface, referenceViews, coverage, calibration, catalog, outlines };
     } catch (cause) {
       onStatus(status + " Using Rust surfaces. " + (cause instanceof Error ? cause.message : String(cause)));
       return { result, nativeSurface: null, calibration };

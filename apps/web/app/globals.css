@@ -112,6 +112,9 @@ td { color: #d6e2e7; }
 tr:first-child th, tr:first-child td { border-top: 0; }
 footer { padding: 30px 0 8px; color: #6f8995; font-size: 0.8rem; text-align: center; }
 
+@media (min-width: 861px) {
+  .viewer-panel { position: sticky; top: 16px; align-self: start; }
+}
 @media (max-width: 860px) {
   main { width: min(100% - 20px, 1220px); padding-top: 28px; }
   .hero { grid-template-columns: 1fr; align-items: start; gap: 22px; }
