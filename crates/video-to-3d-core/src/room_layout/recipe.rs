@@ -5,6 +5,7 @@ use catalog::{depth, right, Candidate};
 mod backing;
 mod paint;
 mod recess;
+mod relief;
 mod shell;
 mod uprights;
 mod wall_patch;
@@ -462,6 +463,16 @@ pub(super) fn assemble(
         if let Some(info) = completion.diagnostics.remove(a.track.id) {
             row["backing"] = info;
         }
+        let relief = if cut.is_none() {
+            surfaces
+                .get_mut(a.track.id)
+                .and_then(|surface| relief::infer(a, surface, request, inventory))
+        } else {
+            None
+        };
+        if let Some(parts) = &relief {
+            row["relief"] = json!(parts.evidence);
+        }
         diagnostics.push(row);
         let (lo, hi) = a.bounds();
         let pad = (hi - lo) * 0.035;
@@ -489,6 +500,10 @@ pub(super) fn assemble(
             if let Some(s) = uprights {
                 params["uprights"] = json!(s.meshes);
                 bounds.extend(s.bounds);
+            }
+            if let Some(parts) = relief {
+                params["relief"] = json!(parts.meshes);
+                bounds.extend(parts.bounds);
             }
             if let Some(body) = backing {
                 bounds.push(body.extent);
@@ -541,6 +556,9 @@ pub(super) fn assemble(
         objects.push(json!({"id":a.track.id,"geometry_origin":origin,"metric":metric,"label":label,"source_label":a.track.label,"kind":a.kind,"position":a.base.as_slice(),
             "angle":a.angle,"layer":"object","params":params,"bounds":bounds,
             "fit_iou":fit_iou,"held_iou":overlap,"held_frame":a.track.held.frame,"held_bounds":a.track.held.bounds}));
+    }
+    if diagnostics.iter().any(|d| d["relief"].is_array()) {
+        assumption.push_str(" Repeated image features support the raised details. Their shape, depth, finish and colors behind them are inferred.");
     }
     // Express all original Brush records in the room frame without transforming
     // the PLY buffers. The registration's first baseline has length one.

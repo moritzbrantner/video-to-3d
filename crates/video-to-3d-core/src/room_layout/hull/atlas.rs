@@ -411,6 +411,51 @@ pub(super) fn project_tiles(corners: &[[f64; 3]], mesh: &mv::HullMesh) -> Vec<[f
     uv
 }
 
+// Transfer the original face highlight to its own editable child. Fill
+// its footprint from the two flanks in the same rectified tile so moving
+// the child does not expose a baked duplicate. Source frames stay intact.
+pub(in crate::room_layout) fn separate(
+    atlas: &mut Value,
+    tile: usize,
+    mut edit: impl FnMut(usize, &mut [[u8; 3]]),
+) -> Option<()> {
+    atlas["primary_frames"].get(tile)?.as_u64()?;
+    let bytes = atlas["png"]
+        .as_array()?
+        .iter()
+        .map(|n| u8::try_from(n.as_u64()?).ok())
+        .collect::<Option<Vec<_>>>()?;
+    let mut rgb = crate::scene_artifacts::decode_png_rgb8_with_cancel(
+        &bytes,
+        WIDTH as u32,
+        HEIGHT as u32,
+        || false,
+    )
+    .ok()?;
+    let (data, _) = rgb.as_chunks_mut::<3>();
+    let side = TILE - 2 * BORDER;
+    let offset = (tile / 3 * TILE + BORDER) * WIDTH + tile % 3 * TILE + BORDER;
+    let rows = || (0..side).map(|y| offset + y * WIDTH..offset + y * WIDTH + side);
+    let mut face = rows()
+        .flat_map(|row| data[row].iter().copied())
+        .collect::<Vec<_>>();
+    edit(side, &mut face);
+    for (row, src) in rows().zip(face.chunks_exact(side)) {
+        data[row].copy_from_slice(src);
+    }
+    let rgba = data
+        .iter()
+        .map(|&[r, g, b]| [r, g, b, 255])
+        .collect::<Vec<_>>();
+    atlas["png"] = json!(crate::textured_glb::encode_png_rgb(
+        WIDTH as u32,
+        HEIGHT as u32,
+        rgba.as_flattened()
+    )
+    .ok()?);
+    Some(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
