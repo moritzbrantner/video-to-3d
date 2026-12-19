@@ -1,0 +1,252 @@
+//! Infer editable catalog placements from tracked silhouettes in the validated
+//! camera gauge. Outputs are proposals, separate from observed scene geometry.
+use crate::{
+    registered_sparse::RegisteredSparseInput,
+    scene_project::ContentHash,
+    semantic_inventory::{SemanticInventoryArtifact, SemanticMask},
+    ReconstructionRequest,
+};
+use nalgebra::{Matrix3, Vector3};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+
+mod axes;
+mod hull;
+mod profile;
+mod relations;
+pub use profile::{Catalog, DEFAULT_CATALOG};
+use profile::{Mode, Model};
+mod catalog;
+mod fit;
+mod recipe;
+use fit::{Fit, View};
+type V = Vector3<f64>;
+type M = Matrix3<f64>;
+
+/// Camera centers and world-to-camera rotations from the *prepared* Brush scene.
+#[derive(Deserialize)]
+pub struct AppearanceCamera {
+    frame: usize,
+    eye: [f64; 3],
+    rotation: [[f64; 3]; 3],
+}
+
+struct Track<'a> {
+    id: &'a str,
+    label: &'a str,
+    spec: &'a Model,
+    views: Vec<View>,
+    masks: BTreeMap<usize, &'a SemanticMask>,
+    held: View,
+    model: V,
+    free: Fit,
+}
+struct Basis {
+    origin: V,
+    rotation: M,
+    baseline: f64,
+}
+
+fn gauge(
+    appearance: &[AppearanceCamera],
+    cameras: &[crate::multi_view::RegisteredCamera],
+) -> Result<Basis, String> {
+    let lookup: BTreeMap<_, _> = appearance.iter().map(|a| (a.frame, a)).collect();
+    if cameras.len() < 3 || lookup.len() != cameras.len() || appearance.len() != cameras.len() {
+        return Err("Expected identical registered and appearance frames".into());
+    }
+    let get = |i: usize| {
+        lookup
+            .get(&cameras[i].frame_index)
+            .ok_or("Missing appearance pose")
+    };
+    let first = get(0)?;
+    let origin = V::from(first.eye);
+    let rotation = M::from_fn(|r, c| first.rotation[r][c]);
+    let baseline = (V::from(get(1)?.eye) - origin).norm();
+    if (rotation.transpose() * rotation - M::identity()).norm() > 1e-5
+        || baseline < 1e-8
+        || !baseline.is_finite()
+        || (rotation.determinant() - 1.).abs() > 1e-5
+    {
+        return Err("Invalid appearance gauge".into());
+    }
+    for (i, c) in cameras.iter().enumerate() {
+        let a = get(i)?;
+        let r = M::from_fn(|i, j| a.rotation[i][j]);
+        if (c.rotation * rotation - r).norm() > 1e-5
+            || (rotation * (V::from(a.eye) - origin) / baseline - c.camera_center()).norm() > 1e-5
+        {
+            return Err(format!(
+                "Appearance pose differs from registration at frame {}",
+                a.frame
+            ));
+        }
+    }
+    Ok(Basis {
+        origin,
+        rotation,
+        baseline,
+    })
+}
+
+/// Fit with the bundled data. Use `infer_with_catalog` for other vocabularies
+/// or an empty model list to reconstruct from silhouettes alone.
+pub fn infer(
+    request: &ReconstructionRequest,
+    registration: RegisteredSparseInput,
+    inventory: &SemanticInventoryArtifact,
+    appearance: &[AppearanceCamera],
+) -> Result<Value, String> {
+    infer_with_catalog(
+        request,
+        registration,
+        inventory,
+        &Catalog::from_json(DEFAULT_CATALOG)?,
+        appearance,
+    )
+}
+
+pub fn infer_with_catalog(
+    request: &ReconstructionRequest,
+    registration: RegisteredSparseInput,
+    inventory: &SemanticInventoryArtifact,
+    catalog: &Catalog,
+    appearance: &[AppearanceCamera],
+) -> Result<Value, String> {
+    inventory.validate()?;
+    if let Some(reason) = &inventory.unavailable_reason {
+        return Err(reason.clone());
+    }
+    for item in &inventory.frames {
+        let f = request
+            .frames
+            .get(item.frame_index)
+            .ok_or("Semantic frame absent from shot")?;
+        if item.width != f.width
+            || item.height != f.height
+            || item.content_hash != ContentHash::of_bytes(&f.rgba)
+        {
+            return Err(format!(
+                "Semantic pixels differ at frame {}",
+                item.frame_index
+            ));
+        }
+    }
+    // This checks the exact frame bytes, pose gauge and feature tracks and
+    // passes the resulting cameras through ReconstructionEvidenceView.
+    let sparse = registration.sparse(request)?;
+    let cameras: Vec<_> = sparse
+        .final_cameras
+        .iter()
+        .map(|v| v.registered())
+        .collect();
+    let basis = gauge(appearance, &cameras)?;
+    let f = f64::from(sparse.focal_length_pixels);
+    let axes = axes::estimate(&cameras, &request.frames, f)?;
+    let obs: BTreeMap<_, _> = inventory.observations.iter().map(|o| (&o.id, o)).collect();
+    let mut tracks = Vec::new();
+    let mut diagnostics = Vec::new();
+    let unknown = Model::unconstrained();
+    let mut surfaces = BTreeMap::new();
+    let mut landmarks = None;
+    for t in &inventory.tracks {
+        let spec = catalog.find(&t.label).unwrap_or(&unknown);
+        let model = V::from(spec.size);
+        let mut views: Vec<_> = t
+            .observations
+            .iter()
+            .filter_map(|id| {
+                let o = obs.get(id)?;
+                let cam = cameras.iter().find(|c| c.frame_index == o.frame_index)?;
+                let mask = o.mask.as_ref()?;
+                if o.mask_confidence? < 0.5 {
+                    return None;
+                }
+                Some(View {
+                    frame: o.frame_index,
+                    eye: axes * cam.camera_center(),
+                    rotation: cam.rotation * axes.transpose(),
+                    f,
+                    size: [f64::from(mask.width), f64::from(mask.height)],
+                    bounds: mask.foreground_bounds()?,
+                })
+            })
+            .collect();
+        views.sort_by_key(|v| v.frame);
+        if views.len() < 4 {
+            diagnostics.push(json!({"track":t.id,"label":t.label,"reason":"need three registered masks and a check view"}));
+            continue;
+        }
+        let middle = views.len() / 2;
+        let mut masks = BTreeMap::new();
+        let (held, free) = if spec.fit == Mode::Hull {
+            let observations = t
+                .observations
+                .iter()
+                .map(|id| obs[id])
+                .map(|o| (o.frame_index, o))
+                .collect();
+            let points = landmarks.get_or_insert_with(|| {
+                sparse
+                    .points
+                    .iter()
+                    .map(|p| (axes * V::new(p.x as f64, p.y as f64, p.z as f64)).into())
+                    .collect::<Vec<[f64; 3]>>()
+            });
+            match hull::carve(&views, &observations, points, request) {
+                Ok((fit, surface)) => {
+                    for v in &views {
+                        if v.frame != views[middle].frame {
+                            if let Some(mask) = &observations[&v.frame].mask {
+                                masks.insert(v.frame, mask);
+                            }
+                        }
+                    }
+                    surfaces.insert(t.id.as_str(), surface);
+                    (views.remove(middle), fit)
+                }
+                Err(reason) => {
+                    diagnostics.push(json!({"track":t.id,"label":t.label,"reason":reason}));
+                    continue;
+                }
+            }
+        } else {
+            // Reserve an interior frame without reducing the temporal baseline.
+            let held = views.remove(if views.len() > 10 {
+                views.len() / 3
+            } else {
+                middle
+            });
+            let Some(free) = fit::fit(&views, model, None, 0.15) else {
+                diagnostics.push(json!({"track":t.id,"label":t.label,"reason":"need three registered masks with independent constraints"}));
+                continue;
+            };
+            (held, free)
+        };
+        tracks.push(Track {
+            id: &t.id,
+            label: &t.label,
+            spec,
+            masks,
+            views,
+            held,
+            model,
+            free,
+        });
+    }
+    let scene = recipe::Scene {
+        axes,
+        basis: &basis,
+        cameras: &cameras,
+        request,
+        inventory,
+        catalog,
+        surfaces,
+    };
+    recipe::assemble(tracks, diagnostics, scene)
+}
+
+#[cfg(test)]
+mod tests;

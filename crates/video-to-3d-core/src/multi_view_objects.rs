@@ -17,9 +17,12 @@ mod export;
 pub mod outlines;
 mod plane;
 pub(crate) mod stereo;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use export::{checked_surface, ColorGaps};
 pub use export::{hull_glb, FramePixels};
 use plane::plane_patch;
 
+#[derive(Default)]
 pub struct HullOutcome {
     pub object: String,
     pub label: String,
@@ -147,6 +150,7 @@ pub fn reconstruct_hulls_with_frames(
                     obj.category == ObjectCategory::Structure,
                     &mut outcome,
                     frames,
+                    Carving::Consensus,
                 )
             };
             if let Err(reason) = attempt {
@@ -214,12 +218,20 @@ fn triangulated_depth(views: &[&View<'_>], reference: &FrameCamera) -> Option<f6
     Some(project(reference, p)?.1)
 }
 
-fn reconstruct_one(
+#[derive(Clone, Copy)]
+pub(crate) enum Carving {
+    Consensus,
+    #[cfg(not(target_arch = "wasm32"))]
+    Intersection,
+}
+
+pub(crate) fn reconstruct_one(
     views: &[View<'_>],
     points: &[[f64; 3]],
     architecture: bool,
     outcome: &mut HullOutcome,
     frames: &[FramePixels<'_>],
+    carving: Carving,
 ) -> Result<(), &'static str> {
     // Reserve one view in temporal order, away from the endpoints used for baseline.
     // It constrains neither the volume bounds nor the carved shape.
@@ -343,12 +355,22 @@ fn reconstruct_one(
                             inside += usize::from(vote);
                         }
                     }
-                    occupied[x + resolution * (y + resolution * z)] =
-                        inside >= 2 && inside * 5 >= available * 4;
+                    occupied[x + resolution * (y + resolution * z)] = inside >= 2
+                        && match carving {
+                            Carving::Consensus => inside * 5 >= available * 4,
+                            #[cfg(not(target_arch = "wasm32"))]
+                            Carving::Intersection => inside == available,
+                        };
                 }
             }
         }
         let (vertices, triangles) = surface_nets(&occupied, resolution, world);
+        #[cfg(not(target_arch = "wasm32"))]
+        let vertices = if matches!(carving, Carving::Intersection) {
+            relax(vertices, &triangles, step)
+        } else {
+            vertices
+        };
         (
             vertices,
             triangles,
@@ -404,6 +426,31 @@ fn reconstruct_one(
     Ok(())
 }
 
+/// Reduce lattice stair steps before reprojection. Local averaging cannot
+/// move a vertex farther than half a cell from its original intersection.
+#[cfg(not(target_arch = "wasm32"))]
+fn relax(mut vertices: Vec<[f64; 3]>, faces: &[[u32; 3]], step: f64) -> Vec<[f64; 3]> {
+    let initial = vertices.clone();
+    let mut sums = vec![(Vector3::zeros(), 0.); vertices.len()];
+    for _ in 0..5 {
+        sums.fill((Vector3::zeros(), 0.));
+        for &[a, b, c] in faces {
+            for (i, j) in [(a, b), (b, c), (c, a)] {
+                sums[i as usize].0 += Vector3::from(vertices[j as usize]);
+                sums[i as usize].1 += 1.;
+            }
+        }
+        for ((p, &origin), &(sum, count)) in vertices.iter_mut().zip(&initial).zip(&sums) {
+            if count > 0. {
+                let target = (Vector3::from(*p) + sum / count) * 0.5;
+                let origin = Vector3::from(origin);
+                *p = (origin + (target - origin).cap_magnitude(step * 0.5)).into();
+            }
+        }
+    }
+    vertices
+}
+
 // One surface vertex per boundary cell at the mean of its crossed edges.
 // The four cells around each sign-changing lattice edge form a quad.
 fn surface_nets(
@@ -444,12 +491,18 @@ fn surface_nets(
         }
     }
     let mut faces = Vec::new();
-    for z in 1..n - 1 {
-        for y in 1..n - 1 {
-            for x in 1..n - 1 {
+    // Edges from the empty border into the first occupied layer also
+    // cross the surface. The two perpendicular cell offsets must exist.
+    for z in 0..n - 1 {
+        for y in 0..n - 1 {
+            for x in 0..n - 1 {
                 let i = x + n * (y + n * z);
                 for axis in 0..3 {
                     if field[i] == field[i + stride[axis]] {
+                        continue;
+                    }
+                    let xyz = [x, y, z];
+                    if xyz[(axis + 1) % 3] == 0 || xyz[(axis + 2) % 3] == 0 {
                         continue;
                     }
                     let a = stride[(axis + 1) % 3];
@@ -486,9 +539,6 @@ fn raster_iou(
     vertices: impl Iterator<Item = [f64; 3]>,
     faces: impl Iterator<Item = [u32; 3]>,
 ) -> f64 {
-    let uv: Vec<_> = vertices
-        .map(|p| project(view.cam, p).map(|(uv, _)| uv))
-        .collect();
     let mut raster = vec![false; view.mask.len()];
     let mut intersection = 0;
     let mut union: usize = view
@@ -502,11 +552,30 @@ fn raster_iou(
         .step_by(2)
         .map(|&n| n as usize)
         .sum();
+    rasterize(view, vertices, faces, |index, _| {
+        if !raster[index] {
+            raster[index] = true;
+            intersection += usize::from(view.mask[index]);
+            union += usize::from(!view.mask[index]);
+        }
+    });
+    intersection as f64 / union.max(1) as f64
+}
+
+// Use the same triangle coverage for mask overlap and color visibility.
+// Reciprocal camera depth varies linearly across a projected triangle.
+fn rasterize(
+    view: &View<'_>,
+    vertices: impl Iterator<Item = [f64; 3]>,
+    faces: impl Iterator<Item = [u32; 3]>,
+    mut visit: impl FnMut(usize, f64),
+) {
+    let uv: Vec<_> = vertices.map(|p| project(view.cam, p)).collect();
     let edge = |a: [f64; 2], b: [f64; 2], x: f64, y: f64| {
         (b[0] - a[0]) * (y - a[1]) - (b[1] - a[1]) * (x - a[0])
     };
     for face in faces {
-        let [Some(a), Some(b), Some(c)] = face.map(|i| uv[i as usize]) else {
+        let [Some((a, za)), Some((b, zb)), Some((c, zc))] = face.map(|i| uv[i as usize]) else {
             continue;
         };
         let signed_area = edge(a, b, c[0], c[1]);
@@ -521,22 +590,16 @@ fn raster_iou(
         for y in ys {
             for x in xs.clone() {
                 let (u, v) = (x as f64 + 0.5, y as f64 + 0.5);
-                if [edge(a, b, u, v), edge(b, c, u, v), edge(c, a, u, v)]
-                    .iter()
-                    .all(|e| e * sign >= 0.)
-                {
-                    let index = y * view.width + x;
-                    if !raster[index] {
-                        raster[index] = true;
-                        intersection += usize::from(view.mask[index]);
-                        union += usize::from(!view.mask[index]);
-                    }
+                let weights = [edge(b, c, u, v), edge(c, a, u, v), edge(a, b, u, v)];
+                if weights.iter().all(|e| e * sign >= 0.) {
+                    let inv_depth =
+                        (weights[0] / za + weights[1] / zb + weights[2] / zc) / signed_area;
+                    visit(y * view.width + x, inv_depth.recip());
                 }
             }
         }
     }
-    intersection as f64 / union.max(1) as f64
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

@@ -2,6 +2,10 @@
 from random import Random
 
 
+def panel(w, width, height, depth):
+    w.box('Panel', (0, depth/2, height/2), (width, depth, height), 'white')
+
+
 def floor(w, width, length, plank=.092):
     rng = Random(13)
     x = -width/2

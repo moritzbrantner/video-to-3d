@@ -67,6 +67,23 @@ def backsplash(w, x, width, y=.645, extra=0):
             b('Socket', (px, y-.021, z), (.04, .005, .037), 'rubber')
 
 
+def display_cabinet(w, width, height, depth, side, x=0, y=0, z=0):
+    """A counter-standing case with a shallow drawer and divided glass door."""
+    b = w.box
+    b('Display case', (x, y+depth/2+.011, z+height/2), (width, depth-.022, height), 'wood')
+    panel(w, x, y, z+.12, width-.005, .224)
+    w.pull((x, y-.005, z+.12))
+    center = z+height/2+.12
+    panel(w, x, y, center, width-.005, height-.25, 'glass')
+    for sign in [-1, 1]:
+        b('Muntin', (x+sign*(width-.1)*.27, y-.01, center), (.012, .014, height-.345), 'wood')
+    for fraction in [-.44, -.13, .2, .45]:
+        b('Glazing bar', (x, y-.01, center+fraction*(height-.35)), (width-.094, .014, .012), 'wood')
+    pull = (width/2-.04) * (1 if side == 'left' else -1)
+    w.pull((x+pull, y-.015, z+.39), .135, True)
+    cornice(w, x, y-.019, z+height, width, depth+.013)
+
+
 def bank(w, width, side):
     b = w.box
     sign = -1 if side == 'left' else 1
@@ -77,16 +94,7 @@ def bank(w, width, side):
     backsplash(w, 0, width, extra=-sign*.39)
     pier = .43
     cx = sign*(width-pier)/2
-    b('Display case', (cx, .452, 1.581), (pier, .39, 1.325), 'wood')
-    panel(w, cx, .251, 1.04, pier-.005, .224)
-    w.pull((cx, .246, 1.04))
-    panel(w, cx, .251, 1.696, pier-.005, 1.076, 'glass')
-    for s in [-1, 1]:
-        b('Muntin', (cx+s*.089, .241, 1.7), (.012, .014, .98), 'wood')
-    for z in [1.268, 1.57, 1.89, 2.136]:
-        b('Glazing bar', (cx, .241, z), (pier-.094, .014, .012), 'wood')
-    w.pull((cx-sign*.175, .236, 1.31), .135, True)
-    cornice(w, cx, .232, 2.243, pier, .403)
+    display_cabinet(w, pier, 1.325, .39, side, cx, .251, .9185)
     span, mid = width-pier, -sign*pier/2
     b('Upper case', (mid, .493, 1.758), (span, .315, .835), 'trim')
     doors(w, mid, .32, 1.758, span, .823, 3, True)
@@ -95,9 +103,11 @@ def bank(w, width, side):
     b('LED diffuser', (mid, .436, 1.335), (span-.06, .048, .012), 'light')
 
 
-def bridge(w, width, height, depth):
+def bridge(w, width, height, depth, doors_count=None):
+    if doors_count is None:
+        doors_count = max(1, min(6, int(width/.4+.5)))
     w.box('Wall box', (0, depth/2+.01, height/2), (width, depth-.02, height), 'trim')
-    doors(w, 0, 0, height/2, width, height, 2, True)
+    doors(w, 0, 0, height/2, width, height, doors_count, True)
     cornice(w, 0, -.015, height, width, depth)
 
 
@@ -165,3 +175,14 @@ def island(w):
     b('Maple preparation surface', (1.342, .634, .738), (.667, 1.17, .039), 'maple', .005)
     for x in [1.066, 1.599]:
         b('Return stile', (x, .082, .394), (.069, .034, .67), 'trim')
+
+
+def counter(w, width, height=.915, depth=.66, end=None, extension=0):
+    """A continuous run of base units, including a worktop and backsplash."""
+    count = max(1, round(width / .72))
+    for index in range(count):
+        outside = index == (0 if end == 'left' else count-1)
+        drawers = not outside if end else index % 2 == 0
+        base(w, width/count, depth-.025, drawers, x=((index+.5)/count-.5)*width, height=height-.025)
+    w.box('Stone worktop', (0, depth/2-.03, height-.013), (width, depth+.02, .03), 'stone', .005)
+    backsplash(w, 0, width, y=depth-.015, extra=extension)

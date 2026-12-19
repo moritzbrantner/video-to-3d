@@ -1,0 +1,292 @@
+use super::*;
+use crate::multi_view::RegisteredCamera;
+use catalog::{depth, right, Candidate};
+
+mod paint;
+mod shell;
+
+pub(super) struct Scene<'a> {
+    pub axes: M,
+    pub basis: &'a Basis,
+    pub cameras: &'a [RegisteredCamera],
+    pub request: &'a ReconstructionRequest,
+    pub inventory: &'a SemanticInventoryArtifact,
+    pub catalog: &'a Catalog,
+    pub surfaces: BTreeMap<&'a str, hull::Surface>,
+}
+
+fn reliable_reference(t: &Track) -> bool {
+    t.spec.rank > 0
+        && t.spec.fit != Mode::Hull
+        && t.free.score > 0.65
+        && t.held.iou(t.free.center, t.free.size) >= 0.38
+}
+
+fn support_height(tracks: &[Track], scale: f64) -> f64 {
+    let mut support = Vec::new();
+    for t in tracks {
+        if !reliable_reference(t) || t.free.score < 0.7 || t.views.len() < 4 {
+            continue;
+        }
+        let Some(bottom) = t.spec.elevation else {
+            continue;
+        };
+        let h = bottom + t.model.z * 0.5;
+        support.push(t.free.center.z / scale - h);
+    }
+    support.sort_by(f64::total_cmp);
+    support.get(support.len() / 2).copied().unwrap_or_else(|| {
+        tracks
+            .iter()
+            .filter(|t| reliable_reference(t))
+            .map(|t| (t.free.center.z - t.free.size.z * 0.5) / scale)
+            .reduce(f64::min)
+            .unwrap_or(-1.)
+    })
+}
+
+fn diagnostic(t: &Track, reason: &str, candidate: Option<&Candidate>) -> Value {
+    let mut value = json!({"track":t.id,"label":t.label,"reason":reason,"held_frame":t.held.frame,
+        "fit_frames":t.views.iter().map(|v|v.frame).collect::<Vec<_>>()});
+    if let Some(c) = candidate {
+        value["fit_iou"] = json!(c.score);
+        value["held_iou"] = json!(c.held);
+    }
+    value
+}
+
+fn choose<'a>(
+    mut candidates: Vec<Candidate<'a>>,
+    accepted: &mut Vec<Candidate<'a>>,
+    diagnostics: &mut Vec<Value>,
+) {
+    candidates.sort_by(|a, b| b.quality().total_cmp(&a.quality()));
+    for a in candidates {
+        let reason = if !a.supported() {
+            "weak projection or check view"
+        } else if accepted.iter().any(|b| a.overlaps(b)) {
+            "overlaps stronger placement"
+        } else {
+            "proposed"
+        };
+        diagnostics.push(diagnostic(a.track, reason, Some(&a)));
+        if reason == "proposed" {
+            accepted.push(a);
+        }
+    }
+}
+
+pub(super) fn assemble(
+    mut tracks: Vec<Track>,
+    mut diagnostics: Vec<Value>,
+    scene: Scene,
+) -> Result<Value, String> {
+    let Scene {
+        axes,
+        basis,
+        cameras,
+        request,
+        inventory,
+        catalog,
+        mut surfaces,
+    } = scene;
+    let reference_model = tracks
+        .iter()
+        .filter(|t| reliable_reference(t))
+        .max_by_key(|t| (t.spec.rank, (t.free.score * 100.) as usize));
+    let anchor = reference_model
+        .or_else(|| {
+            tracks
+                .iter()
+                .filter(|t| t.spec.fit == Mode::Hull && t.free.score >= 0.53)
+                .max_by(|a, b| a.free.scale.total_cmp(&b.free.scale))
+        })
+        .ok_or_else(|| {
+            format!(
+                "No reliable reference or validated multi-view surface. {}",
+                diagnostics
+                    .first()
+                    .and_then(|d| d["reason"].as_str())
+                    .unwrap_or("Check the registered views.")
+            )
+        })?;
+    let scale = anchor.free.scale;
+    let reference = anchor.views[anchor.views.len() / 2].frame;
+    let relative = reference_model.is_none();
+    let (mut assumption, floor) = if !relative {
+        (format!("Inferred catalog proposals. Scale assumes a nominal {} mm {}. Hidden faces, finishes and room limits are inferred.", (anchor.model.x*1000.).round(),anchor.label),support_height(&tracks,scale))
+    } else {
+        let floor = tracks
+            .iter()
+            .filter(|t| t.spec.fit == Mode::Hull && t.free.score >= 0.53)
+            .map(|t| (t.free.center.z - t.free.size.z * 0.5) / scale)
+            .fold(f64::INFINITY, f64::min);
+        (format!("Relative units. The longest dimension of {} is one unit. Room boundaries are inferred.",anchor.id),floor)
+    };
+    if !surfaces.is_empty() {
+        assumption.push_str(" Silhouette meshes approximate the volume shared by the masks. Hidden surfaces and colors are inferred.");
+    }
+    let offset = V::z() * floor;
+    for t in &mut tracks {
+        for v in t.views.iter_mut().chain([&mut t.held]) {
+            v.eye = v.eye / scale - offset;
+        }
+        t.free.center -= offset * scale;
+    }
+    let mut accepted = vec![];
+    let mut independent = vec![];
+    let mut windows = vec![];
+    let mut dependent = vec![];
+    let mut features = vec![];
+    for t in &tracks {
+        if relative && t.spec.fit != Mode::Hull {
+            diagnostics.push(diagnostic(
+                t,
+                "metric placement requires a scale reference",
+                None,
+            ));
+            continue;
+        }
+        match t.spec.fit {
+            Mode::WallRun | Mode::Composite => dependent.push(t),
+            Mode::Feature => {
+                features.push(t);
+                diagnostics.push(diagnostic(t, "supporting feature", None));
+            }
+            Mode::Hull => {
+                let dims = t.free.size / scale;
+                independent.push(Candidate {
+                    track: t,
+                    kind: "sampled",
+                    base: t.free.center / scale - V::z() * dims.z * 0.5,
+                    angle: 0,
+                    dims,
+                    params: Value::Null,
+                    score: t.free.score,
+                    held: surfaces[t.id].check,
+                });
+            }
+            _ => match catalog::propose(t, scale, 0.) {
+                Some(a) if t.spec.fit == Mode::Opening => windows.push(a),
+                Some(a) => independent.push(a),
+                None => diagnostics.push(diagnostic(t, "unsupported proportions", None)),
+            },
+        }
+    }
+    choose(independent, &mut accepted, &mut diagnostics);
+    let mut walls = vec![];
+    for a in &accepted {
+        if a.track.spec.fit == Mode::Front {
+            let plane = a.base.dot(&depth(a.angle)) + a.dims.y;
+            if !walls.iter().any(|(angle, _)| *angle == a.angle) {
+                walls.push((a.angle, plane));
+            }
+        }
+    }
+    let mut constrained = vec![];
+    for t in dependent {
+        let candidate = if t.spec.fit == Mode::WallRun {
+            catalog::wall_run(t, 0., &walls)
+        } else {
+            catalog::composite(t, 0., scale, &features)
+        };
+        if let Some(a) = candidate {
+            constrained.push(a);
+        } else {
+            diagnostics.push(diagnostic(t, "no supporting plane or feature", None));
+        }
+    }
+    choose(constrained, &mut accepted, &mut diagnostics);
+    if accepted.is_empty() {
+        return Err("No placement survived independent mask checks".into());
+    }
+    let tabletop = accepted.iter().any(|a| a.track.spec.fit == Mode::Sampled)
+        && accepted
+            .iter()
+            .all(|a| matches!(a.track.spec.fit, Mode::Sampled | Mode::Hull));
+    if tabletop {
+        assumption.push_str(" Display surface and risers are inferred because the supports were not recovered. Unseen colors use the mean visible color.");
+    }
+    catalog::reconcile(&mut accepted);
+    let supports = relations::recover(
+        &tracks,
+        &mut accepted,
+        &mut windows,
+        inventory,
+        &catalog.infill,
+    );
+    let mut objects = vec![];
+    for a in &accepted {
+        diagnostics.retain(|d| d["track"] != a.track.id);
+        let mut row = diagnostic(a.track, "proposed", Some(a));
+        if let Some(support) = supports.get(a.track.id) {
+            row["support"] = support.clone();
+        }
+        diagnostics.push(row);
+        let (lo, hi) = a.bounds();
+        let pad = (hi - lo) * 0.035;
+        let mut params = relations::finishes(a, &accepted);
+        let origin = if let Some(mut surface) = surfaces.remove(a.track.id) {
+            for p in &mut surface.vertices {
+                *p = (V::from(*p).component_mul(&a.dims) + V::z() * a.dims.z * 0.5).into();
+            }
+            params = json!({"vertices":surface.vertices,"faces":surface.faces,"colors":surface.colors,"smooth":true});
+            surface.origin
+        } else {
+            if a.track.spec.fit == Mode::Sampled {
+                params = paint::colors(a, inventory, request)?;
+            }
+            crate::EvidenceOrigin::GenerativeCompletion
+        };
+        let mut label = a
+            .track
+            .spec
+            .name
+            .as_deref()
+            .unwrap_or(a.track.label)
+            .to_owned();
+        if let Some(row) = a.row() {
+            label = row.name.clone();
+        }
+        if let Some(rule) = catalog.infill.iter().find(|r| r.builder == a.kind) {
+            let side = if a.params["side"] == "left" {
+                "Left"
+            } else {
+                "Right"
+            };
+            label = format!("{side} {}", rule.name);
+        }
+        let metric = if a.track.spec.fit == Mode::Hull {
+            "silhouette"
+        } else if supports
+            .get(a.track.id)
+            .is_some_and(|s| s["surround"].is_string())
+        {
+            "inset"
+        } else {
+            "box"
+        };
+        objects.push(json!({"id":a.track.id,"geometry_origin":origin,"metric":metric,"label":label,"source_label":a.track.label,"kind":a.kind,"position":a.base.as_slice(),
+            "angle":a.angle,"layer":"object","params":params,"bounds":[[lo.x-pad.x,lo.y-pad.y,lo.z-pad.z,hi.x+pad.x,hi.y+pad.y,hi.z+pad.z]],
+            "fit_iou":a.score,"held_iou":a.held,"held_frame":a.track.held.frame,"held_bounds":a.track.held.bounds}));
+    }
+    // Express all original Brush records in the room frame without transforming
+    // the PLY buffers. The registration's first baseline has length one.
+    let rotation = axes * basis.rotation;
+    let origin = basis.origin + rotation.transpose() * offset * scale * basis.baseline;
+    let transform = json!({"origin":origin.as_slice(),"rotation":[[rotation[(0,0)],rotation[(0,1)],rotation[(0,2)]],
+        [rotation[(1,0)],rotation[(1,1)],rotation[(1,2)]],[rotation[(2,0)],rotation[(2,1)],rotation[(2,2)]]],"scale":1./(scale*basis.baseline)});
+    let cameras: Vec<_> = cameras
+        .iter()
+        .map(|c| {
+            json!({"id":c.frame_index,"position":(axes*c.camera_center()/scale-offset).as_slice(),
+        "forward":(axes*c.rotation.row(2).transpose()).as_slice()})
+        })
+        .collect();
+    let (lights, views) = shell::build(&accepted, windows, &mut objects, &mut diagnostics)?;
+    Ok(
+        json!({"version":1,"scene":if tabletop {"Tabletop study"}else{"Automatic room"},"source":format!("{} registered cameras · {} semantic tracks",cameras.len(),inventory.tracks.len()),
+        "assumption":assumption,"reference":reference,"objects":objects,"transform":transform,"cameras":cameras,
+        "diagnostics":diagnostics,"lights":lights,"views":views,"provenance":"Automatic reconstruction • inferred"}),
+    )
+}
