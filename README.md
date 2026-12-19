@@ -40,6 +40,10 @@ Set `VIDEO_TO_3D_LEARNED_WINDOWS=1` to try overlapping batches for learned estim
 
 In Studio choose **Inspect AI estimate** or **Export AI estimate GLB**. The converter writes `room.learned.glb` beside any observed or completed result. Set `VIDEO_TO_3D_BLENDER` to a Blender executable to also write `room.learned.blend` with packed textures, object pivots and a keyframed source camera. Use a fresh output directory. Surfaces may be incomplete, mislabeled or misplaced. See [measurements, limitations and setup](docs/learned-depth-results-2026-12-19.md) for the three test videos.
 
+### Extract editable 3D outlines
+
+Local Studio uses segmented video frames and nearby verified depth to extract visible object surfaces, including shapes outside the catalog. Choose **Inspect 3D outline** to orbit an object and **Export outlines GLB** to save the objects with editable contours. These are open, inferred surfaces. The converter keeps them separate from the reconstruction. See [setup, Blender controls and measured limits](docs/segmented-outlines-2026-12-19.md).
+
 ### Review catalog shapes
 
 When three or more reliable masks support an object, Local Studio can fit a closed shape to its fragment. Expand the catalog summary to see which fits improved the reserved camera view. Use **Inspect shape** and **Original fragment** to compare them. **Export catalog GLB** saves a separate copy with generated objects marked for review. The converter also saves these copies automatically when a fit passes. See [supported objects, prompt selection and measured limits](docs/object-catalog-results-2026-12-19.md).

@@ -248,6 +248,8 @@ pub(crate) struct GridCalibration {
 
 #[cfg(not(target_arch = "wasm32"))]
 mod catalog;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod outlines;
 
 pub(crate) struct SurfaceDocument {
     document: Value,

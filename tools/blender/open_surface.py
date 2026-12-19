@@ -19,12 +19,17 @@ def read_surface(path):
             raise ValueError("expected a binary glTF surface")
         document = json.loads(stream.read(length))
     meta = document["asset"]["extras"]["video_to_3d"]
-    if meta["provider"]["class"] not in {"learned_multi_view", "geometric_multi_view"}:
+    outlines = (meta.get("schema") == "video-to-3d/mask-outlines"
+                and meta["provider"]["id"] == "mask-depth-outline"
+                and meta["provider"]["class"] == "generative_completion")
+    if not outlines and meta["provider"]["class"] not in {"learned_multi_view", "geometric_multi_view"}:
         raise ValueError("expected a native multi-view surface")
     lens = meta["calibration"]
     width, height = lens["source_image_size"]
     if not all(math.isfinite(x) and x > 0 for x in (width, height, lens["focal_pixels"])):
         raise ValueError("invalid surface calibration")
+    if outlines:
+        return meta, meta["initial_frame"]
     references = [m["extras"]["video_to_3d"] for m in document["materials"]]
     textured = [r for r in references if "reference_frame" in r]
     return meta, max(textured, key=lambda r: r["triangles"])["reference_frame"]
@@ -77,12 +82,21 @@ def pack(path, destination, frame):
         raise ValueError("imported surface face count differs from the export")
     for obj in meshes:
         role = obj.get("video_to_3d", {}).get("role")
-        if role in {"observed_object_surface", "learned_object_surface", "catalog_object_surface"}:
+        if role in {"segmented_surface", "observed_object_surface", "learned_object_surface", "catalog_object_surface"}:
             if obj.data.users != 1 or obj.parent:
                 raise ValueError("expected an independent object mesh")
             center = sum((Vector(c) for c in obj.bound_box), Vector()) / 8
+            children = [(child, child.matrix_world.copy()) for child in obj.children]
             obj.data.transform(Matrix.Translation(-center))
             obj.matrix_world = obj.matrix_world @ Matrix.Translation(center)
+            if children:
+                bpy.context.view_layer.update()
+                for child, world in children:
+                    child.matrix_world = world
+    outlines = meta.get("schema") == "video-to-3d/mask-outlines"
+    if outlines:
+        scene["outline_review_required"] = True
+        scene["generated_triangles"] = meta["triangles"]
     scene["reconstruction_provider"] = meta["provider"]["id"]
     scene["geometry_origin"] = meta.get("geometry_origin", meta["provider"]["class"])
     if "catalog" in meta:
@@ -96,7 +110,7 @@ def pack(path, destination, frame):
             if area.type == "VIEW_3D":
                 view = area.spaces.active
                 view.region_3d.view_perspective = "CAMERA"
-                view.shading.color_type = "TEXTURE"
+                view.shading.color_type = "VERTEX" if outlines else "TEXTURE"
                 view.shading.light = "FLAT"
                 view.overlay.show_overlays = False
     bpy.ops.object.select_all(action="DESELECT")

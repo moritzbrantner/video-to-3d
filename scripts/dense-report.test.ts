@@ -84,6 +84,18 @@ test("Studio bundles suggestions separately and keeps the original on failure or
     const error = await roundTrip("multipart/form-data", true, "Export failed");
     expect(error?.blob).toBeNull();
     expect(error?.error).toBe("Export failed");
+    await Bun.write(join(scratch, "surface.outlines.glb"), "edges");
+    const request = new Request("http://127.0.0.1", { headers: { Accept: "multipart/form-data" } });
+    for (const [triangles, outline_error] of [[4, undefined], [0, undefined], [4, "Write failed"]] as const) {
+      const result = await readSurface(await surfaceResponse(request, base, new Headers(), {
+        outlines: [{ triangles }], outline_error,
+      }));
+      expect(await result.blob.text()).toBe("original");
+      expect(result.catalog).toBeUndefined();
+      expect(result.outlines?.items[0].triangles).toBe(triangles);
+      expect(result.outlines?.error).toBe(outline_error ?? null);
+      expect(await result.outlines?.blob?.text()).toBe(triangles && !outline_error ? "edges" : undefined);
+    }
   } finally {
     await rm(scratch, { recursive: true, force: true });
   }

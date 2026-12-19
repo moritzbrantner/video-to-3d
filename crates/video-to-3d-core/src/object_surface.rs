@@ -104,7 +104,7 @@ pub fn partition_object_surfaces(
         inventory_hash,
         dimensions,
         focal,
-        |_, _, _, _| {},
+        |_, _, _, _, _| {},
     )
 }
 
@@ -119,6 +119,7 @@ pub(crate) fn partition_with_matches(
         &[(&SemanticObservation, &FrameCamera)],
         &[[f64; 3]],
         &ObjectSurfacePartition,
+        bool,
     ),
 ) -> Result<ObjectSurfacePartition, String> {
     let mut partition = ObjectSurfacePartition {
@@ -267,9 +268,15 @@ pub(crate) fn partition_with_matches(
         }
     }
     for (i, (obj, views)) in matches.iter().enumerate() {
-        if partition.groups.contains(&Some(i)) {
-            match_group(obj, views, &points, &partition);
-        }
+        // The contour path can retain thin subjects even when no entire
+        // triangle fits inside the masks. Only the catalog replaces faces.
+        match_group(
+            obj,
+            views,
+            &points,
+            &partition,
+            partition.groups.contains(&Some(i)),
+        );
     }
     Ok(partition)
 }

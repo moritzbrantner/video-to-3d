@@ -62,24 +62,34 @@ async function registerCameras(request: Request, scratch: string, registrations:
 // A caller that requests a review bundle receives the original plus any
 // separate suggestions. Read both before the request scratch directory closes.
 export async function surfaceResponse(request: Request, output: string, headers: Headers,
-  report: { catalog?: { proposed: boolean }[]; catalog_error?: string }) {
+  report: { catalog?: { proposed: boolean }[]; catalog_error?: string;
+    outlines?: { triangles: number }[]; outline_error?: string }) {
   const base = await Bun.file(output).arrayBuffer();
-  if (!request.headers.get("Accept")?.includes("multipart/form-data") || !report.catalog?.length) {
+  if (!request.headers.get("Accept")?.includes("multipart/form-data") || (!report.catalog?.length && !report.outlines?.length)) {
     return new Response(base, { headers });
   }
   const form = new FormData();
   const type = "model/gltf-binary";
   form.set("surface", new Blob([base], { type }), "surface.glb");
-  form.set("matches", JSON.stringify(report.catalog));
-  if (report.catalog_error) {
-    form.set("error", report.catalog_error);
-  } else if (report.catalog.some(match => match.proposed)) {
-    try {
-      const variant = await Bun.file(output.replace(/\.glb$/, ".catalog.glb")).arrayBuffer();
-      form.set("catalog", new Blob([variant], { type }), "catalog.glb");
-    } catch {
-      form.set("error", "Could not read the catalog export.");
+  async function attach(suffix: string, field: string, errorField: string, available: boolean, error?: string) {
+    if (error) {
+      form.set(errorField, error);
+    } else if (available) {
+      try {
+        const bytes = await Bun.file(output.replace(/\.glb$/, "." + suffix + ".glb")).arrayBuffer();
+        form.set(field, new Blob([bytes], { type }), suffix + ".glb");
+      } catch {
+        form.set(errorField, "Could not read the " + suffix + " export.");
+      }
     }
+  }
+  if (report.catalog?.length) {
+    form.set("matches", JSON.stringify(report.catalog));
+    await attach("catalog", "catalog", "error", report.catalog.some(m => m.proposed), report.catalog_error);
+  }
+  if (report.outlines?.length) {
+    form.set("outlines", JSON.stringify(report.outlines));
+    await attach("outlines", "outlineScene", "outlineError", report.outlines.some(m => m.triangles > 0), report.outline_error);
   }
   headers.delete("Content-Type");
   return new Response(form, { headers });

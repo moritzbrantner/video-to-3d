@@ -20,22 +20,30 @@ from trimesh.ray.ray_pyembree import RayMeshIntersector
 from score_tum import timestamped_files
 
 
-def load_surface(path, learned=False, catalog=False):
+def load_surface(path, learned=False, catalog=False, outlines=False):
     with path.open("rb") as stream:
         magic, version, _, length, kind = struct.unpack("<4s4I", stream.read(20))
         if (magic, version, kind) != (b"glTF", 2, 0x4E4F534A):
             raise ValueError("expected a GLB with a JSON chunk")
         gltf = json.loads(stream.read(length))
     asset = gltf["asset"]["extras"]["video_to_3d"]
-    if (asset["provider"]["class"] == "learned_multi_view") != learned:
+    is_outline = (asset.get("schema") == "video-to-3d/mask-outlines"
+                  and asset["provider"]["id"] == "mask-depth-outline"
+                  and asset["provider"]["class"] == "generative_completion")
+    if outlines != is_outline:
+        raise ValueError("use --outlines only for an inferred outline scene")
+    source = asset["source_provider"] if outlines else asset["provider"]
+    if (source["class"] == "learned_multi_view") != learned:
         raise ValueError("use --learned only for a learned multi-view surface")
     if ("catalog" in asset) != catalog:
         raise ValueError("use --catalog only for a mixed catalog review export")
     environment = "learned-surface" if learned else "accepted-surface"
     role = "learned_object_surface" if learned else "observed_object_surface"
     roles = {role, "catalog_object_surface"} if catalog else {role}
+    if outlines:
+        roles = {"segmented_surface"}
     surfaces = {
-        node["name"] for node in gltf["nodes"] if node.get("name") == environment
+        node["name"] for node in gltf["nodes"] if (not outlines and node.get("name") == environment)
         or node.get("extras", {}).get("video_to_3d", {}).get("role") in roles
     }
     scene = trimesh.load_scene(path, process=False, merge_primitives=True, skip_materials=True)
@@ -49,13 +57,13 @@ def load_surface(path, learned=False, catalog=False):
     if not geometry:
         raise ValueError("no matching surface mesh in GLB")
     mesh = trimesh.util.concatenate(geometry)
-    if catalog and len(mesh.faces) != asset["triangles"]:
-        raise ValueError("catalog score must include all visual meshes")
+    if (catalog or outlines) and len(mesh.faces) != asset["triangles"]:
+        raise ValueError("review score must include all surface triangles")
     return mesh, asset["accepted_camera_evidence"]
 
 
-def score(glb, dataset, frames, evaluation_frames=None, learned=False, catalog=False):
-    mesh, cameras = load_surface(glb, learned, catalog)
+def score(glb, dataset, frames, evaluation_frames=None, learned=False, catalog=False, outlines=False):
+    mesh, cameras = load_surface(glb, learned, catalog, outlines)
     receipt = json.loads(frames.read_text())["frames"]
     rgb = timestamped_files(dataset / "rgb.txt")
     depth = timestamped_files(dataset / "depth.txt")
@@ -117,6 +125,8 @@ def score(glb, dataset, frames, evaluation_frames=None, learned=False, catalog=F
             "p90_absolute_error_m": float(np.percentile(error, 90)) if len(error) else None,
             "fraction_of_valid_depth_within_10cm": float((error <= 0.1).sum() / valid) if valid else None,
         }
+    if outlines:
+        report["inferred_outlines_only"] = True
     if catalog:
         report["includes_generated_catalog_shapes"] = True
     return {"surface_triangles": len(mesh.faces), "registered_cameras": len(cameras), "camera_center_rmse_m": float(np.sqrt(np.mean(np.sum((alignment * centers - gt) ** 2, axis=1)))), **report}
@@ -127,6 +137,8 @@ if __name__ == "__main__":
     for arg in ("glb", "dataset", "frames"):
         parser.add_argument(arg, type=Path)
     parser.add_argument("--learned", action="store_true", help="score learned environment and object meshes")
-    parser.add_argument("--catalog", action="store_true", help="include generated shapes in a mixed review export")
+    variant = parser.add_mutually_exclusive_group()
+    variant.add_argument("--outlines", action="store_true", help="score only inferred open surfaces, excluding their line meshes")
+    variant.add_argument("--catalog", action="store_true", help="include generated shapes in a mixed review export")
     parser.add_argument("--evaluation-frames", type=Path, help="score the same camera times across different sampling profiles")
     print(json.dumps(score(**vars(parser.parse_args())), indent=2, allow_nan=False))
