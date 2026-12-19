@@ -65,6 +65,11 @@ pub(super) fn run(
         }
     };
     publish(output, &glb)?;
+    if let Some(variant) = report.outline_glb.take() {
+        if let Err(error) = publish(&output.with_extension("outlines.glb"), &variant) {
+            report.outline_error = Some(format!("Outline export failed. {error}"));
+        }
+    }
     if let Some(variant) = report.catalog_glb.take() {
         if let Err(error) = publish(&output.with_extension("catalog.glb"), &variant) {
             report.catalog_error = Some(format!("Catalog export failed. {error}"));
