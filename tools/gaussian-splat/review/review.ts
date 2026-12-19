@@ -6,7 +6,7 @@ import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
 
 type Mode = "mesh" | "splat" | "off";
 type Point = [number, number, number];
-type Region = { metric?: "silhouette" | "inset" | "box"; id: string; label: string; layer: "shell" | "object"; held_iou?: number; held_frame?: number };
+type Region = { illustrative?: boolean; inferred_from_panel?: string; metric?: "silhouette" | "inset" | "box"; id: string; label: string; layer: "shell" | "object"; held_iou?: number; held_frame?: number };
 type Panel = {
   other_track: string;
   other_frame: number;
@@ -18,7 +18,9 @@ type Panel = {
 type Diagnostic = {
   label: string; track: string; reason: string; held_iou?: number;
   removed_vertices?: number;
-  depth_fit?: { slab: boolean; landmarks: number; before: number; after: number; adjusted_check: number };
+  supported?: { posts: number; landmarks: number; previous_check: number };
+  seated?: { previous_check: number };
+  depth_fit?: { slab: boolean; side_depth?: number; landmarks: number; before: number; after: number; adjusted_check: number };
   inferred_finish?: boolean;
   uprights?: { check_frame: number }[];
   axial?: boolean;
@@ -237,6 +239,12 @@ async function start() {
       }
     }
     desc.textContent = layer.splat ? layers.counts[id].toLocaleString() + " splats" : "Mesh only";
+    if (id === "environment") {
+      for (const wall of regions) {
+        if (wall.illustrative) desc.textContent += " · " + wall.id + " is illustrative";
+        if (wall.inferred_from_panel) desc.textContent += " · " + wall.id + " inferred from " + wall.inferred_from_panel;
+      }
+    }
     if (region?.held_iou !== undefined) {
       const extent = region.metric ?? "box";
       desc.textContent += " · " + id + " · " + Math.round(100 * region.held_iou) +
@@ -250,14 +258,25 @@ async function start() {
           ? (plane.contour ? " · Fitted from outlines · " : " · Flat face from ") + plane.landmarks + " landmarks" +
             (plane.back_landmarks ? " · Depth inferred from a nearby plane" : info?.backing?.neighbors ? "" : " · Depth uncertain")
           : info?.depth_fit?.slab ? " · Inferred top and thickness"
-          : info?.axial ? " · Rotation inferred from upright outlines"
+          : info?.supported ? "" : info?.axial ? " · Rotation inferred from upright outlines"
           : info?.swept ? " · Round section inferred along a curved outline" : " · Carved from masks";
         if (info?.depth_fit) {
           const fit = info.depth_fit;
           const percent = (n: number) => (n * 100).toFixed(1) + "%";
           desc.textContent += " · Depth fit from " + fit.landmarks + " landmarks · Median fitting error " +
             percent(fit.before) + " → " + percent(fit.after) + " of face span";
+          if (fit.side_depth !== undefined) desc.textContent += " · Side depth estimated from multiple views";
           if (fit.slab) desc.textContent += " · Excluding possible obstructions " + percent(fit.adjusted_check);
+        }
+        if (info?.supported) {
+          const support = info.supported;
+          desc.textContent += " · Inferred block with " + support.posts + " vertical supports from " + support.landmarks +
+            " landmarks and silhouettes · Finish inferred · Overlap before adjustment " +
+            (100 * support.previous_check).toFixed(1) + "%";
+        }
+        if (info?.seated) {
+          desc.textContent += " · Inferred contact with surface · Overlap before adjustment " +
+            (100 * info.seated.previous_check).toFixed(1) + "%";
         }
         if (plane?.surface_detail) desc.textContent += " · Thin surface detail · Contact and thickness inferred";
         if (plane?.panel) {
