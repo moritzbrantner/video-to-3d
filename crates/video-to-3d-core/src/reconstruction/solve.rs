@@ -11,8 +11,8 @@ use super::seed::{
 };
 use super::segment::{segment_solve_stats, solve_segment, SegmentSolve};
 use super::types::{
-    CameraPose, PairStats, Point3, ReconstructionRequest, SeedCandidateStats, SeedGate,
-    SegmentSolveStats, TrackScope,
+    CameraPose, PairStats, Point3, ReconstructionOptions, ReconstructionRequest,
+    SeedCandidateStats, SeedGate, SegmentSolveStats, TrackScope,
 };
 use crate::reconstruction_stages::{SparseReconstruction, StageCamera};
 use crate::{keyframe_selection, revisit, two_view};
@@ -29,6 +29,7 @@ pub(crate) fn reconstruct_once(
 ) -> Result<SparseReconstruction, String> {
     reconstruct_once_with_control(
         request,
+        request.options,
         FeatureSpacing::Requested,
         &mut ReconstructionControl::new(&mut || false),
     )
@@ -36,6 +37,7 @@ pub(crate) fn reconstruct_once(
 
 pub(super) fn reconstruct_once_with_control(
     request: &ReconstructionRequest,
+    options: ReconstructionOptions,
     spacing: FeatureSpacing,
     control: &mut ReconstructionControl<'_>,
 ) -> Result<SparseReconstruction, String> {
@@ -43,7 +45,6 @@ pub(super) fn reconstruct_once_with_control(
 
     let width = request.frames[0].width;
     let height = request.frames[0].height;
-    let options = request.options;
     let mut luma_frames = Vec::with_capacity(request.frames.len());
     for frame in &request.frames {
         luma_frames.push(to_luma(frame));
