@@ -9,7 +9,7 @@ type Point = [number, number, number];
 type Region = { metric?: "silhouette" | "inset" | "box"; id: string; label: string; layer: "shell" | "object"; held_iou?: number; held_frame?: number };
 type Diagnostic = {
   label: string; track: string; reason: string; held_iou?: number;
-  plane?: { landmarks: number; back_landmarks: number };
+  plane?: { landmarks: number; back_landmarks: number; contour?: boolean; floor_contact?: boolean; occluded_frames?: number[] };
   partial_frames?: number[];
 };
 type Camera = { id: number; position: Point; forward: Point };
@@ -229,9 +229,13 @@ async function start() {
         const info = diagnostics.find(d => d.track === id);
         const plane = info?.plane;
         desc.textContent += plane
-          ? " · Flat face from " + plane.landmarks + " landmarks" +
+          ? (plane.contour ? " · Fitted from outlines · " : " · Flat face from ") + plane.landmarks + " landmarks" +
             (plane.back_landmarks ? " · Depth inferred from a nearby plane" : " · Depth uncertain")
           : " · Carved from masks";
+        if (plane?.floor_contact) desc.textContent += " · Inferred floor contact";
+        if (plane?.occluded_frames?.length) {
+          desc.textContent += " · Partial occlusion in frames " + plane.occluded_frames.join(", ");
+        }
         if (info?.partial_frames?.length) {
           desc.textContent += " · Partial views omitted " + info.partial_frames.join(", ");
         }

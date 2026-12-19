@@ -38,9 +38,10 @@ function check(o: Assembly) {
   const extent = escape(o.metric ?? "box");
   const plane = recipe.diagnostics?.find((d: { track: string }) => d.track === o.id)?.plane;
   const method = plane
-    ? "<br>Fitted face · " + (plane.back_landmarks ? "inferred depth" : "uncertain depth")
+    ? (plane.contour ? "<br>Fitted from outlines · " : "<br>Fitted face · ") + (plane.back_landmarks ? "inferred depth" : "uncertain depth")
     : extent === "silhouette" ? "<br>Carved from masks" : "";
-  return `<div class="check">${link}<span>${o.id} · Frame ${o.held_frame}<br>${Math.round(100 * o.held_iou)}% ${extent} overlap${method}</span></div>`;
+  const contact = plane?.floor_contact ? "<br>Inferred floor contact" : "";
+  return `<div class="check">${link}<span>${o.id} · Frame ${o.held_frame}<br>${Math.round(100 * o.held_iou)}% ${extent} overlap${method}${contact}</span></div>`;
 }
 const html = `<!doctype html><html lang="en"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">

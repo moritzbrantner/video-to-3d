@@ -106,7 +106,23 @@ def room(scene, roots, recipe, out, options):
         save_empty(out/'empty.blend')
 
 
-def isolate(scene, roots, out, options):
+def viewing_direction(span, sources):
+    angle = .62 if span.z < span.x else .36
+    if not sources:
+        return Vector((.59, -1, angle)).normalized()
+    # UV tiles follow the negative and positive sides of X, Y, Z.
+    x = -1 if sources[0] is not None and sources[1] is None else 1
+    y = 1 if sources[3] is not None and sources[2] is None else -1
+    face_x = any(f is not None for f in sources[:2])
+    face_y = any(f is not None for f in sources[2:4])
+    if face_x and (not face_y or span.y > span.x):
+        return Vector((x, .48*y, angle)).normalized()
+    return Vector((.48*x, y, angle)).normalized()
+
+
+def isolate(scene, roots, out, options, recipe):
+    faces = {o['id']: o['params'].get('atlas', {}).get('primary_frames')
+             for o in recipe['objects']}
     for root in roots.values():
         visible(root, False)
     scene.camera.data.clip_end = 800
@@ -134,8 +150,7 @@ def isolate(scene, roots, out, options):
         root.scale *= scale
         root.location = Vector((-center.x, -center.y, -lo.z)) * scale
         target = Vector((0, 0, span.z*scale*.48))
-        angle = .62 if span.z < span.x else .36
-        direction = Vector((.59, -1, angle)).normalized()
+        direction = viewing_direction(span, faces[key])
         rotation = (-direction).to_track_quat('-Z', 'Y').inverted()
         distance = 0
         for p in corners:
@@ -151,6 +166,6 @@ def render(roots, recipe, out, args):
     if args[0] == 'room':
         room(scene, roots, recipe, out, args[2:])
     elif args[0] == 'isolate':
-        isolate(scene, roots, out, args[2:])
+        isolate(scene, roots, out, args[2:], recipe)
     else:
         raise ValueError('Expected room or isolate')
