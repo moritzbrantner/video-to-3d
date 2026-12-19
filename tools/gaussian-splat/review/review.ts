@@ -10,6 +10,10 @@ type Region = { metric?: "silhouette" | "inset" | "box"; id: string; label: stri
 type Diagnostic = {
   label: string; track: string; reason: string; held_iou?: number;
   axial?: boolean;
+  swept?: boolean;
+  attached?: boolean;
+  recess?: { insert?: string; host?: string; exposed_iou?: number; landmarks?: number };
+  reduced_glare?: { face: number; before: number; after: number }[];
   plane?: { landmarks: number; back_landmarks: number; contour?: boolean; floor_contact?: boolean; occluded_frames?: number[] };
   backing?: { front_iou?: number; reason?: string; neighbors?: number; matching?: number; checked?: number; floor_contact?: boolean };
   partial_frames?: number[];
@@ -233,7 +237,19 @@ async function start() {
         desc.textContent += plane
           ? (plane.contour ? " · Fitted from outlines · " : " · Flat face from ") + plane.landmarks + " landmarks" +
             (plane.back_landmarks ? " · Depth inferred from a nearby plane" : info?.backing?.neighbors ? "" : " · Depth uncertain")
-          : info?.axial ? " · Rotation inferred from upright outlines" : " · Carved from masks";
+          : info?.axial ? " · Rotation inferred from upright outlines"
+          : info?.swept ? " · Round section inferred along a curved outline" : " · Carved from masks";
+        if (info?.swept) desc.textContent += info.attached ? " · Fitted to support" : " · Contact uncertain";
+        for (const change of info?.reduced_glare ?? []) {
+          desc.textContent += " · Reduced glare on face " + (change.face + 1) + " · Color error " +
+            change.before.toFixed(1) + " → " + change.after.toFixed(1) + " / 255";
+        }
+        if (info?.recess?.exposed_iou !== undefined) {
+          desc.textContent += " · Exposed contour " + Math.round(100 * info.recess.exposed_iou) +
+            "% · Shallow recess inferred from " + info.recess.landmarks + " tracked points · Bottom uncertain";
+        } else if (info?.recess?.insert) {
+          desc.textContent += " · Inferred pocket for " + info.recess.insert;
+        }
         const backing = info?.backing;
         if (backing?.reason) {
           desc.textContent += " · " + backing.reason;

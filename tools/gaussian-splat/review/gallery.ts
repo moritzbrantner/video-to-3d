@@ -41,10 +41,15 @@ function check(o: Assembly) {
   const backing = info?.backing;
   const method = plane
     ? (plane.contour ? "<br>Fitted from outlines · " : "<br>Fitted face · ") + (backing?.neighbors ? "inferred backing" : plane.back_landmarks ? "inferred depth" : "uncertain depth")
-    : info?.axial ? "<br>Fitted rotational profile" : extent === "silhouette" ? "<br>Carved from masks" : "";
+    : info?.axial ? "<br>Fitted rotational profile"
+    : info?.swept ? "<br>Fitted curved tube" + (info.attached ? " · Seated on support" : " · Contact uncertain")
+    : extent === "silhouette" ? "<br>Carved from masks" : "";
+  const recess = info?.recess?.host ? "<br>Inferred recess · Bottom uncertain"
+    : info?.recess?.insert ? "<br>Inferred pocket" : "";
+  const glare = info?.reduced_glare?.length ? "<br>Reduced glare across views" : "";
   const front = backing?.front_iou === undefined ? "" : "<br>Front alone " + Math.round(100 * backing.front_iou) + "%";
   const contact = plane?.floor_contact || info?.backing?.floor_contact ? "<br>Inferred floor contact" : "";
-  return `<div class="check">${link}<span>${o.id} · Frame ${o.held_frame}<br>${Math.round(100 * o.held_iou)}% ${extent} overlap${front}${method}${contact}</span></div>`;
+  return `<div class="check">${link}<span>${o.id} · Frame ${o.held_frame}<br>${Math.round(100 * o.held_iou)}% ${extent} overlap${front}${method}${contact}${glare}${recess}</span></div>`;
 }
 const html = `<!doctype html><html lang="en"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
