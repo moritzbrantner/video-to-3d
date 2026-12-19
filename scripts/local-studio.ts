@@ -59,6 +59,51 @@ async function registerCameras(request: Request, scratch: string, registrations:
   return new Response(await Bun.file(output).arrayBuffer(), { headers });
 }
 
+async function learnedSurface(request: Request, scratch: string) {
+  const profile = process.env.VIDEO_TO_3D_LEARNED_DEPTH ?? "int8";
+  if (profile === "0") { throw new Error("Local learned reconstruction is disabled."); }
+  const form = await request.formData();
+  const { manifest } = await receiveFrames(form, scratch);
+  const output = join(scratch, "learned.glb");
+  const args = [resolve("tools/learned-depth/run.sh"), manifest, output];
+  const registration = form.get("registration");
+  if (registration instanceof Blob) {
+    const path = join(scratch, "registration.json");
+    await Bun.write(path, registration);
+    args.push("--registration", path);
+  }
+  const inventory = form.get("inventory");
+  if (inventory instanceof Blob) {
+    const path = join(scratch, "objects.json");
+    await Bun.write(path, inventory);
+    args.push(path);
+  }
+  const log = Bun.file(join(scratch, "learned.log"));
+  const child = Bun.spawn(args, { stdout: "pipe", stderr: log });
+  const [code, document] = await Promise.all([child.exited, new Response(child.stdout).text()]);
+  if (code !== 0) {
+    const detail = (await log.slice(-4096).text()).trim().split("\n").at(-1);
+    throw new Error(document ? JSON.parse(document).error : detail || "Learned depth inference failed");
+  }
+  const report = JSON.parse(document);
+  if (!verifiedTriangleCount(report) || !report.preview || !report.textured_triangles) {
+    throw new Error("No textured learned surface passed the cross-view checks.");
+  }
+  const label = profile === "da3-base" ? "Depth Anything 3 Base" : "MapAnything " + profile.toUpperCase();
+  const calibration = report.preview.anchored ? " used COLMAP cameras and landmark scale." :
+    " estimated its own cameras and scale.";
+  const summary = label + calibration + " " +
+    report.reference_views + " views contributed " + report.textured_triangles + " textured triangles and " +
+    report.object_surfaces + " editable groups. The largest connected piece contains " +
+    Math.round(100 * report.diagnostics.topology.largest_island_triangles / report.triangles) +
+    "% of the faces. Most frequent rejection: " + (report.diagnostics.dominant_rejection ?? "none").replaceAll("_", " ") + ".";
+  return new Response(await Bun.file(output).arrayBuffer(), { headers: {
+    "Content-Type": "model/gltf-binary",
+    "X-Video-To-3D-Learned-Report": summary,
+    "X-Video-To-3D-Preview": JSON.stringify(report.preview),
+  } });
+}
+
 async function detect(request: Request, scratch: string, savedInventory?: string): Promise<Response> {
   const labels = (process.env.VIDEO_TO_3D_OBJECT_LABELS ?? "").split(",").map(label => label.trim()).filter(Boolean);
   const { manifest, frames } = await receiveFrames(await request.formData(), scratch);
@@ -272,6 +317,11 @@ export async function startLocalStudio(savedInventory?: string) {
           if (verified !== null) {
             headers.set("X-Video-To-3D-Dense-Verified-Triangles", String(verified));
             headers.set("X-Video-To-3D-Dense-Triangles", String(report.triangles));
+            headers.set("X-Video-To-3D-Dense-References", String(report.reference_views));
+            const sites = report.diagnostics?.meshing?.reference_sites;
+            if (Number.isSafeInteger(sites) && sites > 0) {
+              headers.set("X-Video-To-3D-Dense-Coverage", String(report.verified_points / sites));
+            }
           }
           if (Number.isSafeInteger(report.textured_triangles) && Number.isSafeInteger(report.object_surfaces)) {
             const diagnostics = denseDiagnosticSummary(report);
@@ -287,7 +337,7 @@ export async function startLocalStudio(savedInventory?: string) {
         finally { await rm(scratch, { recursive: true, force: true }); }
       }
       const completion = /^\/local\/complete\/([\w-]+)$/.exec(url.pathname);
-      if (url.pathname === "/local/register-cameras" || url.pathname === "/local/objects" || url.pathname === "/local/models" || completion) {
+      if (url.pathname === "/local/learned-surface" || url.pathname === "/local/register-cameras" || url.pathname === "/local/objects" || url.pathname === "/local/models" || completion) {
         if (request.method !== "POST" || request.headers.get("origin") !== server.url.origin) {
           return new Response(null, { status: 403 });
         }
@@ -296,6 +346,7 @@ export async function startLocalStudio(savedInventory?: string) {
         try {
           // A single studio shares one GPU between uploads and browser tabs.
           const result = pending.then(async () => {
+            if (url.pathname === "/local/learned-surface") { return learnedSurface(request, scratch); }
             if (url.pathname === "/local/register-cameras") { return registerCameras(request, scratch, registrations); }
             if (completion) {
               const run = modelRuns.get(completion[1]);

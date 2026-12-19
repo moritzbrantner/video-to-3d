@@ -46,3 +46,14 @@ test("surface comparison counts verified triangles before overlap removal and re
   expect(verifiedTriangleCount({ triangles: 0, diagnostics })).toBeNull();
   expect(verifiedTriangleCount(tum)).toBe(tum.triangles);
 });
+
+test("escalates missing or one-reference surfaces and poorly registered clips only", async () => {
+  const { needsLearnedSurface } = await import("../apps/web/src/localObjects");
+  expect(needsLearnedSurface(2, 0, 0)).toBe(false);
+  expect(needsLearnedSurface(18, 0, 0)).toBe(true);
+  expect(needsLearnedSurface(18, 5, 5)).toBe(true);
+  expect(needsLearnedSurface(120, 56, 1)).toBe(true);
+  expect(needsLearnedSurface(87, 38, 3)).toBe(false);
+  expect(needsLearnedSurface(87, 87, 32, 0.52)).toBe(true);
+  expect(needsLearnedSurface(87, 87, 32, 0.85)).toBe(false);
+});

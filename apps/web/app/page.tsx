@@ -33,7 +33,7 @@ import {
 } from "../src/surfaceMaterials";
 import { assessReadiness, type ReadinessReport } from "../src/readiness";
 import { sampleVideoWithInfo } from "../src/video";
-import { completeLocalScene, detectInLocalStudio, localStudio, reconstructLocalObjects, reconstructStudioFrames, type ObjectModels as ModelRun } from "../src/localObjects";
+import { completeLocalScene, detectInLocalStudio, estimateStudioSurface, localStudio, needsLearnedSurface, reconstructLocalObjects, reconstructStudioFrames, type ObjectModels as ModelRun } from "../src/localObjects";
 import { sceneCameraView, type CameraView } from "../src/sourceView";
 import { DEFAULT_SAMPLING_FPS, MAX_SAMPLED_FRAMES, MAX_SAMPLING_FPS } from "../src/videoSampling";
 import { MeshViewer, ObjectModels } from "./ObjectModels";
@@ -77,6 +77,9 @@ type VideoRun = {
   materialExport: MaterialExportState | null;
   scenePreview: Blob | null;
   nativeSurface: Blob | null;
+  learnedSurface?: Awaited<ReturnType<typeof estimateStudioSurface>>;
+  learnedStatus?: string;
+  showLearned?: boolean;
 };
 
 type MaterialExportState = {
@@ -117,14 +120,14 @@ function downloadFile(blob: Blob, fileName: string) {
   setTimeout(() => URL.revokeObjectURL(url), 0);
 }
 
-function CompletedScenePreview({ scene, camera }: { scene: Blob; camera?: CameraView }) {
+function ScenePreview({ scene, camera, label }: { scene: Blob; camera?: CameraView; label: string }) {
   const [url, setUrl] = useState("");
   useEffect(() => {
     const next = URL.createObjectURL(scene);
     setUrl(next);
     return () => URL.revokeObjectURL(next);
   }, [scene]);
-  return url ? <MeshViewer url={url} camera={camera} alt="Completed 3D scene with accepted object placements" /> : null;
+  return url ? <MeshViewer url={url} camera={camera} alt={label} /> : null;
 }
 
 function geometryPhase(result: ReconstructionResult): RunPhase {
@@ -325,7 +328,7 @@ export default function Home() {
           updateRun(run.id, { detectionError: `Local object detection failed. ${message}` });
           return null;
         }).finally(() => updateRun(run.id, { detectingObjects: false }));
-        const { result, nativeSurface } = await solving;
+        const { result, nativeSurface, referenceViews, coverage, calibration } = await solving;
         updateRun(run.id, { referenceImages: retainReferenceImages(result, sampled) });
         let learnedBenchmark: LearnedBenchmarkSuite | null = null;
         const learnedIssues: string[] = [];
@@ -359,6 +362,18 @@ export default function Home() {
               : "",
         });
         const detected = await detection;
+        const hasMesh = !!nativeSurface || result.mesh_triangles.length > 0;
+        const references = referenceViews ?? result.mesh.reference_patches.filter(p => p.accepted_triangles > 0).length;
+        if (localStudio() && needsLearnedSurface(sampled.length, result.accepted_camera_evidence.length, references, coverage)) {
+          updateRun(run.id, { learnedStatus: "Estimating missing coverage on the local GPU…" });
+          try {
+            const estimate = await estimateStudioSurface(sampled, detected?.json, calibration);
+            updateRun(run.id, { learnedSurface: estimate, learnedStatus: estimate.summary, showLearned: !hasMesh });
+          } catch (failure) {
+            const reason = failure instanceof Error ? failure.message : String(failure);
+            updateRun(run.id, { learnedStatus: "Learned preview unavailable. " + reason });
+          }
+        }
         if (detected) { await generateObjects(run.id, sampled, detected, result); }
       } catch (caught) {
         updateRun(run.id, {
@@ -387,6 +402,7 @@ export default function Home() {
   async function importObjectInventory(run: VideoRun, objectInventory: ImportedInventory) {
     updateRun(run.id, {
       objectInventory, detectionError: "", materialExport: null, scenePreview: null, models: null, generationError: "",
+      learnedSurface: undefined, learnedStatus: undefined, showLearned: false,
       nativeSurface: run.objectInventory?.json === objectInventory.json ? run.nativeSurface : null,
     });
     if (!run.file || !run.reconstruction || !localStudio()) { return; }
@@ -422,7 +438,7 @@ export default function Home() {
       const complete = action !== "observed" && run.models?.candidates.some(c => c.placement === "accepted" && c.meshUrl);
       const scene = complete && run.models ? await completeLocalScene(blob, run.models) : blob;
       if (action === "preview") {
-        updateRun(run.id, { scenePreview: scene });
+        updateRun(run.id, { scenePreview: scene, showLearned: false });
       } else {
         downloadFile(scene, `${run.fileName.replace(/\.[^.]+$/, "")}-${complete ? "completed" : "observed"}.glb`);
       }
@@ -578,9 +594,9 @@ export default function Home() {
 
   let materialNote = "Try a clip where the camera moves sideways around a textured, stationary subject.";
   if (hasRegisteredGeometry) {
-    materialNote = "No surface triangles were recovered.";
+    materialNote = "No observed surface triangles were recovered.";
   }
-  if (reconstruction && reconstruction.mesh_triangles.length > 0) {
+  if (activeRun?.nativeSurface || (reconstruction && reconstruction.mesh_triangles.length > 0)) {
     materialNote = activeRun?.materialExport?.diagnostic ||
       "The GLB contains the reconstructed surface and its baked appearance.";
   }
@@ -743,6 +759,7 @@ export default function Home() {
       ) : null}
 
       {activeRun?.cameraRegistration && <p data-testid="camera-registration">{activeRun.cameraRegistration}</p>}
+      {activeRun?.learnedStatus && <p role="status" data-testid="learned-status">{activeRun.learnedStatus}</p>}
       {error ? <section className="notice notice-error">{error}</section> : null}
 
       {activeRun && frames.length > 0 && (
@@ -764,7 +781,9 @@ export default function Home() {
 
       <section className="workspace">
         <div className="viewer-panel">
-          {activeRun?.scenePreview && reconstruction ? <CompletedScenePreview scene={activeRun.scenePreview} camera={sceneCameraView(reconstruction, frames, selectedFrameIndex)} /> : reconstruction ? (
+          {activeRun?.showLearned && activeRun.learnedSurface ? (
+            <ScenePreview scene={activeRun.learnedSurface.blob} camera={activeRun.learnedSurface.view} label="Estimated multi-view surface" />
+          ) : activeRun?.scenePreview && reconstruction ? <ScenePreview label="Reconstructed scene" scene={activeRun.scenePreview} camera={sceneCameraView(reconstruction, frames, selectedFrameIndex)} /> : reconstruction ? (
             <>
               <SceneCanvas
                 reconstruction={reconstruction}
@@ -812,6 +831,17 @@ export default function Home() {
           </p>
           {activeRun && reconstruction ? (
             <div className="material-export">
+              {activeRun.learnedSurface && <>
+                <p className="method-note">AI estimate · May contain gaps and misplaced surfaces. Keep the observed export for comparison.</p>
+                <button type="button" onClick={() => updateRun(activeRun.id, { showLearned: !activeRun.showLearned, scenePreview: null })}>
+                  {activeRun.showLearned ? "Show camera evidence" : "Inspect AI estimate"}
+                </button>
+                <button type="button" onClick={() => {
+                  if (activeRun.learnedSurface) {
+                    downloadFile(activeRun.learnedSurface.blob, activeRun.fileName.replace(/\.[^.]+$/, "") + "-learned.glb");
+                  }
+                }}>Export AI estimate GLB</button>
+              </>}
               {observedPointCount(reconstruction) > 0 && (
                 <button
                   type="button"
