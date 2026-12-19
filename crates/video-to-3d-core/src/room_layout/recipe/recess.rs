@@ -254,6 +254,7 @@ pub(super) fn infer(
             s.plane
                 .as_ref()
                 .is_some_and(|p| p.axis == 2 && p.front_sign > 0.)
+                && !s.is_prism()
                 && s.atlas.is_some()
         })
         .collect();

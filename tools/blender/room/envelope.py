@@ -21,12 +21,13 @@ def floor(w, width, length, plank=.092):
         x += span
 
 
-def wall(w, width, height, opening=None, trim_scale=1., patch=None):
+def wall(w, width, height, opening=None, trim_scale=1., patch=None, jamb=None):
     b = w.box
 
     def section(x, z, length, rise):
         if length > .001 and rise > .001:
-            b('Painted wall', (x, .058, z+rise/2), (length, .116, rise), 'wall')
+            depth = .116 * trim_scale
+            b('Painted wall', (x, depth/2, z+rise/2), (length, depth, rise), 'wall', 0)
             if z == 0:
                 s = trim_scale
                 b('Skirting', (x, -.009*s, .052*s), (length, .019*s, .104*s), 'white')
@@ -51,6 +52,10 @@ def wall(w, width, height, opening=None, trim_scale=1., patch=None):
     section((right+width/2)/2, 0, width/2-right, height)
     section(cx, 0, span, low)
     section(cx, high, span, height-high)
+    if jamb:
+        for side in (-1, 1):
+            b('Jamb', (cx+side*(span+jamb)/2, -jamb/4, high/2), (jamb, jamb/2, high), 'wood')
+        b('Header', (cx, -jamb/4, high+jamb/2), (span+2*jamb, jamb/2, jamb), 'wood')
 
 
 def casing(w, span, low, high, window=False):
@@ -72,7 +77,7 @@ def casing(w, span, low, high, window=False):
 
 
 def slab(w, size, finish):
-    w.box('Lintel', (0, 0, 0), size, finish, .005)
+    w.box('Lintel', (0, 0, 0), size, finish, 0 if finish == 'ceiling' else .005)
 
 
 def downlight(w):

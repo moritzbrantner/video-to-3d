@@ -1,13 +1,18 @@
 //! Constrain a bloated visual hull by a directly observed face, even when
 //! the face does not follow either of the room's horizontal axes.
 use super::*;
+mod sides;
 
 #[derive(Clone, Copy, serde::Serialize)]
 pub(in crate::room_layout) struct DepthFit {
+    #[serde(skip)]
+    pub basis: M,
     pub landmarks: usize,
     pub before: f64,
     pub after: f64,
     pub slab: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub side_depth: Option<f64>,
     pub raw_fit: f64,
     pub raw_check: f64,
     pub adjusted_check: f64,
@@ -40,7 +45,7 @@ fn compress(
         .collect()
 }
 
-fn quantile(mut data: Vec<f64>, percent: usize) -> f64 {
+pub(super) fn quantile(mut data: Vec<f64>, percent: usize) -> f64 {
     let n = data.len();
     *data
         .select_nth_unstable_by((n - 1) * percent / 100, f64::total_cmp)
@@ -96,7 +101,7 @@ fn basis(samples: &[V], eye: V) -> Option<(M, f64)> {
     ))
 }
 
-fn support(
+pub(super) fn support(
     views: &[View],
     masks: &[mv::View<'_>],
     points: &[[f64; 3]],
@@ -144,23 +149,34 @@ pub(super) fn fit(
     let eye = fitting().map(|i| views[i].eye).sum::<V>() / (views.len() - 1) as f64;
     let samples = support(views, masks, points, regions)?;
     let (basis, z) = basis(&samples, eye)?;
-    let mut bounds = vec![];
-    for i in fitting() {
-        let mut v = views[i].clone();
-        v.eye = basis * v.eye;
-        v.rotation *= basis.transpose();
-        if v.eye.z <= z {
+    let footprint = |basis: M, z: f64| {
+        let mut bounds = vec![];
+        for i in fitting() {
+            let mut v = views[i].clone();
+            v.eye = basis * v.eye;
+            v.rotation *= basis.transpose();
+            if v.eye.z <= z {
+                return None;
+            }
+            if let Some(b) = span::bounds(&v, checked[i].0.mask.as_ref()?, z) {
+                bounds.push(b);
+            }
+        }
+        if bounds.len() < 5 {
             return None;
         }
-        if let Some(b) = span::bounds(&v, checked[i].0.mask.as_ref()?, z) {
-            bounds.push(b);
-        }
-    }
-    if bounds.len() < 5 {
-        return None;
-    }
-    let lo = V::from_fn(|k, _| quantile(bounds.iter().map(|b| b.0[k]).collect(), 20));
-    let hi = V::from_fn(|k, _| quantile(bounds.iter().map(|b| b.1[k]).collect(), 80));
+        let lo = V::from_fn(|k, _| quantile(bounds.iter().map(|b| b.0[k]).collect(), 20));
+        let hi = V::from_fn(|k, _| quantile(bounds.iter().map(|b| b.1[k]).collect(), 80));
+        Some((lo, hi))
+    };
+    let (lo, hi) = footprint(basis, z)?;
+    let (basis, z) = if basis[(2, 2)] > 0.9 {
+        let (b, z) = sides::balance(&samples, basis, z, lo, hi).unwrap_or((basis, z));
+        (sides::heading(&samples, b, lo, hi, z).unwrap_or(b), z)
+    } else {
+        (basis, z)
+    };
+    let (lo, hi) = footprint(basis, z)?;
     let size = hi - lo;
     if size.x.min(size.y) < 1e-6 {
         return None;
@@ -192,6 +208,7 @@ pub(super) fn fit(
         .into_iter()
         .map(Into::into)
         .collect::<Vec<[f64; 3]>>();
+    let mut side_depth = None;
     let (mesh, score, raw_fit, raw_check, adjusted_check) = if slab {
         // Use the exposed face to estimate the footprint. Its unseen
         // underside remains an inference, even with dense top coverage.
@@ -200,58 +217,68 @@ pub(super) fn fit(
         }
         let thickness =
             (deviation * 3.).clamp(size.x.min(size.y) * 0.07, size.x.min(size.y) * 0.20);
-        let center = (hi + lo) * 0.5 - V::z() * thickness * 0.5;
-        let vertices = Solid::box_vertices(center, size + V::z() * thickness)
-            .into_iter()
-            .map(|p| (basis.transpose() * V::from(p)).into())
-            .collect::<Vec<_>>();
-        let triangles = Solid::triangles();
-        let mut hidden = BTreeMap::new();
-        let mut scores = vec![];
-        for (i, &(obs, camera)) in checked.iter().enumerate() {
-            let visibility = span::Visibility {
-                view: &views[i],
-                camera,
-                mask: &masks[i],
-                points,
-                regions,
-            };
-            let depths = masks[i].surface_depth(&vertices, &triangles);
-            scores.push(visibility.score(obs.mask.as_ref()?, depths, true, &mut hidden)?);
-        }
-        let placed = PlacedMesh {
-            rotation: [1., 0., 0., 0., 1., 0., 0., 0., 1.],
-            translation: [0.; 3],
-            scale: 1.,
-            vertices: &vertices,
-            reference_frame: views[0].frame,
+        let initial = sides::Extent {
+            lo: lo - V::z() * thickness,
+            hi,
         };
-        let validation = mv::validate_visible_surface(
-            &placed, &triangles, masks, checked, points, &data, &hidden,
-        );
-        let mean =
-            |k: usize| fitting().map(|i| scores[i][k]).sum::<f64>() / (views.len() - 1) as f64;
-        if validation.verdict != PlacementVerdict::Accepted
-            || mean(0) < 0.6
-            || mean(1) < 0.7
-            || mean(2) < 0.90
-            || scores[held][0] < 0.60
-            || scores[held][1] < 0.60
-            || scores[held][2] < 0.90
-        {
-            return None;
+        let refined = sides::refine(initial, basis, &data, views, masks);
+        let assess = |bounds: sides::Extent| {
+            let vertices = bounds.vertices(basis);
+            let triangles = Solid::triangles();
+            let mut hidden = BTreeMap::new();
+            let mut scores = vec![];
+            for (i, &(obs, camera)) in checked.iter().enumerate() {
+                let visibility = span::Visibility {
+                    view: &views[i],
+                    camera,
+                    mask: &masks[i],
+                    points,
+                    regions,
+                };
+                let depths = masks[i].surface_depth(&vertices, &triangles);
+                scores.push(visibility.score(obs.mask.as_ref()?, depths, true, &mut hidden)?);
+            }
+            let placed = PlacedMesh {
+                rotation: [1., 0., 0., 0., 1., 0., 0., 0., 1.],
+                translation: [0.; 3],
+                scale: 1.,
+                vertices: &vertices,
+                reference_frame: views[0].frame,
+            };
+            let validation = mv::validate_visible_surface(
+                &placed, &triangles, masks, checked, points, &data, &hidden,
+            );
+            let mean =
+                |k: usize| fitting().map(|i| scores[i][k]).sum::<f64>() / (views.len() - 1) as f64;
+            if validation.verdict != PlacementVerdict::Accepted
+                || mean(0) < 0.6
+                || mean(1) < 0.7
+                || mean(2) < 0.90
+                || scores[held][0] < 0.60
+                || scores[held][1] < 0.60
+                || scores[held][2] < 0.90
+            {
+                return None;
+            }
+            Some((
+                mv::HullMesh {
+                    vertices,
+                    triangles,
+                    validation,
+                },
+                mean(1),
+                mean(0),
+                scores[held][0],
+                scores[held][1],
+            ))
+        };
+        let refined = refined.and_then(|candidate| assess(candidate).map(|out| (candidate, out)));
+        if let Some((candidate, result)) = refined {
+            side_depth = Some((candidate.hi.z - candidate.lo.z) / extent);
+            result
+        } else {
+            assess(initial)?
         }
-        (
-            mv::HullMesh {
-                vertices,
-                triangles,
-                validation,
-            },
-            mean(1),
-            mean(0),
-            scores[held][0],
-            scores[held][1],
-        )
     } else {
         let d = n.dot(&eye) - z;
         let factor = (deviation / original).clamp(0.03, 0.2);
@@ -292,10 +319,12 @@ pub(super) fn fit(
         mesh,
         score,
         DepthFit {
+            basis,
             landmarks: data.len(),
             before,
             after,
             slab,
+            side_depth,
             raw_fit,
             raw_check,
             adjusted_check,

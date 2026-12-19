@@ -10,6 +10,7 @@ mod uprights;
 mod wall_patch;
 
 pub(super) struct Scene<'a> {
+    pub aligned_back: Option<&'a str>,
     pub regions: &'a [crate::SurfaceEvidenceRegion],
     pub landmarks: &'a [[f64; 3]],
     pub grounded: bool,
@@ -100,6 +101,32 @@ fn hull_candidate<'a>(t: &'a Track<'a>, scale: f64, held: f64) -> Candidate<'a> 
     }
 }
 
+// A change of basis or a contact correction can shrink bounding boxes.
+// Keep original duplicate decisions so this cannot resurrect a second
+// reconstruction of the very same object.
+pub(super) fn retain_selected(scene: &mut Solution) {
+    let mut decisions = vec![];
+    let mut accepted = vec![];
+    choose(
+        scene
+            .tracks
+            .iter()
+            .map(|t| hull_candidate(t, 1., scene.surfaces[t.id].check))
+            .collect(),
+        &mut accepted,
+        &mut decisions,
+    );
+    let ids = accepted
+        .into_iter()
+        .map(|c| c.track.id.to_owned())
+        .collect::<std::collections::BTreeSet<_>>();
+    scene
+        .diagnostics
+        .extend(decisions.into_iter().filter(|d| d["reason"] != "proposed"));
+    scene.tracks.retain(|t| ids.contains(t.id));
+    scene.surfaces.retain(|id, _| ids.contains(*id));
+}
+
 pub(super) fn selected_hulls<'a>(
     tracks: impl Iterator<Item = (&'a Track<'a>, f64)>,
     scale: f64,
@@ -112,21 +139,26 @@ pub(super) fn selected_hulls<'a>(
     accepted
 }
 
-// Exclude rejected duplicates before selecting the lowest visible base.
-// An overextended rejected hull can otherwise leave every object floating.
-pub(super) fn visible_floor(
-    tracks: &[Track],
+// The floor and relative unit must both come from objects that survive
+// duplicate suppression. Otherwise an invisible extrusion can set both.
+pub(super) fn relative_frame<'a>(
+    tracks: &'a [Track<'a>],
     surfaces: &BTreeMap<&str, hull::Surface>,
-    scale: f64,
-) -> Option<f64> {
+) -> Option<(&'a Track<'a>, f64)> {
     let hulls = tracks
         .iter()
         .filter(|t| t.spec.fit == Mode::Hull)
         .map(|t| (t, surfaces[t.id].check));
-    selected_hulls(hulls, scale)
+    let selected = selected_hulls(hulls, 1.);
+    let anchor = selected
         .iter()
-        .map(|a| (a.track.free.center.z - a.track.free.size.z * 0.5) / scale)
-        .reduce(f64::min)
+        .map(|a| a.track)
+        .max_by(|a, b| a.free.scale.total_cmp(&b.free.scale))?;
+    let floor = selected
+        .iter()
+        .map(|a| a.base.z / anchor.free.scale)
+        .reduce(f64::min)?;
+    Some((anchor, floor))
 }
 
 pub(super) fn assemble(
@@ -135,6 +167,7 @@ pub(super) fn assemble(
     scene: Scene,
 ) -> Result<Value, String> {
     let Scene {
+        aligned_back,
         regions,
         landmarks,
         grounded,
@@ -150,13 +183,12 @@ pub(super) fn assemble(
         .iter()
         .filter(|t| reliable_reference(t))
         .max_by_key(|t| (t.spec.rank, (t.free.score * 100.) as usize));
+    let relative_frame = reference_model
+        .is_none()
+        .then(|| relative_frame(&tracks, &surfaces))
+        .flatten();
     let anchor = reference_model
-        .or_else(|| {
-            tracks
-                .iter()
-                .filter(|t| t.spec.fit == Mode::Hull && t.free.score >= 0.53)
-                .max_by(|a, b| a.free.scale.total_cmp(&b.free.scale))
-        })
+        .or_else(|| relative_frame.map(|(t, _)| t))
         .ok_or_else(|| {
             format!(
                 "No reliable reference or validated multi-view surface. {}",
@@ -173,8 +205,7 @@ pub(super) fn assemble(
     let (mut assumption, floor) = if !relative {
         (format!("Inferred catalog proposals. Scale assumes a nominal {} mm {}. Hidden faces, finishes and room limits are inferred.", (anchor.model.x*1000.).round(),anchor.label),support_height(&tracks,scale))
     } else {
-        let floor = visible_floor(&tracks, &surfaces, scale)
-            .ok_or("No visible surface to anchor the room")?;
+        let (_, floor) = relative_frame.ok_or("No visible surface to anchor the room")?;
         (format!("Relative units. The longest dimension of {} is one unit. Room boundaries are inferred.",anchor.id),floor)
     };
     if !surfaces.is_empty() {
@@ -313,6 +344,7 @@ pub(super) fn assemble(
     } else {
         BTreeMap::new()
     };
+    let mut extents = vec![];
     let mut backs = vec![];
     let mut profiles = vec![];
     for a in &accepted {
@@ -342,6 +374,24 @@ pub(super) fn assemble(
         match surfaces.get(a.track.id).and_then(|s| s.profile) {
             Some(hull::Profile::DepthFit(depth)) => {
                 row["depth_fit"] = json!(depth);
+            }
+            Some(hull::Profile::Supported {
+                posts,
+                landmarks,
+                previous_check,
+            }) => {
+                row["supported"] =
+                    json!({"posts":posts,"landmarks":landmarks,"previous_check":previous_check});
+            }
+            Some(hull::Profile::Seated { previous_check }) => {
+                row["seated"] = json!({"previous_check":previous_check});
+            }
+            Some(hull::Profile::Outline {
+                sides,
+                box_fit,
+                box_check,
+            }) => {
+                row["outline"] = json!({"sides":sides,"box_fit":box_fit,"box_check":box_check});
             }
             Some(hull::Profile::Axial) => {
                 row["axial"] = json!(true);
@@ -432,7 +482,7 @@ pub(super) fn assemble(
                 cut.apply(&mut surface, a.dims);
                 bounds[0][2] += cut.bottom();
             }
-            params = json!({"vertices":surface.vertices,"faces":surface.faces,"colors":surface.colors,"smooth":surface.atlas.is_none()});
+            params = json!({"vertices":surface.vertices,"faces":surface.faces,"colors":surface.colors,"smooth":surface.atlas.is_none() && !matches!(surface.profile, Some(hull::Profile::Supported{..}))});
             if let Some(atlas) = surface.atlas {
                 params["atlas"] = atlas;
             }
@@ -451,6 +501,12 @@ pub(super) fn assemble(
             }
             crate::EvidenceOrigin::GenerativeCompletion
         };
+        extents.push(bounds.iter().skip(1).fold((lo, hi), |(p, q), b| {
+            (
+                p.inf(&V::from_row_slice(&b[..3])),
+                q.sup(&V::from_row_slice(&b[3..])),
+            )
+        }));
         let mut label = a
             .track
             .spec
@@ -504,10 +560,12 @@ pub(super) fn assemble(
     views.dedup_by_key(|v| v.frame);
     let (lights, views) = shell::build(
         &accepted,
+        aligned_back,
         windows,
         &mut objects,
         &mut diagnostics,
         grounded.then_some(shell::WallEvidence {
+            extents: &extents,
             backs: &backs,
             profiles: &profiles,
             landmarks,
@@ -522,6 +580,43 @@ pub(super) fn assemble(
     )?;
     if objects.iter().any(|o| o["aligned_tops"] == true) {
         assumption.push_str(" Ceiling height inferred from matching tops of suspended objects.");
+    }
+    if let Some(id) = objects
+        .iter()
+        .find_map(|o| o["inferred_from_panel"].as_str())
+    {
+        assumption.push_str(&format!(" Rear wall inferred from the outer edge of {id}."));
+    }
+    let illustrative = objects
+        .iter()
+        .filter(|o| o["illustrative"] == true)
+        .filter_map(|o| o["id"].as_str())
+        .collect::<Vec<_>>();
+    if !illustrative.is_empty() {
+        assumption.push_str(&format!(
+            " Illustrative wall positions without measured support include {}.",
+            illustrative.join(", ")
+        ));
+    }
+    let turns = objects
+        .iter()
+        .filter_map(|o| o["return_landmarks"].as_u64())
+        .step_by(2)
+        .collect::<Vec<_>>();
+    if !turns.is_empty() {
+        assumption.push_str(&format!(
+            " {} recessed corners inferred from {} landmarks. Interior openings remain uncertain.",
+            turns.len(),
+            turns.iter().sum::<u64>()
+        ));
+    }
+    for o in &objects {
+        if let Some(views) = o["passage_views"].as_u64() {
+            assumption.push_str(&format!(
+                " Possible passage on {} inferred from {views} images and recessed features.",
+                o["id"].as_str().unwrap_or_default()
+            ));
+        }
     }
     let patches = objects
         .iter()

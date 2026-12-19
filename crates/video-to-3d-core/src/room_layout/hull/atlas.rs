@@ -383,6 +383,34 @@ impl Comparison {
     }
 }
 
+// Reuse the six rectified views after clipping the face outline. A bevel
+// projects onto the tile whose normal is closest to its physical normal.
+pub(super) fn project_tiles(corners: &[[f64; 3]], mesh: &mv::HullMesh) -> Vec<[f64; 2]> {
+    let lo = V::from(corners[0]);
+    let size = V::from(corners[7]) - lo;
+    let mut uv = vec![];
+    for face in &mesh.triangles {
+        let [a, b, c] = face.map(|i| V::from(mesh.vertices[i as usize]));
+        let n = (b - a).cross(&(c - a));
+        let k = n.iamax();
+        let tile = k * 2 + usize::from(n[k] > 0.);
+        let coords = tile_uv(tile, TILE, BORDER);
+        let (u, v) = ((k + 1) % 3, (k + 2) % 3);
+        for p in [a, b, c] {
+            let q = (p - lo).component_div(&size);
+            let xy = if n[k] > 0. {
+                [q[u], q[v]]
+            } else {
+                [q[v], q[u]]
+            };
+            uv.push(std::array::from_fn(|i| {
+                coords[0][i] + xy[i].clamp(0., 1.) * (coords[2][i] - coords[0][i])
+            }));
+        }
+    }
+    uv
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

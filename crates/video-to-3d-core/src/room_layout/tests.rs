@@ -469,6 +469,7 @@ fn rejected_elongated_hull_does_not_lower_the_room() {
         t.id = id;
         t.free.center.z = 1.;
         t.free.size.z = h;
+        t.free.scale = h;
         t.free.score = score;
         surfaces.insert(
             id,
@@ -486,5 +487,7 @@ fn rejected_elongated_hull_does_not_lower_the_room() {
         );
         tracks.push(t);
     }
-    assert_eq!(recipe::visible_floor(&tracks, &surfaces, 1.), Some(0.5));
+    let (anchor, floor) = recipe::relative_frame(&tracks, &surfaces).unwrap();
+    assert_eq!(anchor.id, "fit");
+    assert_eq!(floor, 0.5);
 }

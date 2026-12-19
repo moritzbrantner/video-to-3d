@@ -2,7 +2,7 @@ use super::*;
 use crate::semantic_inventory::MaskEncoding;
 use crate::{EvidenceOrigin, EvidenceRange, FrameInput, SurfaceEvidenceRegion};
 
-fn view(frame: usize) -> View {
+pub(super) fn view(frame: usize) -> View {
     let x = (frame as f64 - 2.) * 0.2;
     View {
         frame,
@@ -14,7 +14,7 @@ fn view(frame: usize) -> View {
     }
 }
 
-fn rectangle(v: &View) -> SemanticObservation {
+pub(super) fn rectangle(v: &View) -> SemanticObservation {
     let mut counts = vec![23 * 96 + v.bounds[0] as u64, 40];
     for _ in 1..50 {
         counts.extend([56, 40]);
@@ -45,13 +45,24 @@ fn reconstruct(
     rear: bool,
     observed: bool,
 ) -> Result<(Fit, Surface), String> {
+    reconstruct_face(scale, held_color, shift, rear, observed, rectangle)
+}
+
+pub(super) fn reconstruct_face(
+    scale: f64,
+    held_color: u8,
+    shift: f64,
+    rear: bool,
+    observed: bool,
+    observation: impl Fn(&View) -> SemanticObservation,
+) -> Result<(Fit, Surface), String> {
     let mut views = (0..5).map(view).collect::<Vec<_>>();
     views[2].bounds[0] += shift;
     views[2].bounds[2] += shift;
     for v in &mut views {
         v.eye *= scale;
     }
-    let obs = views.iter().map(rectangle).collect::<Vec<_>>();
+    let obs = views.iter().map(observation).collect::<Vec<_>>();
     let map = obs.iter().map(|o| (o.frame_index, o)).collect();
     let mut points = vec![];
     for x in [-0.6, -0.2, 0.2, 0.6] {
@@ -179,7 +190,7 @@ fn repeated_camera_centers_cannot_confirm_a_solid() {
 }
 
 // Analytic ray intersections are independent of the triangle rasterizer.
-fn box_observation(v: &View, scale: f64) -> SemanticObservation {
+pub(super) fn box_observation(v: &View, scale: f64) -> SemanticObservation {
     let mut obs = rectangle(&view(v.frame));
     let mut counts = vec![0];
     let mut previous = false;

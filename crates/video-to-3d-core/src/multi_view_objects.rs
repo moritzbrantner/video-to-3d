@@ -126,7 +126,18 @@ impl<'a> View<'a> {
     /// infinite so a smaller candidate cannot win by hiding bad samples.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn depth_errors(&self, mesh: &HullMesh, points: &[[f64; 3]], errors: &mut Vec<f64>) {
-        let depth = self.surface_depth(&mesh.vertices, &mesh.triangles);
+        self.surface_errors(&mesh.vertices, &mesh.triangles, points, errors);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn surface_errors(
+        &self,
+        vertices: &[[f64; 3]],
+        faces: &[[u32; 3]],
+        points: &[[f64; 3]],
+        errors: &mut Vec<f64>,
+    ) {
+        let depth = self.surface_depth(vertices, faces);
         for &p in points {
             if let Some(i) = self.pixel(p).filter(|&i| self.mask[i]) {
                 if let Some((_, z)) = project(self.cam, p) {

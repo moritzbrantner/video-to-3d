@@ -5,12 +5,15 @@ use crate::placement_validation::PlacedMesh;
 mod atlas;
 mod axial;
 mod component;
+mod contact;
+pub(super) use contact::seat_on_surface;
 mod contour;
 mod oblique;
 mod occlusion;
 mod panel;
 pub(super) use panel::recover_panels;
 mod planar;
+mod prism;
 mod span;
 mod sweep;
 type Mesh = (Vec<[f64; 3]>, Vec<[u32; 3]>);
@@ -43,9 +46,24 @@ pub(super) struct Plane {
 
 #[derive(Clone, Copy)]
 pub(super) enum Profile {
+    Outline {
+        sides: Option<usize>,
+        box_fit: f64,
+        box_check: f64,
+    },
     Axial,
     DepthFit(oblique::DepthFit),
-    Sweep { attached: bool },
+    Seated {
+        previous_check: f64,
+    },
+    Supported {
+        posts: usize,
+        landmarks: usize,
+        previous_check: f64,
+    },
+    Sweep {
+        attached: bool,
+    },
 }
 
 pub(super) struct Surface {
@@ -58,6 +76,12 @@ pub(super) struct Surface {
     pub profile: Option<Profile>,
     pub removed_vertices: usize,
     pub origin: crate::EvidenceOrigin,
+}
+
+impl Surface {
+    pub(super) fn is_prism(&self) -> bool {
+        matches!(self.profile, Some(Profile::Outline { sides: Some(_), .. }))
+    }
 }
 
 // Occluders or the image edge can leave only a strip at the beginning
@@ -259,9 +283,51 @@ pub(super) fn carve(
             None
         }
     });
-    let textured = alternative.and_then(|candidate| {
-        let atlas = atlas::paint(
-            &candidate.mesh.vertices,
+    // A validated planar proposal is only one possible explanation.
+    // Test the other supported shapes before committing to its six faces.
+    let curved = if constraints.contact.is_none() {
+        let axial = axial::fit(
+            views,
+            &masks,
+            &checked,
+            points,
+            baseline.map_or(0., |(_, q)| q),
+        )
+        .map(|fit| (fit, Profile::Axial));
+        let swept = baseline
+            .and_then(|b| sweep::fit(views, &masks, &checked, points, b))
+            .map(|fit| (fit, Profile::Sweep { attached: false }));
+        axial
+            .into_iter()
+            .chain(swept)
+            .max_by(|((_, a, _), _), ((_, b, _), _)| a.total_cmp(b))
+    } else {
+        None
+    };
+    let mut profile = None;
+    let textured = alternative.and_then(|mut candidate| {
+        let refined = prism::fit(&candidate, views, &masks, &checked, points);
+        let score = refined.as_ref().map_or(candidate.score, |fit| fit.score);
+        if curved.as_ref().is_some_and(|((_, q, _), _)| *q > score) {
+            return None;
+        }
+        let mut original = None;
+        let mut selected = None;
+        if let Some(fit) = refined {
+            selected = Some(Profile::Outline {
+                sides: fit.sides,
+                box_fit: candidate.score,
+                box_check: candidate.check,
+            });
+            if fit.sides.is_some() {
+                original = Some(candidate.mesh.vertices);
+            }
+            candidate.mesh = fit.mesh;
+            candidate.score = fit.score;
+            candidate.check = fit.check;
+        }
+        let mut atlas = atlas::paint(
+            original.as_ref().unwrap_or(&candidate.mesh.vertices),
             views,
             &cameras,
             &masks,
@@ -269,40 +335,25 @@ pub(super) fn carve(
             candidate.plane.span.as_ref().map(|_| 2),
         )
         .ok()?;
-        Some((candidate, atlas))
-    });
-    let mut profile = None;
-    let (mesh, score, plane, mut atlas) = if let Some((candidate, atlas)) = textured {
-        result.holdout_frame = Some(views[views.len() / 2].frame);
-        result.holdout_mask_iou = Some(candidate.check);
-        (
+        if let Some(corners) = original {
+            atlas["uv"] = json!(atlas::project_tiles(&corners, &candidate.mesh));
+        }
+        profile = selected;
+        Some((
             candidate.mesh,
             candidate.score,
-            Some(candidate.plane),
-            Some(atlas),
-        )
-    } else if let Some((mesh, score, check)) = constraints
-        .contact
-        .is_none()
-        .then(|| {
-            axial::fit(
-                views,
-                &masks,
-                &checked,
-                points,
-                baseline.map_or(0., |(_, q)| q),
-            )
-        })
-        .flatten()
+            candidate.check,
+            candidate.plane,
+            atlas,
+        ))
+    });
+    let (mesh, score, plane, mut atlas) = if let Some((mesh, score, check, plane, atlas)) = textured
     {
-        profile = Some(Profile::Axial);
         result.holdout_frame = Some(views[views.len() / 2].frame);
         result.holdout_mask_iou = Some(check);
-        (mesh, score, None, None)
-    } else if let Some((mesh, score, check)) =
-        baseline.and_then(|b| sweep::fit(views, &masks, &checked, points, b))
-    {
-        profile = Some(Profile::Sweep { attached: false });
+        (mesh, score, Some(plane), Some(atlas))
+    } else if let Some(((mesh, score, check), kind)) = curved {
+        profile = Some(kind);
         result.holdout_frame = Some(views[views.len() / 2].frame);
         result.holdout_mask_iou = Some(check);
         (mesh, score, None, None)
