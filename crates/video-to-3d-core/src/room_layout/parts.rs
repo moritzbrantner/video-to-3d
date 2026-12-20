@@ -27,12 +27,15 @@ struct Record {
 
 #[derive(Deserialize)]
 struct Node {
+    #[serde(default)]
+    contrast: bool,
     parent: Option<usize>,
     confidence: f64,
     counts: Vec<u64>,
 }
 
 struct Proposal {
+    contrast: bool,
     obs: SemanticObservation,
     level: usize,
     parent: Option<usize>,
@@ -84,6 +87,7 @@ fn read_nodes(
         }
         let bbox = mask.foreground_bounds().ok_or("Empty part mask")?;
         proposals.push(Proposal {
+            contrast: n.contrast,
             level,
             parent: n.parent,
             obs: SemanticObservation {
@@ -190,6 +194,14 @@ impl<'a> Evidence<'a> {
                         mesh["local_window"] = json!(true);
                         local += 1;
                     }
+                    let contrast = observations
+                        .iter()
+                        .filter(|s| s.contrast)
+                        .map(|s| s.view.frame)
+                        .collect::<Vec<_>>();
+                    if !contrast.is_empty() {
+                        mesh["contrast_frames"] = json!(contrast);
+                    }
                     meshes.push(mesh);
                     matched.push(observations);
                 }
@@ -232,8 +244,14 @@ impl<'a> Evidence<'a> {
             .filter(|n| n.level > 1)
             .count();
         let frames=records.iter().filter(|(_,c)|!c.nodes.is_empty()).map(|(&frame,Crop { nodes, .. })| {
-            let regions=nodes.iter().map(|p|json!({"id":p.obs.id,"parent":p.parent,"level":p.level,
-               "confidence":p.obs.mask_confidence,"bounds":p.obs.bbox,"runs":p.obs.mask.as_ref().unwrap().counts})).collect::<Vec<_>>();
+            let regions = nodes.iter().map(|p| {
+                let mut row = json!({"id":p.obs.id,"parent":p.parent,"level":p.level,
+                    "confidence":p.obs.mask_confidence,"bounds":p.obs.bbox,"runs":p.obs.mask.as_ref().unwrap().counts});
+                if p.contrast {
+                    row["contrast"] = json!(true);
+                }
+                row
+            }).collect::<Vec<_>>();
             json!({"frame":frame,"width":request.frames[frame].width,"height":request.frames[frame].height,"nodes":regions})
         }).collect::<Vec<_>>();
         Some(
@@ -383,6 +401,7 @@ mod tests {
     }
     fn node(parent: Option<usize>, counts: Vec<u64>) -> Node {
         Node {
+            contrast: false,
             parent,
             counts,
             confidence: 0.91,
@@ -452,6 +471,7 @@ mod tests {
             let nodes = views
                 .iter()
                 .map(|view| Proposal {
+                    contrast: false,
                     obs: sphere_mask(&view.camera(), if view.frame == 2 { shift } else { 0 }),
                     level: 2,
                     parent: Some(0),

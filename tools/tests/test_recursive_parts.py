@@ -56,6 +56,38 @@ class RecursiveParts(unittest.TestCase):
                 self.assertEqual(node["confidence"], .9)
                 current = next_mask
 
+    def test_contrast_pass_recovers_only_additional_masks_and_preserves_input(self):
+        for shape in ((80, 120), (120, 80)):
+            rgb = np.zeros((*shape, 3), dtype=np.uint8)
+            root = np.ones(shape, dtype=bool)
+            rgb[:40] = 45
+            rgb[40:] = 58
+            original = rgb.copy()
+            first = np.zeros(shape, dtype=bool)
+            first[10:30, 8:32] = True
+            second = np.zeros_like(first)
+            second[46:70, 25:64] = True
+
+            def segment(crop, mask):
+                if np.ptp(crop) > 20:
+                    yield .99, first
+                    yield .90, second
+                else:
+                    yield .8, first
+
+            nodes = self.parts.subdivide(rgb, root, segment, 1)
+            np.testing.assert_array_equal(rgb, original)
+            self.assertEqual(len(nodes), 2)
+            self.assertNotIn("contrast", nodes[0])
+            self.assertEqual(nodes[0]["confidence"], .8)
+            self.assertTrue(nodes[1]["contrast"])
+            self.assertIsNone(nodes[1]["parent"])
+            np.testing.assert_array_equal(
+                self.parts.decode(dict(nodes[1], height=shape[0], width=shape[1])), second)
+            self.assertIsNone(self.parts.contrast_crop(np.zeros_like(rgb), root))
+            rgb[:40] = 255
+            self.assertIsNone(self.parts.contrast_crop(rgb, root))
+
     def test_busy_first_crop_leaves_capacity_for_smaller_regions(self):
         root = np.ones((240, 240), dtype=bool)
         rgb = np.zeros((*root.shape, 3), dtype=np.uint8)

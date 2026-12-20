@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 
 pub(super) struct Sample<'a> {
     pub view: &'a View,
+    pub contrast: bool,
     pub obs: &'a SemanticObservation,
     center: nalgebra::Vector2<f64>,
     size: nalgebra::Vector2<f64>,
@@ -25,6 +26,7 @@ impl<'a> Sample<'a> {
             )
             .normalize();
         Self {
+            contrast: node.contrast,
             view,
             obs,
             center,
@@ -61,20 +63,43 @@ pub(super) fn associate<'a>(
     frames: &'a [Vec<Sample<'a>>],
     (lo, hi): (V, V),
 ) -> Vec<Vec<&'a Sample<'a>>> {
-    let frames = frames.iter().filter(|g| !g.is_empty()).collect::<Vec<_>>();
     let mut used = BTreeSet::new();
-    let mut matches = window(&frames, (lo, hi), &mut used);
-    let mid = frames.len() / 2;
-    for side in [&frames[..mid], &frames[(mid + 1).min(frames.len())..]] {
-        matches.extend(window(side, (lo, hi), &mut used));
+    let mut matches = vec![];
+    // Preserve native proposals and their check cameras. A second exposure
+    // can complete a missing correspondence but cannot compete for its masks.
+    let native = frames
+        .iter()
+        .map(|g| g.iter().filter(|s| !s.contrast).collect::<Vec<_>>())
+        .filter(|g| !g.is_empty())
+        .collect::<Vec<_>>();
+    let mid = native.len() / 2;
+    for side in [
+        &native[..],
+        &native[..mid],
+        &native[(mid + 1).min(native.len())..],
+    ] {
+        matches.extend(window(side, (lo, hi), &mut used, false));
+    }
+    if frames.iter().flatten().any(|s| s.contrast) {
+        let remaining = frames
+            .iter()
+            .filter(|g| !g.is_empty())
+            .map(|g| {
+                g.iter()
+                    .filter(|s| !used.contains(&s.obs.id))
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        matches.extend(window(&remaining, (lo, hi), &mut used, true));
     }
     matches
 }
 
 fn window<'a>(
-    frames: &[&'a Vec<Sample<'a>>],
+    frames: &[Vec<&'a Sample<'a>>],
     (lo, hi): (V, V),
     used: &mut BTreeSet<&'a String>,
+    supplemental: bool,
 ) -> Vec<Vec<&'a Sample<'a>>> {
     let mut candidates = vec![];
     if frames.len() < 4 {
@@ -106,6 +131,7 @@ fn window<'a>(
                     for (k, options) in frames.iter().enumerate() {
                         let best = options
                             .iter()
+                            .copied()
                             .filter_map(|s| s.error(p, span).map(|d| (d, s)))
                             .min_by(|a, b| a.0.total_cmp(&b.0));
                         if let Some((error, s)) = best {
@@ -119,7 +145,9 @@ fn window<'a>(
                     }
                     if let Some(s) = check.filter(|_| group.len() >= 3) {
                         group.insert(group.len().div_ceil(2), s);
-                        candidates.push((group, cost));
+                        if !supplemental || group.iter().any(|s| s.contrast) {
+                            candidates.push((group, cost));
+                        }
                     }
                 }
             }
@@ -165,6 +193,7 @@ mod tests {
                             x
                         };
                         Proposal {
+                            contrast: false,
                             parent: None,
                             level: 1,
                             obs: SemanticObservation {
@@ -214,6 +243,7 @@ mod tests {
                 let region = |height: f64, part: usize| {
                     let ([x, y], _) = project(&view.camera(), [0., height, 4.]).unwrap();
                     Proposal {
+                        contrast: false,
                         parent: None,
                         level: 1,
                         obs: SemanticObservation {
@@ -255,5 +285,45 @@ mod tests {
             .map(|s| &s.obs.id)
             .collect::<BTreeSet<_>>();
         assert_eq!(ids.len(), 17);
+
+        // A separate detail has only a contrast-adjusted mask in the check
+        // image. Keep the two local matches and the full native match intact.
+        let mut more = nodes;
+        for (frame, row) in more.iter_mut().enumerate() {
+            if !(2..=6).contains(&frame) {
+                continue;
+            }
+            let mut obs = row[0].obs.clone();
+            obs.id = format!("{frame}/extra");
+            obs.bbox[1] += 18.;
+            obs.bbox[3] += 18.;
+            row.push(Proposal {
+                obs,
+                contrast: frame == 4,
+                parent: None,
+                level: 1,
+            });
+        }
+        let recover = |rows: &[Vec<Proposal>]| {
+            let groups = rows
+                .iter()
+                .zip(&views)
+                .map(|(row, v)| row.iter().map(|n| Sample::new(n, v)).collect::<Vec<_>>())
+                .collect::<Vec<_>>();
+            associate(&groups, (V::new(-1., -1., 3.), V::new(1., 1., 5.)))
+                .iter()
+                .map(|g| g.iter().map(|s| s.obs.id.clone()).collect::<Vec<_>>())
+                .collect::<Vec<_>>()
+        };
+        let observed = recover(&more);
+        assert_eq!(observed.len(), 4);
+        assert_eq!(
+            observed[3],
+            ["2/extra", "3/extra", "4/extra", "5/extra", "6/extra"]
+        );
+        more[4].last_mut().unwrap().obs.bbox = [0., 0., 14., 14.];
+        assert_eq!(recover(&more), observed[..3]);
+        assert_eq!(observed[0].len(), 9);
+        assert!(observed[0].iter().all(|id| id.ends_with("/0")));
     }
 }

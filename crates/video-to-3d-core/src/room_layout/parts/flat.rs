@@ -128,6 +128,7 @@ mod tests {
             let nodes = views
                 .iter()
                 .map(|view| Proposal {
+                    contrast: false,
                     obs: sphere_mask(
                         &cameras[2],
                         if view.frame == 2 {
