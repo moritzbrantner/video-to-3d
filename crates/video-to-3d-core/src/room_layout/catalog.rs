@@ -19,6 +19,11 @@ fn separate_masks(a: &SemanticMask, b: &SemanticMask) -> bool {
     if (a.width, a.height) != (b.width, b.height) {
         return false;
     }
+    let area = |mask: &SemanticMask| mask.counts.iter().skip(1).step_by(2).sum::<u64>();
+    (intersection(a, b) as f64) < 0.06 * area(a).min(area(b)) as f64
+}
+
+pub(super) fn intersection(a: &SemanticMask, b: &SemanticMask) -> u64 {
     fn runs(mask: &SemanticMask) -> impl Iterator<Item = (u64, u64)> + '_ {
         mask.counts.as_chunks::<2>().0.iter().scan(0, |end, pair| {
             let start = *end + pair[0];
@@ -26,7 +31,6 @@ fn separate_masks(a: &SemanticMask, b: &SemanticMask) -> bool {
             Some((start, *end))
         })
     }
-    let area = |mask: &SemanticMask| mask.counts.iter().skip(1).step_by(2).sum::<u64>();
     let (mut left, mut right) = (runs(a).peekable(), runs(b).peekable());
     let mut intersection = 0;
     while let (Some(&(l, r)), Some(&(x, y))) = (left.peek(), right.peek()) {
@@ -38,7 +42,7 @@ fn separate_masks(a: &SemanticMask, b: &SemanticMask) -> bool {
             right.next();
         }
     }
-    (intersection as f64) < 0.06 * area(a).min(area(b)) as f64
+    intersection
 }
 
 #[derive(Clone)]

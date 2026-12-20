@@ -262,7 +262,12 @@ impl SemanticMask {
         (bounds[2] > bounds[0]).then(|| bounds.map(|v| v as f64))
     }
 
-    fn validate(&self, frame: &SemanticFrame, bbox: &[f64; 4], id: &str) -> Result<(), String> {
+    pub(crate) fn validate(
+        &self,
+        frame: &SemanticFrame,
+        bbox: &[f64; 4],
+        id: &str,
+    ) -> Result<(), String> {
         if self.width != frame.width || self.height != frame.height {
             return Err(format!(
                 "semantic observation {id} mask is {}x{} for a {}x{} frame",

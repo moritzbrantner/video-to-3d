@@ -22,6 +22,28 @@ def runner():
 
 
 class AutomaticRoom(unittest.TestCase):
+    def test_recursive_masks_follow_the_same_room_solver_for_fresh_and_cached_evidence(self):
+        with runner() as app, tempfile.TemporaryDirectory() as name:
+            folder = Path(name)
+            cached = folder / 'part-masks.json'
+            cached.write_text('{}')
+            inputs = tuple(folder / item for item in ('frames', 'registration', 'inventory', 'scene', 'ply'))
+            for depth, cache in [(0, None), (2, None), (0, cached)]:
+                root = folder / f'{depth}-{cache is None}'
+                root.mkdir()
+                args = app.argparse.Namespace(part_depth=depth, part_masks=cache, blender="blender",
+                                              samples=1, runtime=folder)
+                with patch.object(app, "run") as call, patch("builtins.print"):
+                    app.deliver(args, root, inputs)
+                passes = [c for c in call.call_args_list if 'semantic_sidecar.parts' in c.args]
+                self.assertEqual(len(passes), int(depth > 0))
+                if passes:
+                    self.assertTrue(passes[0].kwargs['gpu'])
+                    self.assertEqual(passes[0].args[-2:], ('--depth', depth))
+                solve, = [c for c in call.call_args_list if c.args[0] == app.EXAMPLES / 'room_layout']
+                self.assertEqual(solve.args[1:4], inputs[:3])
+                self.assertEqual(solve.args[7:], (cache or root / 'part-masks.json',) if cache or depth else ())
+
     def test_subset_preserves_indices_and_pixel_receipts(self):
         with tempfile.TemporaryDirectory() as tmp, runner() as app:
             root = Path(tmp)

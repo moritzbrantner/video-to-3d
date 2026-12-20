@@ -125,7 +125,19 @@ def deliver(args, root, inputs):
     out = root / 'library'
     out.mkdir()
     recipe = out / 'layout.json'
-    run(EXAMPLES / 'room_layout', frames, registration, inventory, cameras, out / 'source', root / 'catalog.json', output=recipe)
+    extra = []
+    if args.part_masks:
+        extra.append(args.part_masks.resolve(strict=True))
+    elif args.part_depth:
+        sidecar = ROOT / 'tools/semantic-sidecar'
+        # Resolve the package before taking the machine-wide GPU lock.
+        run('uv', 'sync', '--frozen', '--project', sidecar)
+        masks = root / 'part-masks.json'
+        run('uv', 'run', '--no-sync', '--directory', sidecar, 'python', '-m', 'semantic_sidecar.parts',
+            frames, inventory, masks, '--depth', args.part_depth, gpu=True)
+        extra.append(masks)
+    run(EXAMPLES / 'room_layout', frames, registration, inventory, cameras, out / 'source', root / 'catalog.json',
+        *extra, output=recipe)
     run(EXAMPLES / 'splat_layers', recipe, ply, out / 'layers')
     blender = [args.blender, '--background', '--factory-startup', '--python-exit-code', 1, '--python']
     build = [*blender, ROOM / 'build.py', '--', recipe, out]
@@ -188,6 +200,10 @@ def main():
     parser.add_argument('--prompt', action='append', help='Override the detection vocabulary. Repeat for more labels.')
     parser.add_argument('--detail-prompt', action='append',
                         help='Detect extra labels separately. Repeat for more. Also works on cached evidence.')
+    parts = parser.add_mutually_exclusive_group()
+    parts.add_argument('--part-masks', type=Path, help='Reuse saved nested mask evidence for this inventory.')
+    parts.add_argument('--part-depth', type=int, choices=range(5),
+                        help='Recursive SAM passes inside tracked masks. Default 2 on video, 0 on cached evidence.')
     parser.add_argument('--detail-window', type=int,
                         help='Limit frames per extra tracking pass. Independent windows can split an object.')
     parser.add_argument('--silhouettes', action='store_true', help='Ignore model templates even with --catalog')
@@ -196,6 +212,8 @@ def main():
     parser.add_argument('--runtime', type=Path, default=ROOT / 'target/room-runtime')
     parser.add_argument('--samples', type=int, default=16)
     args = parser.parse_args()
+    if args.part_depth is None:
+        args.part_depth = 2 if args.video else 0
     if (args.width is None) != (args.height is None) or (args.width is not None and min(args.width, args.height) <= 0):
         parser.error('Provide both positive crop dimensions or neither')
     if args.samples < 1:

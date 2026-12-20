@@ -30,6 +30,10 @@ fn main() -> Result<(), String> {
             "Expected keyframes, registration, semantic inventory and appearance cameras".into(),
         );
     };
+    let (rest, parts) = match rest {
+        [_, _, proposals] => (&rest[..2], Some(read(proposals)?)),
+        _ => (rest, None),
+    };
     let (output, rules) = match rest {
         [] => (None, room_layout::DEFAULT_CATALOG.to_owned()),
         [out] => (Some(out), room_layout::DEFAULT_CATALOG.to_owned()),
@@ -56,8 +60,14 @@ fn main() -> Result<(), String> {
     let reg = serde_json::from_str(&read(registration)?).map_err(|e| e.to_string())?;
     let observations = SemanticInventoryArtifact::from_json(&read(inventory)?)?;
     let appearance: Vec<_> = serde_json::from_str(&read(cameras)?).map_err(|e| e.to_string())?;
-    let recipe =
-        room_layout::infer_with_catalog(&request, reg, &observations, &catalog, &appearance)?;
+    let recipe = room_layout::infer_with_parts(
+        &request,
+        reg,
+        &observations,
+        &catalog,
+        &appearance,
+        parts.as_deref(),
+    )?;
     if let Some(directory) = output {
         write_crops(Path::new(directory), &recipe, &request)?;
     }
@@ -71,6 +81,30 @@ fn write_crops(
     request: &ReconstructionRequest,
 ) -> Result<(), String> {
     fs::create_dir(directory).map_err(|e| e.to_string())?;
+    let mut exported = std::collections::BTreeSet::new();
+    for row in recipe["diagnostics"]
+        .as_array()
+        .ok_or("Missing diagnostics")?
+    {
+        for entry in row["parts"]["frames"].as_array().into_iter().flatten() {
+            let frame = entry["frame"]
+                .as_u64()
+                .ok_or("Missing segmentation frame")? as usize;
+            if exported.insert(frame) {
+                let image = request
+                    .frames
+                    .get(frame)
+                    .ok_or("Invalid segmentation frame")?;
+                let png = video_to_3d_core::textured_glb::encode_png_rgb(
+                    image.width,
+                    image.height,
+                    &image.rgba,
+                )?;
+                fs::write(directory.join(format!("parts-{frame}.png")), png)
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+    }
     for item in recipe["objects"].as_array().ok_or("Missing placements")? {
         if item["layer"] != "object" {
             continue;

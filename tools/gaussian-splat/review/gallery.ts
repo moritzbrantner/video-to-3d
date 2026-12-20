@@ -16,6 +16,7 @@ const names = [...objects, ...views].map(spec => spec.id);
 if (names.some(name => !/^[a-z0-9-]+$/i.test(name))) {
   throw new Error("Unsafe asset name");
 }
+const hasParts = await Bun.file(join(delivery, "parts.html")).exists();
 const sources = await Bun.file(join(delivery, "source", objects[0]?.id + ".png")).exists();
 const files = [
   ...(sources ? objects.map(o => "source/" + o.id + ".png") : []),
@@ -54,8 +55,6 @@ function check(o: Assembly) {
     : info?.axial ? "<br>Fitted rotational profile"
     : info?.swept ? "<br>Fitted curved tube" + (info.attached ? " · Seated on support" : " · Contact uncertain")
     : extent === "silhouette" ? "<br>Carved from masks" : "";
-  const relief = info?.relief?.length ? "<br>" + info.relief.length + " editable raised details · " +
-    info.relief.filter((part: { parallax_fit?: unknown }) => part.parallax_fit).length + " profiles fit from parallax" : "";
   const outline = info?.outline ? "<br>Before outline refinement " + percent(info.outline.box_check) + " on the same frame" : "";
   const recess = info?.recess?.host ? "<br>Inferred recess · Bottom uncertain"
     : info?.recess?.insert ? "<br>Inferred pocket" : "";
@@ -74,7 +73,7 @@ function check(o: Assembly) {
   const sides = fit?.side_depth !== undefined ? "<br>Side depth estimated from multiple views" : "";
   const contact = info?.seated ? "<br>Inferred surface contact · Previously " + percent(info.seated.previous_check) + " overlap"
     : plane?.floor_contact || info?.backing?.floor_contact ? "<br>Inferred floor contact" : "";
-  return `<div class="check">${link}<span>${o.id} · Frame ${o.held_frame}<br>${Math.round(100 * o.held_iou)}% ${extent} overlap${front}${method}${outline}${relief}${sides}${contact}${glare}${recess}${joined}${span}${finish}${trimmed}</span></div>`;
+  return `<div class="check">${link}<span>${o.id} · Frame ${o.held_frame}<br>${Math.round(100 * o.held_iou)}% ${extent} overlap${front}${method}${outline}${sides}${contact}${glare}${recess}${joined}${span}${finish}${trimmed}</span></div>`;
 }
 const plan = roomPlan(recipe.objects);
 if (plan) await writeFile(join(delivery, "plan.svg"), plan);
@@ -105,6 +104,7 @@ article{margin-top:16px}article h3{text-transform:capitalize;font-size:14px;lett
 @media(prefers-color-scheme:dark){body{background:#161c1c;color:#eee}p{color:#b4bfbb}a{color:#a3d8c4}.button{background:#bbe4d4;color:#172222}}
 </style>
 <main><header><h1>${escape(recipe.scene)} / model library</h1><a class="button" href="review.html">Explore in 3D ↗</a></header>
+${hasParts ? '<p><a class="button" href="parts.html">Inspect nested masks and part models ↗</a></p>' : ''}
 <p>${escape(recipe.source)}<br>${escape(recipe.assumption)}</p>
 ${plan ? `<details open><summary>Inferred floor plan</summary><p>${legend}</p>
 <a href="plan.svg"><img src="plan.svg" style="max-height:410px;object-fit:contain;background:#fff" alt="Floor plan with inferred walls and approximate object bounds"></a></details>` : ""}
