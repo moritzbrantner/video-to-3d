@@ -11,8 +11,32 @@ from pathlib import Path
 
 import numpy as np
 
-from compare_room import room_geometry
-from score_surface import Freiburg3
+
+def shared_frame(before, after):
+    """Undo only a declared change of room coordinates. Never fit a second trajectory."""
+    a, b = before["cameras"], after["cameras"]
+    if a == b:
+        return None
+    if [c["id"] for c in a] != [c["id"] for c in b]:
+        raise ValueError("use identical registered room cameras for both exports")
+    first, second = before["transform"], after["transform"]
+    for frame in (first, second):
+        axes = np.asarray(frame["rotation"])
+        if (not np.isfinite(frame["scale"]) or frame["scale"] <= 0 or axes.shape != (3, 3)
+                or not np.allclose(axes @ axes.T, np.eye(3), atol=1e-8, rtol=0)
+                or np.linalg.det(axes) <= 0):
+            raise ValueError("expected a proper rotation and positive scale")
+    rotation = np.asarray(first["rotation"]) @ np.asarray(second["rotation"]).T
+    transform = np.eye(4)
+    transform[:3, :3] = rotation * (first["scale"] / second["scale"])
+    delta = np.subtract(second["origin"], first["origin"])
+    transform[:3, 3] = np.asarray(first["rotation"]) @ delta * first["scale"]
+    for old, new in zip(a, b):
+        position = transform[:3, :3] @ new["position"] + transform[:3, 3]
+        if (not np.allclose(old["position"], position, atol=1e-8, rtol=0)
+                or not np.allclose(old["forward"], rotation @ new["forward"], atol=1e-8, rtol=0)):
+            raise ValueError("use identical registered room cameras for both exports")
+    return transform
 
 
 def summarize(errors):
@@ -28,16 +52,18 @@ def summarize(errors):
 
 
 def score(before, after, dataset, frames):
+    from compare_room import room_geometry
+    from score_surface import Freiburg3
+
     reference = Freiburg3(dataset, frames)
     recipes = [json.loads((root / "layout.json").read_text()) for root in (before, after)]
     cameras = recipes[0]["cameras"]
-    if cameras != recipes[1]["cameras"]:
-        raise ValueError("use identical registered room cameras for both exports")
+    to_reference = shared_frame(*recipes)
     centers = np.array([c["position"] for c in cameras])
     alignment, rmse = reference.align([c["id"] for c in cameras], centers)
     rotation = alignment.rotation.matrix()
-    scenes = [room_geometry(root / "furnished.glb", {o["id"] for o in recipe["objects"]})
-              for root, recipe in zip((before, after), recipes)]
+    scenes = [room_geometry(root / "furnished.glb", {o["id"] for o in recipe["objects"]}, transform)
+              for root, recipe, transform in zip((before, after), recipes, (None, to_reference))]
     walls = [o["id"] for o in recipes[0]["objects"] if o["kind"] == "wall"]
     owners = []
     errors = []
@@ -46,20 +72,21 @@ def score(before, after, dataset, frames):
         valid = distances > 0
         rays = directions[valid] @ rotation
         origins = np.broadcast_to((eyes[0] - alignment.translation) @ rotation / alignment.scale, rays.shape)
-        labels = np.full(len(rays), "", dtype=scenes[0][1].dtype)
+        labels = []
         pair = []
-        for i, (caster, names) in enumerate(scenes):
+        for caster, names in scenes:
             hits, ids, faces = caster.intersects_location(origins, rays, multiple_hits=False)
             depths = np.full(len(rays), np.nan)
             depths[ids] = (hits - origins[ids]) @ (forward @ rotation) * alignment.scale
             pair.append(depths - distances[valid])
-            if i == 0:
-                labels[ids] = names[faces]
+            row = np.full(len(rays), "", dtype=names.dtype)
+            row[ids] = names[faces]
+            labels.append(row)
         owners.append(labels)
         errors.append(pair)
-    if not errors or not any(map(len, owners)):
+    if not errors or not any(len(pair[0]) for pair in owners):
         raise ValueError("no valid depth samples between registered frames")
-    labels = np.concatenate(owners)
+    labels, current = np.concatenate(owners, axis=1)
     baseline, candidate = np.concatenate(errors, axis=1)
 
     def compare(mask):
@@ -75,6 +102,8 @@ def score(before, after, dataset, frames):
         "all": compare(np.ones(len(labels), dtype=bool)),
         "previously_hit_walls": compare(np.isin(labels, walls)),
         "by_previous_assembly": {key: compare(labels == key) for key in np.unique(labels) if key},
+        "by_same_assembly": {key: compare((labels == key) & (current == key))
+                             for key in np.unique(labels) if key},
     }
 
 

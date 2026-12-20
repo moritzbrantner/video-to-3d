@@ -23,7 +23,7 @@ from score_capture import align
 from score_surface import load_surface
 
 
-def room_geometry(path, names):
+def room_geometry(path, names, to_reference=None):
     scene = trimesh.load_scene(path, process=False, merge_primitives=True, skip_materials=True)
     meshes = []
     owners = []
@@ -41,6 +41,8 @@ def room_geometry(path, names):
     room = trimesh.util.concatenate(meshes)
     # glTF Y-up to the room solver's Z-up coordinates.
     room.vertices = room.vertices[:, [0, 2, 1]] * [1, -1, 1]
+    if to_reference is not None:
+        room.apply_transform(to_reference)
     return RayMeshIntersector(room), np.array(owners)
 
 

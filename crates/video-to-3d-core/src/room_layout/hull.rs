@@ -17,6 +17,7 @@ mod planar;
 mod prism;
 mod span;
 mod sweep;
+pub(super) mod tangents;
 type Mesh = (Vec<[f64; 3]>, Vec<[u32; 3]>);
 pub(super) use atlas::{detach, tile_uv};
 pub(super) use planar::Solid;

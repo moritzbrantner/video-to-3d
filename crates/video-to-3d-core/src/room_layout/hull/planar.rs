@@ -274,22 +274,18 @@ pub(super) struct Candidate {
     pub check: f64,
 }
 
-pub(super) fn fit_solid(
+pub(super) struct Support {
+    pub observed: Vec<[f64; 3]>,
+    pub support: Vec<[f64; 3]>,
+}
+
+pub(super) fn fitting_support(
     views: &[View],
     masks: &[mv::View<'_>],
-    checked: &[(&SemanticObservation, &FrameCamera)],
     points: &[[f64; 3]],
     regions: &[crate::SurfaceEvidenceRegion],
-    baseline: Option<(&mv::HullMesh, f64)>,
-    constraints: &Constraints<'_>,
-) -> Option<Candidate> {
+) -> Option<Support> {
     let held = views.len() / 2;
-    let fitting: Vec<_> = views
-        .iter()
-        .enumerate()
-        .filter(|(i, _)| *i != held)
-        .map(|(_, v)| v)
-        .collect();
     // A projected landmark may be hidden by this object. Require one
     // actual feature observation and repeated fitting-mask agreement.
     let support: Vec<_> = regions
@@ -316,7 +312,7 @@ pub(super) fn fit_solid(
                     region.reference_frame == Some(frame) || region.source_frames.contains(&frame),
                 );
             }
-            (observed > 0 && hits * 3 >= fitting.len() * 2).then_some((p, observed))
+            (observed > 0 && hits * 3 >= (views.len() - 1) * 2).then_some((p, observed))
         })
         .collect();
     if support.len() < 6 {
@@ -330,6 +326,26 @@ pub(super) fn fit_solid(
         .filter(|(_, count)| repeated < 6 || *count >= 2)
         .map(|(p, _)| p)
         .collect();
+    Some(Support { observed, support })
+}
+
+pub(super) fn fit_solid(
+    views: &[View],
+    masks: &[mv::View<'_>],
+    checked: &[(&SemanticObservation, &FrameCamera)],
+    points: &[[f64; 3]],
+    regions: &[crate::SurfaceEvidenceRegion],
+    baseline: Option<(&mv::HullMesh, f64)>,
+    constraints: &Constraints<'_>,
+) -> Option<Candidate> {
+    let held = views.len() / 2;
+    let fitting: Vec<_> = views
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| *i != held)
+        .map(|(_, v)| v)
+        .collect();
+    let Support { observed, support } = fitting_support(views, masks, points, regions)?;
     let mean = V::from_fn(|k, _| median(support.iter().map(|p| p[k]).collect()));
     let span = median(
         fitting

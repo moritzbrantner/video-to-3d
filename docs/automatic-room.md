@@ -313,6 +313,22 @@ Teddy used 249,015 valid rays across 69 views. Cabinet used 286,081 across 70. O
 
 These two recordings were new at baseline and became development examples during the comparison. The four candidate submeshes in each scan did not establish separable depth. They remain available for inspection. The tests do not establish complete room coverage, true dimensions from RGB alone or reliable attachment of small parts. Shared convention source revision for this run was `d3f519264c4de4f086d19a1c704de47fba37c5a4-dirty`.
 
+### Check object orientation against independent views
+
+For a single ungrounded object with a validated planar fit, the solver compares the projected outline of the existing mesh with 64 directional limits of each unclipped fitting mask. It jointly adjusts rotation, position and axis lengths. This preserves polygonal profiles and cannot add new faces or recover concavities. Panels, contact constraints, occluded planes and meshes with more than 256 vertices are excluded. Object labels and catalog dimensions play no role.
+
+Each alternating half of the training views must independently yield rotations within 1.5° of one another. The combined fit must improve training overlap by at least 0.005, preserve reserved overlap and pass landmark validation. The reserved mask can veto the change. The solver refreshes photo projection and runs the existing part checks in the corrected coordinates. The review notes and `layout.json` report an adjustment or an unchanged pose for eligible scans. Where several photographed faces are available, the isolated Blender preview favors the face with a majority of local part normals. That camera choice has no effect on attachment.
+
+To compare fits of any one registered Freiburg 3 recording, keep the same frame receipt and supply the two libraries in order.
+
+```bash
+uv run --script tools/colmap-dense/score_room.py "$before/library" "$after/library" "$sequence" "$run/frames/keyframes.json"
+```
+
+The scorer maps the second mesh into the first room frame using the declared transforms and checks every camera ID, position and forward direction. It fits one trajectory alignment. Changed registrations still require separate runs. Use `by_same_assembly` for rays that hit the same object ID in both exports, provided those IDs still identify the same objects. Read `all` as well to account for missed rays.
+
+On the cabinet development sequence above, the correction was 4.00°. Reserved silhouette overlap increased from 94.30% to 96.80%. On 85,406 common object rays, median absolute error fell from 3.66 to 2.07 cm and p90 from 12.03 to 8.12 cm. Across 286,081 valid rays including the display surface, the count within 10 cm rose from 181,518 to 191,478 while misses rose from 85,021 to 85,472. The four candidate parts still lack validated depth. Doubling the number of segmented views in a separate experiment did not recover them. The teddy, kitchen, office and hotel recipes were unchanged.
+
 ### Check curved surface appearance
 
 When a carved surface lacks a fitted profile or planar material, the exporter tests fitting cameras against the mask and depth buffer at the triangle corners and center. It requires at least one source pixel of projected area and favors nearby, well-aligned views with colors supported by other observations. Neighboring triangles vote for a common camera. Interpolated corrections bring the corners of adjoining patches to a common color. The check frame cannot supply pixels. The projection preserves topology, scale and evidence origin.
