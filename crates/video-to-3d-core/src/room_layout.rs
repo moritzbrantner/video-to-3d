@@ -192,6 +192,7 @@ pub fn infer_with_parts(
         recipe::retain_selected(&mut solution);
         hull::seat_on_surface(&mut solution, top, inventory, &regions);
     }
+    let orientation = hull::tangents::refine(&mut solution, inventory, request, &regions);
     let Solution {
         tracks,
         diagnostics,
@@ -218,6 +219,26 @@ pub fn infer_with_parts(
         surfaces,
     };
     let mut layout = recipe::assemble(tracks, diagnostics, scene)?;
+    use hull::tangents::Outcome;
+    if let Some(Outcome::Adjusted {
+        degrees,
+        previous_fit,
+        previous_check,
+    }) = orientation
+    {
+        let note = layout["assumption"].as_str().unwrap_or_default();
+        layout["assumption"] = json!(format!(
+            "{note} Adjusted orientation by {degrees:.1}° using two independent sets of fitting silhouettes."
+        ));
+        layout["orientation"] =
+            json!({"degrees":degrees,"previous_fit":previous_fit,"previous_check":previous_check});
+    } else if let Some(Outcome::Unchanged) = orientation {
+        let note = layout["assumption"].as_str().unwrap_or_default();
+        layout["assumption"] = json!(format!(
+            "{note} Kept the original orientation. The fitting silhouettes and validation checks did not establish a better pose."
+        ));
+        layout["orientation"] = json!({"status":"unchanged"});
+    }
     if let Some(degrees) = tilt {
         let note = layout["assumption"].as_str().unwrap_or_default();
         layout["assumption"] = json!(format!(
