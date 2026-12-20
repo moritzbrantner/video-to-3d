@@ -83,6 +83,44 @@ def contrast_crop(rgb, mask):
     return np.clip((rgb.astype(float) - low + 10) * gain, 0, 255).astype(np.uint8)
 
 
+def proposals(crop, mask, region, segment, accepted):
+    """Deduplicate against every prior level in the original frame."""
+    local = mask[region]
+    size = local.sum()
+    options = []
+    for score, proposal in segment(crop, local):
+        area = proposal.sum()
+        if area < 24 or area > .82 * size:
+            continue
+        child = proposal & local
+        if child.sum() >= .85 * area:
+            options.append((score, child))
+    for score, child in sorted(options, key=lambda pair: -pair[0]):
+        area = int(child.sum())
+        if any(.70 * count < area < count / .70 and
+               (child & other[region]).sum() > .70 / 1.70 * (area + count)
+               for count, other in accepted):
+            continue
+        full = np.zeros_like(mask)
+        full[region] = child
+        yield score, area, full
+
+
+def supplement(rgb, root, segment, accepted, nodes):
+    """One alternate exposure after native crops. Never renumber or replace a mask."""
+    if not nodes or len(nodes) >= 48:
+        return
+    region = bounds(root)
+    crop = contrast_crop(rgb[region], root[region])
+    if crop is None:
+        return
+    for score, area, full in proposals(crop, root, region, segment, accepted):
+        if len(nodes) >= 48:
+            break
+        accepted.append((area, full))
+        nodes.append(dict(parent=None, confidence=score, counts=rle(full), contrast=True))
+
+
 def subdivide(rgb, root, segment, depth, budget=6):
     """Breadth first. Child coordinates always refer to the unscaled source frame."""
     if depth < 1 or not root.any():
@@ -90,60 +128,31 @@ def subdivide(rgb, root, segment, depth, budget=6):
     queue = [(None, root, 0)]
     accepted = []
     nodes = []
-    # Finish the native crops first. The optional contrast pass must never
-    # consume a child slot, change a parent index or displace an original mask.
-    for step in range(budget + 1):
-        extra = step == budget or not queue
-        if extra:
-            if not budget or not nodes or len(nodes) >= 48:
-                break
-            parent, mask, level = None, root, 0
-        else:
-            parent, mask, level = queue.pop(0)
+    for step in range(budget):
+        if not queue:
+            break
+        parent, mask, level = queue.pop(0)
         region = bounds(mask)
         local = mask[region]
         if min(local.shape) < 24 or local.sum() < 600:
             continue
-        options = []
-        size = local.sum()
-        crop = contrast_crop(rgb[region], local) if extra else rgb[region]
-        if crop is None:
-            break
-        for score, proposal in segment(crop, local):
-            area = proposal.sum()
-            if area < 24 or area > .82 * size:
-                continue
-            child = proposal & local
-            if child.sum() < .85 * area:
-                continue
-            options.append((score, child))
         children = []
         # Leave room to re-encode smaller regions even on very busy crops.
         remaining_levels = min(depth - level - 1, budget - step - 1)
         limit = 48 + 16 * level
-        for score, child in sorted(options, key=lambda pair: -pair[0]):
+        for score, area, full in proposals(rgb[region], mask, region, segment, accepted):
             if len(nodes) >= limit:
                 break
-            area = int(child.sum())
-            if any(.70 * count < area < count / .70 and
-                   (child & other[region]).sum() > .70 / 1.70 * (area + count)
-                   for count, other in accepted):
-                continue
-            full = np.zeros_like(root)
-            full[region] = child
             accepted.append((area, full))
             index = len(nodes)
             nodes.append(dict(parent=parent, confidence=score, counts=rle(full)))
-            if extra:
-                nodes[-1]["contrast"] = True
-            elif level + 1 < depth and area >= 600 and min(full[bounds(full)].shape) >= 24:
+            if level + 1 < depth and area >= 600 and min(full[bounds(full)].shape) >= 24:
                 children.append((index, full, level + 1))
-        if extra:
-            break
         queue.extend(children)
         # Before entering the next level reserve one encoding per deeper level.
         if queue and queue[0][2] > level:
             queue = queue[:budget - step - remaining_levels]
+    supplement(rgb, root, segment, accepted, nodes)
     return nodes
 
 
