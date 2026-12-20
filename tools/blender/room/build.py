@@ -12,7 +12,7 @@ import appliances
 import envelope
 import millwork
 from sampled import sampled
-from check_assets import check_assets
+from check_assets import check_assets, check_glb
 from parts import Workshop
 
 CATALOG = {f.__name__: f for f in [
@@ -80,6 +80,37 @@ def write_models(roots, out):
         bpy.context.view_layer.update()
 
 
+def export_parts(recipe, out, identity):
+    # Candidate volumes overlap their parent. Export separately, keeping both
+    # room scenes and the original assemblies unchanged.
+    directory = out / 'parts'
+    shop = Workshop()
+    for row in recipe.get('diagnostics', []):
+        for index, mesh in enumerate(row.get('parts', {}).get('meshes', [])):
+            directory.mkdir(exist_ok=True)
+            name = f"part-{row['track']}-{index + 1}"
+            if not name.isascii() or not name.replace('-', '').isalnum():
+                raise ValueError('Unsafe part identifier')
+            center = [sum(v)/len(v) for v in zip(*mesh['vertices'])]
+            root = shop.assembly(name, (0, 0, 0), 0, 'Segmented part', mesh['origin'])
+            root['recipe_hash'] = identity
+            root['parent_track'] = row['track']
+            root['room_position'] = center
+            root['held_frame'] = mesh['held_frame']
+            root['held_iou'] = mesh['held_iou']
+            root['depth_status'] = ('flat_patch_also_fits' if (mesh.get('flat') or {}).get('ambiguous')
+                                    else 'unverified')
+            root['mask_observations'] = json.dumps(mesh['observations'])
+            part = sampled(shop, mesh['vertices'], mesh['faces'], mesh['colors'], smooth=True)
+            part.location = [-v for v in center]
+            bpy.context.view_layer.update()
+            path = directory / f'{name}.glb'
+            export(path, [root])
+            check_glb(path, {name}, identity)
+            bpy.data.objects.remove(part, do_unlink=True)
+            bpy.data.objects.remove(root, do_unlink=True)
+
+
 def main():
     args = sys.argv[sys.argv.index('--')+1:]
     data = Path(args[0]).read_bytes()
@@ -91,10 +122,12 @@ def main():
     for view in recipe['views']:
         if not view['id'].isascii() or not view['id'].replace('-', '').isalnum():
             raise ValueError('Unsafe view name')
-    roots = build(recipe, 'sha256:' + hashlib.sha256(data).hexdigest())
+    identity = 'sha256:' + hashlib.sha256(data).hexdigest()
+    roots = build(recipe, identity)
     if args[2] == 'export':
         write_models(roots, out)
         check_assets(Path(args[0]), out)
+        export_parts(recipe, out, identity)
     else:
         import studio
         studio.render(roots, recipe, out, args[2:])

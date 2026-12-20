@@ -57,6 +57,7 @@ fn locate(mut points: Vec<V>, width: f64, height: f64) -> Option<Patch> {
 }
 
 pub(super) struct Projection<'a> {
+    pub eyes: BTreeMap<usize, V>,
     pub evidence: &'a Evidence<'a>,
     pub barriers: &'a [Block],
     pub views: Vec<&'a View>,
@@ -247,6 +248,7 @@ mod tests {
                 request: &request,
             };
             Projection {
+                eyes: BTreeMap::new(),
                 evidence: &evidence,
                 barriers: &[],
                 views: views.iter().collect(),

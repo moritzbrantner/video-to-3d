@@ -5,6 +5,7 @@ type Assembly = {
   position: [number, number, number];
   angle: number;
   illustrative?: boolean;
+  clearance?: { shift: number };
   return_landmarks?: number;
   bounds: number[][];
   params: { width: number; length: number; opening?: number[] };
@@ -31,7 +32,7 @@ export function roomPlan(assemblies: Assembly[]) {
     const half = wall.params.width / 2;
     const [center, span, low] = wall.params.opening ?? [];
     const segments = low === 0 ? [[-half, center - span / 2], [center + span / 2, half]] : [[-half, half]];
-    const color = wall.return_landmarks ? "#bc4c21" : "#1d4646";
+    const color = wall.clearance ? "#32629b" : wall.return_landmarks ? "#bc4c21" : "#1d4646";
     const dash = wall.illustrative ? ` stroke-dasharray="${stroke * 2} ${stroke * 2}"` : "";
     return `<g transform="translate(${x} ${-y}) rotate(${-wall.angle})" stroke="${color}"${dash}>` +
       segments.map(([a, b]) => `<line x1="${a}" x2="${b}"/>`).join("") + "</g>";

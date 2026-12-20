@@ -130,24 +130,12 @@ fn trace(mask: &[bool]) -> Option<Vec<V>> {
     Some(curve)
 }
 
-pub(in crate::room_layout) fn tube(
-    curve: &[V],
-    origin: V,
-    normal: V,
-    u: V,
-    step: f64,
-    flush_ends: bool,
-) -> Option<Mesh> {
+fn tube(curve: &[V], origin: V, normal: V, u: V, step: f64) -> Option<Mesh> {
     let v = normal.cross(&u);
     let mut vertices = vec![];
     let mut faces = vec![];
     for (i, p) in curve.iter().enumerate() {
-        let mut dir = curve[(i + 1).min(curve.len() - 1)] - curve[i.saturating_sub(1)];
-        // An attached curve meets its support at right angles. Preserve
-        // the adjacent ring centers while seating both cap rings flush.
-        if flush_ends && (i == 0 || i + 1 == curve.len()) {
-            dir.x = 0.;
-        }
+        let dir = curve[(i + 1).min(curve.len() - 1)] - curve[i.saturating_sub(1)];
         let tangent = (u * dir.x + v * dir.y).try_normalize(1e-8)?;
         let side = tangent.cross(&normal);
         let center = origin + (u * p.x + v * p.y) * step;
@@ -236,7 +224,7 @@ pub(super) fn fit(
             let Some(curve) = trace(&field) else {
                 continue;
             };
-            let Some((vertices, faces)) = tube(&curve, origin, n, u, step, false) else {
+            let Some((vertices, faces)) = tube(&curve, origin, n, u, step) else {
                 continue;
             };
             let q = training_iou(masks, &vertices, &faces);
@@ -374,7 +362,7 @@ mod tests {
         let curve = trace(&mask).unwrap();
         assert!(curve[0].y > 85. && curve.last().unwrap().y > 85.);
         assert!((curve[0].x - curve.last().unwrap().x).abs() > 58.);
-        let (vertices, faces) = tube(&curve, V::zeros(), V::z(), V::x(), 1., false).unwrap();
+        let (vertices, faces) = tube(&curve, V::zeros(), V::z(), V::x(), 1.).unwrap();
         let mut edges = std::collections::BTreeSet::new();
         for [a, b, c] in faces {
             for pair in [(a, b), (b, c), (c, a)] {
@@ -400,8 +388,7 @@ mod tests {
     #[test]
     fn contact_needs_an_upright_end_a_nearby_surface_and_a_supported_footprint() {
         let line = [V::new(0., 0., 1.), V::new(0., 5., 1.), V::new(0., 10., 1.)];
-        let (mut vertices, _) =
-            tube(&line, V::new(0., 0., 1.), -V::y(), V::x(), 1., false).unwrap();
+        let (mut vertices, _) = tube(&line, V::new(0., 0., 1.), -V::y(), V::x(), 1.).unwrap();
         let support = |x, z| Fit {
             center: V::new(x, 0., z - 1.),
             size: V::new(5., 5., 2.),

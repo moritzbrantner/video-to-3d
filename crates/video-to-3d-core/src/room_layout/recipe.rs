@@ -5,12 +5,12 @@ use catalog::{depth, right, Candidate};
 mod backing;
 mod paint;
 mod recess;
-mod relief;
 mod shell;
 mod uprights;
 mod wall_patch;
 
 pub(super) struct Scene<'a> {
+    pub parts: Option<&'a parts::Evidence>,
     pub aligned_back: Option<&'a str>,
     pub regions: &'a [crate::SurfaceEvidenceRegion],
     pub landmarks: &'a [[f64; 3]],
@@ -168,6 +168,7 @@ pub(super) fn assemble(
     scene: Scene,
 ) -> Result<Value, String> {
     let Scene {
+        parts,
         aligned_back,
         regions,
         landmarks,
@@ -463,15 +464,10 @@ pub(super) fn assemble(
         if let Some(info) = completion.diagnostics.remove(a.track.id) {
             row["backing"] = info;
         }
-        let relief = if cut.is_none() {
-            surfaces
-                .get_mut(a.track.id)
-                .and_then(|surface| relief::infer(a, surface, request, inventory))
-        } else {
-            None
-        };
-        if let Some(parts) = &relief {
-            row["relief"] = json!(parts.evidence);
+        if let Some(proposals) = parts {
+            if let Some(report) = proposals.reconstruct(a, request) {
+                row["parts"] = report;
+            }
         }
         diagnostics.push(row);
         let (lo, hi) = a.bounds();
@@ -500,10 +496,6 @@ pub(super) fn assemble(
             if let Some(s) = uprights {
                 params["uprights"] = json!(s.meshes);
                 bounds.extend(s.bounds);
-            }
-            if let Some(parts) = relief {
-                params["relief"] = json!(parts.meshes);
-                bounds.extend(parts.bounds);
             }
             if let Some(body) = backing {
                 bounds.push(body.extent);
@@ -557,15 +549,16 @@ pub(super) fn assemble(
             "angle":a.angle,"layer":"object","params":params,"bounds":bounds,
             "fit_iou":fit_iou,"held_iou":overlap,"held_frame":a.track.held.frame,"held_bounds":a.track.held.bounds}));
     }
-    if diagnostics.iter().any(|d| d["relief"].is_array()) {
-        assumption.push_str(" Repeated image features support the raised details. Their shape, depth, finish and colors behind them are inferred.");
-    }
     // Express all original Brush records in the room frame without transforming
     // the PLY buffers. The registration's first baseline has length one.
     let rotation = axes * basis.rotation;
     let origin = basis.origin + rotation.transpose() * offset * scale * basis.baseline;
     let transform = json!({"origin":origin.as_slice(),"rotation":[[rotation[(0,0)],rotation[(0,1)],rotation[(0,2)]],
         [rotation[(1,0)],rotation[(1,1)],rotation[(1,2)]],[rotation[(2,0)],rotation[(2,1)],rotation[(2,2)]]],"scale":1./(scale*basis.baseline)});
+    let eyes = cameras
+        .iter()
+        .map(|c| (c.frame_index, axes * c.camera_center() / scale - offset))
+        .collect();
     let cameras: Vec<_> = cameras
         .iter()
         .map(|c| {
@@ -590,11 +583,12 @@ pub(super) fn assemble(
             scale,
             floor,
         }),
-        grounded.then_some(wall_patch::Projection {
+        wall_patch::Projection {
+            eyes,
             evidence: &evidence,
             barriers: &completion.barriers,
             views,
-        }),
+        },
     )?;
     if objects.iter().any(|o| o["aligned_tops"] == true) {
         assumption.push_str(" Ceiling height inferred from matching tops of suspended objects.");
@@ -615,6 +609,10 @@ pub(super) fn assemble(
             " Illustrative wall positions without measured support include {}.",
             illustrative.join(", ")
         ));
+    }
+    for wall in objects.iter().filter(|o| o["clearance"].is_object()) {
+        let c = &wall["clearance"];
+        assumption.push_str(&format!(" Moved {} outward to clear sightlines to {} of {} reserved landmarks. The wall itself remains unmeasured.", wall["id"].as_str().unwrap_or_default(),c["cleared"],c["checked"]));
     }
     let turns = objects
         .iter()

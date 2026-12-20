@@ -16,8 +16,6 @@ def check_scene(recipe, bare):
                 if (s.get('params') or {}).get('backing')}
     uprights = {s['id']: s['params']['uprights'] for s in recipe['objects']
                 if (s.get('params') or {}).get('uprights')}
-    relief = {s['id']: s['params']['relief'] for s in recipe['objects']
-              if (s.get('params') or {}).get('relief')}
     patches = {s['id']: s['params']['patch'] for s in recipe['objects']
                if (s.get('params') or {}).get('patch')}
     for key in shell | objects:
@@ -51,40 +49,8 @@ def check_scene(recipe, bare):
         for post, source in zip(posts, uprights.get(key, []), strict=True):
             if post.get('geometry_origin') != source['origin'] or len(post.data.polygons) != len(source['faces']):
                 raise ValueError(f'Changed upright geometry or provenance under {key}')
-        details = sorted((m for m in obj.children if m.get('component') == 'relief'),
-                         key=lambda m: m['detail_index'])
-        if len(details) != len(relief.get(key, [])):
-            raise ValueError(f'Unexpected relief count under {key}')
-        for index, (detail, part) in enumerate(zip(details, relief.get(key, []), strict=True)):
-            if (detail.get('detail_index') != index or not detail.get('depth_inferred')
-                    or detail.get('geometry_origin') != part['origin']
-                    or detail.get('held_frame') != part['held_frame']
-                    or abs(detail.get('held_support', -1) - part['held_support']) > 1e-6
-                    or len(set(part['fit_frames'])) < 3 or part['held_support'] < .72
-                    or list(detail.get('fit_frames', [])) != part['fit_frames']
-                    or part['held_frame'] in part['fit_frames']
-                    or len(detail.data.polygons) != len(part['faces'])):
-                raise ValueError(f'Changed detail or evidence under {key}')
-            fit = part.get('parallax_fit')
-            if (detail.get('profile_method') != ('parallax' if fit else 'proportions')
-                    or detail.get('profile') != part['profile']
-                    or abs(detail.get('centerline_rise', -1) - part['rise']) > 1e-6
-                    or abs(detail.get('section_radius', -1) - part['radius']) > 1e-6
-                    or abs(detail.get('contact_span', -1) - part['contact_span']) > 1e-6):
-                raise ValueError(f'Changed detail profile under {key}')
-            if fit and (list(detail.get('profile_frames', [])) != fit['frames']
-                        or part['held_frame'] in fit['frames']
-                        or detail.get('held_contrast_gain', 0) <= 0):
-                raise ValueError(f'Invalid parallax evidence under {key}')
-            before = {m: m.matrix_world.copy() for m in obj.children}
-            detail.location.x += .05
-            bpy.context.view_layer.update()
-            if any((m.matrix_world != matrix) != (m == detail) for m, matrix in before.items()):
-                raise ValueError(f'Detail is not independently editable under {key}')
-            detail.location.x -= .05
-            bpy.context.view_layer.update()
         if key in textured:
-            surfaces = [m for m in obj.children if m.get('component') not in ('backing', 'upright', 'relief')]
+            surfaces = [m for m in obj.children if m.get('component') not in ('backing', 'upright')]
             if not surfaces:
                 raise ValueError(f'Missing fitted surface under {key}')
         for child in (surfaces + parts if key in textured else panels):

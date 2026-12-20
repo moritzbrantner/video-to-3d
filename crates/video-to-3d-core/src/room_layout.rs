@@ -15,6 +15,7 @@ mod axes;
 mod ground;
 mod hull;
 mod level;
+mod parts;
 mod profile;
 mod relations;
 pub use profile::{Catalog, DEFAULT_CATALOG};
@@ -119,6 +120,17 @@ pub fn infer_with_catalog(
     catalog: &Catalog,
     appearance: &[AppearanceCamera],
 ) -> Result<Value, String> {
+    infer_with_parts(request, registration, inventory, catalog, appearance, None)
+}
+
+pub fn infer_with_parts(
+    request: &ReconstructionRequest,
+    registration: RegisteredSparseInput,
+    inventory: &SemanticInventoryArtifact,
+    catalog: &Catalog,
+    appearance: &[AppearanceCamera],
+    proposals: Option<&str>,
+) -> Result<Value, String> {
     inventory.validate()?;
     if let Some(reason) = &inventory.unavailable_reason {
         return Err(reason.clone());
@@ -188,7 +200,11 @@ pub fn infer_with_catalog(
         grounded,
         axes,
     } = solution;
+    let parts = proposals
+        .map(|source| parts::Evidence::read(source, inventory))
+        .transpose()?;
     let scene = recipe::Scene {
+        parts: parts.as_ref(),
         aligned_back: aligned.as_ref().map(|(_, back, _)| back.as_str()),
         regions: &regions,
         landmarks: landmarks.as_deref().unwrap_or_default(),

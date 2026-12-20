@@ -1,7 +1,7 @@
 /** Build a self-contained offline review from the same recipe, GLB and splat layers. */
 import { createHash } from "node:crypto";
 import { readFile, writeFile } from "node:fs/promises";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 
 const [prefix, recipePath, layerDir, meshPath, output] = process.argv.slice(2);
 if (process.argv.length !== 7) {
@@ -29,40 +29,71 @@ for (const [id, count] of Object.entries(layers.counts)) {
 }
 // The GLB already carries every mesh and material. Avoid embedding sampled
 // surfaces a second time in the offline viewer's JSON.
-const objects = recipe.objects.map(({ id, label, layer, metric, held_iou, held_frame, illustrative, inferred_from_panel }: {
-  illustrative?: boolean; inferred_from_panel?: string;
+const objects = recipe.objects.map(({ id, label, layer, metric, held_iou, held_frame, illustrative, clearance, inferred_from_panel }: {
+  illustrative?: boolean; clearance?: { cleared: number; checked: number }; inferred_from_panel?: string;
   id: string; label: string; layer: string; metric?: string; held_iou?: number; held_frame?: number;
-}) => ({ id, label, layer, metric, held_iou, held_frame, illustrative, inferred_from_panel }));
-const data = { recipe: { ...recipe, objects }, layers, blobs, glb: (await readFile(meshPath)).toString("base64") };
-const bundle = await Bun.build({
-  entrypoints: [join(import.meta.dir, "review.ts")],
-  target: "browser",
-  format: "iife",
-  minify: true,
-  plugins: [{
-    name: "local-viewer-runtime",
-    setup(builder) {
-      builder.onResolve({ filter: /^(three|@sparkjsdev\/spark)(\/|$)/ }, ({ path }) => {
-        if (path === "three") {
-          return { path: join(runtime, "three/build/three.module.js") };
-        }
-        if (path === "@sparkjsdev/spark") {
-          return { path: join(runtime, path, "dist/spark.module.js") };
-        }
-        return { path: join(runtime, path.replace("three/addons/", "three/examples/jsm/")) };
-      });
-    },
-  }],
-});
-if (!bundle.success) {
-  throw new AggregateError(bundle.logs);
+}) => ({ id, label, layer, metric, held_iou, held_frame, illustrative, clearance, inferred_from_panel }));
+const directory = dirname(output);
+const groups = [];
+for (const row of recipe.diagnostics ?? []) {
+  if (!row.parts) continue;
+  const { frames, meshes, ...summary } = row.parts;
+  row.parts = { ...summary, candidates: meshes.length };
+  if (!frames.length) continue;
+  if (!/^[a-z0-9-]+$/i.test(row.track)) throw new Error("Unsafe track name");
+  const parts = [];
+  for (const [index, mesh] of meshes.entries()) {
+    const file = "parts/part-" + row.track + "-" + (index + 1) + ".glb";
+    const bytes = await readFile(join(directory, file));
+    parts.push({ file, blob: bytes.toString("base64"), observations: mesh.observations,
+      frame: mesh.held_frame, overlap: mesh.held_iou, flat: mesh.flat });
+  }
+  groups.push({ id: row.track, label: row.label, frames, parts, ...summary });
 }
-const template = await readFile(join(import.meta.dir, "review.html"), "utf8");
-const licenses = await Promise.all(["three", "@sparkjsdev/spark"].map(
-  name => readFile(join(runtime, name, "LICENSE"), "utf8"),
-));
-const script = (await bundle.outputs[0].text()).replaceAll(/<\/script/gi, "<\\/script");
-const payload = JSON.stringify(data).replaceAll("<", "\\u003c");
-const page = template + '\n<script type="application/json" id="payload">' + payload +
-  '</script>\n<script>' + script + '</script>\n<!--\n' + licenses.join("\n") + '\n-->';
-await writeFile(output, page, { flag: "wx" });
+if (groups.length) {
+  groups.sort((a, b) => b.parts.length - a.parts.length || b.nested - a.nested);
+  const images: Record<number, string> = {};
+  for (const group of groups) {
+    for (const { frame } of group.frames) {
+      if (!Number.isSafeInteger(frame)) throw new Error("Invalid source frame");
+      images[frame] ??= (await readFile(join(directory, "source", "parts-" + frame + ".png"))).toString("base64");
+    }
+  }
+  await pack("parts", join(directory, "parts.html"), { groups, images });
+}
+await pack("review", output, { recipe: { ...recipe, objects }, layers, blobs, glb: (await readFile(meshPath)).toString("base64") });
+
+async function pack(name: string, file: string, data: unknown) {
+  const bundle = await Bun.build({
+    entrypoints: [join(import.meta.dir, name + ".ts")],
+    target: "browser",
+    format: "iife",
+    minify: true,
+    plugins: [{
+      name: "local-viewer-runtime",
+      setup(builder) {
+        builder.onResolve({ filter: /^(three|@sparkjsdev\/spark)(\/|$)/ }, ({ path }) => {
+          if (path === "three") {
+            return { path: join(runtime, "three/build/three.module.js") };
+          }
+          if (path === "@sparkjsdev/spark") {
+            return { path: join(runtime, path, "dist/spark.module.js") };
+          }
+          return { path: join(runtime, path.replace("three/addons/", "three/examples/jsm/")) };
+        });
+      },
+    }],
+  });
+  if (!bundle.success) {
+    throw new AggregateError(bundle.logs);
+  }
+  const template = await readFile(join(import.meta.dir, name + ".html"), "utf8");
+  const licenses = await Promise.all(["three", "@sparkjsdev/spark"].map(
+    name => readFile(join(runtime, name, "LICENSE"), "utf8"),
+  ));
+  const script = (await bundle.outputs[0].text()).replaceAll(/<\/script/gi, "<\\/script");
+  const payload = JSON.stringify(data).replaceAll("<", "\\u003c");
+  const page = template + '\n<script type="application/json" id="payload">' + payload +
+    '</script>\n<script>' + script + '</script>\n<!--\n' + licenses.join("\n") + '\n-->';
+  await writeFile(file, page, { flag: "wx" });
+}
