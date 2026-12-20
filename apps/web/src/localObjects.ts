@@ -102,6 +102,7 @@ export async function reconstructStudioFrames(
   let calibration: string;
   let incrementalViews: number | undefined;
   let removedViews = 0;
+  let contrastStatus = "";
   try {
     const response = await post("/local/register-cameras", sampledFramesForm(frames));
     registration = response.headers.get("X-Video-To-3D-Registration");
@@ -111,6 +112,18 @@ export async function reconstructStudioFrames(
     if (!result.sparse_camera_provider) { throw new Error("Missing validated sparse camera provenance"); }
     if (evidence && typeof evidence === "object" && "registration_diagnostics" in evidence) {
       const diagnostics = evidence.registration_diagnostics;
+      if (diagnostics && typeof diagnostics === "object" && "contrast_retry" in diagnostics) {
+        const retry = diagnostics.contrast_retry;
+        if (retry === "accepted" && "initial_registered_frames" in diagnostics) {
+          const initial = diagnostics.initial_registered_frames;
+          if (typeof initial === "number" && Number.isSafeInteger(initial) &&
+              initial >= 0 && initial < result.accepted_camera_evidence.length) {
+            contrastStatus = ` Low-contrast matching recovered ${result.accepted_camera_evidence.length - initial} additional views.`;
+          }
+        } else if (retry === "failed" || retry === "declined") {
+          contrastStatus = " Low-contrast matching could not extend the original registration.";
+        }
+      }
       if (diagnostics && typeof diagnostics === "object" && "removed_unsupported_frames" in diagnostics) {
         const removed = diagnostics.removed_unsupported_frames;
         if (typeof removed === "number" && Number.isSafeInteger(removed) && removed > 0) {
@@ -136,6 +149,7 @@ export async function reconstructStudioFrames(
   let status = incrementalViews === undefined
     ? `Local COLMAP registered ${acceptedViews} of ${frames.length} cameras.`
     : `Global COLMAP registration increased coverage from ${incrementalViews} to ${acceptedViews} of ${frames.length} cameras.`;
+  status += contrastStatus;
   if (removedViews) {
     status += ` Excluded ${removedViews} cameras with too few unambiguous landmarks.`;
   }

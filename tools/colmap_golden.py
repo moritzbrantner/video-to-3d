@@ -15,9 +15,13 @@ from pathlib import Path
 import pycolmap
 
 
-def matching_workload(database):
+def feature_counts(database):
     with closing(pycolmap.Database.open(database)) as db:
-        counts = [db.num_keypoints_for_image(image.image_id) for image in db.read_all_images()]
+        return [db.num_keypoints_for_image(image.image_id) for image in db.read_all_images()]
+
+
+def matching_workload(database):
+    counts = feature_counts(database)
     # Every exhaustive image pair compares each descriptor in one image with every
     # descriptor in the other. Subtract self-pairs and count each pair once.
     comparisons = (sum(counts) ** 2 - sum(count ** 2 for count in counts)) // 2
@@ -46,7 +50,7 @@ def refine_revisits(database, work, temporal_models, propose_revisits, match_opt
 
 def solve(
     images, work, camera_params, *, refine_focal=False, feature_threads=1, match_threads=1,
-    exhaustive_comparison_budget=None, propose_revisits=None, recover_partial=None, diagnostics=None,
+    exhaustive_comparison_budget=None, propose_revisits=None, recover_partial=None, diagnostics=None, low_contrast=False,
 ):
     """Run a single-camera CPU solve on local decoded frames."""
     database = work / "database.db"
@@ -60,6 +64,9 @@ def solve(
     extraction = pycolmap.FeatureExtractionOptions()
     extraction.num_threads = feature_threads
     extraction.use_gpu = False
+    if low_contrast:
+        extraction.sift.peak_threshold /= 3
+        extraction.sift.max_num_features = 2000
     pycolmap.extract_features(
         str(database),
         str(images),
@@ -73,6 +80,8 @@ def solve(
     matching = pycolmap.FeatureMatchingOptions()
     matching.num_threads = match_threads
     matching.sift.cpu_brute_force_matcher = True
+    if low_contrast:
+        matching.guided_matching = True
     verification = pycolmap.TwoViewGeometryOptions()
     verification.ransac.random_seed = 0
     match_options = dict(

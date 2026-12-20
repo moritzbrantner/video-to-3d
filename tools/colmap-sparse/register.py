@@ -12,9 +12,10 @@ from PIL import Image
 import pycolmap
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from colmap_golden import solve
+from colmap_golden import feature_counts, solve
 from revisits import revisit_pairs
 from global_recovery import recover_globally, supported_component
+from contrast_recovery import select_registration
 
 
 def register(manifest, work):
@@ -40,23 +41,29 @@ def register(manifest, work):
 
     initial_focal = max(width, height) * 0.86
     cpu_count = os.cpu_count() or 1
-    diagnostics = {}
-    maps = solve(
-        images, work, f"{initial_focal},{width / 2},{height / 2}", refine_focal=True,
-        feature_threads=min(cpu_count, 4), match_threads=min(cpu_count, 6),
-        # Bound the first pass on long, detailed recordings. The mapper still
-        # tries all pairs when temporal overlaps cannot connect the whole clip.
-        exhaustive_comparison_budget=4_000_000_000, propose_revisits=revisit_pairs,
-        recover_partial=recover_globally, diagnostics=diagnostics,
+
+    def attempt(directory, *, low_contrast):
+        diagnostics = {}
+        maps = solve(
+            images, directory, f"{initial_focal},{width / 2},{height / 2}", refine_focal=True,
+            feature_threads=min(cpu_count, 4), match_threads=min(cpu_count, 6),
+            exhaustive_comparison_budget=4_000_000_000, propose_revisits=revisit_pairs,
+            recover_partial=recover_globally, diagnostics=diagnostics, low_contrast=low_contrast,
+        )
+        try:
+            component = supported_component(maps, global_mapper=diagnostics.get("mapper") == "global")
+        except ValueError:
+            component = None
+        return component, diagnostics, len(maps)
+
+    directory, (component, diagnostics, model_count) = select_registration(
+        work, len(frames), attempt, feature_counts,
     )
-    if not maps:
-        raise ValueError("COLMAP did not register three overlapping views")
-    model_id, model, removed, registered, seed = supported_component(
-        maps, global_mapper=diagnostics.get("mapper") == "global"
-    )
+    model_id, model, removed, registered, seed = component
+    model_path = directory / "sparse" / str(model_id)
     if removed:
         # PatchMatch must use exactly the same camera set as the Rust evidence handoff.
-        model.write(work / "sparse" / str(model_id))
+        model.write(model_path)
         diagnostics["removed_unsupported_frames"] = removed
     camera = model.cameras[registered[0].camera_id]
     first, second, unambiguous_ids = seed
@@ -77,9 +84,9 @@ def register(manifest, work):
         point = model.points3D[point_id]
         observations = [dict(frame_index=frames_by_image[e.image_id],xy=model.images[e.image_id].points2D[e.point2D_idx].xy.tolist()) for e in point.track.elements]
         landmarks.append(dict(xyz=(basis @ (point.xyz-origin)/scale).tolist(), rgb=point.color.tolist(), observations=observations))
-    (work / "selected-model.txt").write_text(f"sparse/{model_id}\n", encoding="utf-8")
+    (work / "selected-model.txt").write_text(f"{model_path.relative_to(work).as_posix()}\n", encoding="utf-8")
     print(
-        f"COLMAP registered {len(cameras)}/{len(frames)} frames in the best supported of {len(maps)} "
+        f"COLMAP registered {len(cameras)}/{len(frames)} frames in the best supported of {model_count} "
         f"model(s), with {len(landmarks)} unambiguous tracks and "
         f"{model.compute_mean_reprojection_error():.2f}px mean model reprojection error.",
         file=sys.stderr,

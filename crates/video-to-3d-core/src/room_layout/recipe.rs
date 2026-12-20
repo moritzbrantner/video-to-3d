@@ -209,7 +209,13 @@ pub(super) fn assemble(
         (format!("Inferred catalog proposals. Scale assumes a nominal {} mm {}. Hidden faces, finishes and room limits are inferred.", (anchor.model.x*1000.).round(),anchor.label),support_height(&tracks,scale))
     } else {
         let (_, floor) = relative_frame.ok_or("No visible surface to anchor the room")?;
-        (format!("Relative units. The longest dimension of {} is one unit. Room boundaries are inferred.",anchor.id),floor)
+        (
+            format!(
+                "Relative units. The longest dimension of {} is one unit.",
+                anchor.id
+            ),
+            floor,
+        )
     };
     if !surfaces.is_empty() {
         assumption.push_str(" Mask-derived shapes use fitted planes, rotational profiles or carved volumes. Hidden depth and unseen colors are inferred.");
@@ -366,6 +372,12 @@ pub(super) fn assemble(
     for t in &extra_tracks {
         accepted.push(hull_candidate(t, scale, surfaces[t.id].check));
     }
+    let object_study = shell::object_study(accepted.iter().map(|a| a.track.spec.fit), grounded);
+    if object_study {
+        assumption.push_str(" One object was reconstructed without measured room boundaries. The neutral display surface is inferred.");
+    } else if relative && !tabletop {
+        assumption.push_str(" Room boundaries are inferred.");
+    }
     let mut extents = vec![];
     let mut backs = vec![];
     let mut profiles = vec![];
@@ -431,6 +443,18 @@ pub(super) fn assemble(
             .is_some_and(|atlas| atlas["inferred_finish"] == true)
         {
             row["inferred_finish"] = json!(true);
+        }
+        if let Some(projection) = surfaces
+            .get(a.track.id)
+            .and_then(|s| s.atlas.as_ref())
+            .and_then(|a| a.get("projected"))
+        {
+            row["projected"] = projection.clone();
+        } else if surfaces
+            .get(a.track.id)
+            .is_some_and(|s| s.profile.is_none() && s.plane.is_none() && s.atlas.is_none())
+        {
+            row["vertex_colors"] = json!(true);
         }
         if let Some(corrections) = surfaces
             .get(a.track.id)
@@ -511,7 +535,12 @@ pub(super) fn assemble(
                 cut.apply(&mut surface, a.dims);
                 bounds[0][2] += cut.bottom();
             }
-            params = json!({"vertices":surface.vertices,"faces":surface.faces,"colors":surface.colors,"smooth":surface.atlas.is_none() && !matches!(surface.profile, Some(hull::Profile::Supported{..}))});
+            let smooth = surface
+                .atlas
+                .as_ref()
+                .is_none_or(|a| a.get("projected").is_some())
+                && !matches!(surface.profile, Some(hull::Profile::Supported { .. }));
+            params = json!({"vertices":surface.vertices,"faces":surface.faces,"colors":surface.colors,"smooth":smooth});
             if let Some(atlas) = surface.atlas {
                 params["atlas"] = atlas;
             }
@@ -668,7 +697,7 @@ pub(super) fn assemble(
         assumption.push_str(" No exposed wall texture passed the coverage and color checks.");
     }
     Ok(
-        json!({"version":1,"scene":if tabletop {"Tabletop study"}else{"Automatic room"},"source":format!("{} registered cameras · {} semantic tracks",cameras.len(),inventory.tracks.len()),
+        json!({"version":1,"scene":if object_study {"Object study"}else if tabletop {"Tabletop study"}else{"Automatic room"},"source":format!("{} registered cameras · {} semantic tracks",cameras.len(),inventory.tracks.len()),
         "assumption":assumption,"reference":reference,"objects":objects,"transform":transform,"cameras":cameras,
         "diagnostics":diagnostics,"lights":lights,"views":views,"provenance":"Automatic reconstruction • inferred"}),
     )

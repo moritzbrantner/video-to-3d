@@ -12,6 +12,7 @@ mod oblique;
 mod occlusion;
 mod panel;
 pub(super) use panel::recover_panels;
+mod photo;
 mod planar;
 mod prism;
 mod span;
@@ -226,6 +227,9 @@ pub(super) fn carve(
             mv::View::new(cam, observations[&cam.frame_index]).ok_or("Missing registered mask")
         })
         .collect::<Result<_, _>>()?;
+    if mv::unbounded_surround(&masks) {
+        return Err("The mask surrounds an opening and runs off at least three image edges in every fitting view. No bounded object was observed.".into());
+    }
     let mut result = mv::HullOutcome {
         views: views.iter().map(|v| v.frame).collect(),
         ..Default::default()
@@ -444,7 +448,10 @@ pub(super) fn carve(
         &cameras,
         mv::ColorGaps::Interpolate,
     )?;
-    let colors = colored.into_iter().map(|p| [p.r, p.g, p.b]).collect();
+    let colors: Vec<_> = colored.into_iter().map(|p| [p.r, p.g, p.b]).collect();
+    if plane.is_none() && profile.is_none() {
+        atlas = photo::paint(&mesh, &colors, &cameras, &masks, request);
+    }
     let mut vertices = mesh.vertices;
     let faces = mesh.triangles;
     let mut lo = V::repeat(f64::INFINITY);

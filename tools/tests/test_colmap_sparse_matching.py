@@ -8,7 +8,7 @@ from unittest.mock import MagicMock, patch
 
 
 class VideoMatchingTests(unittest.TestCase):
-    def solve(self, *, budget=None, temporal=3, exhaustive=4, revisits=None, recover=None):
+    def solve(self, *, budget=None, temporal=3, exhaustive=4, revisits=None, recover=None, low_contrast=False):
         api = MagicMock()
         source = Path(__file__).resolve().parents[1] / "colmap_golden.py"
         spec = importlib.util.spec_from_file_location("colmap_golden_test", source)
@@ -25,6 +25,7 @@ class VideoMatchingTests(unittest.TestCase):
             (Path(directory) / "witness").write_text(str(count))
             return {0: model}
 
+        api.FeatureExtractionOptions.return_value.sift.peak_threshold = 0.006
         api.incremental_mapping.side_effect = mapped
         api.Database.open.return_value.num_images.return_value = 4
         self.diagnostics = {}
@@ -32,7 +33,7 @@ class VideoMatchingTests(unittest.TestCase):
             work = Path(directory)
             result = solver.solve(
                 work, work, "", exhaustive_comparison_budget=budget, propose_revisits=revisits,
-                recover_partial=recover, diagnostics=self.diagnostics,
+                recover_partial=recover, diagnostics=self.diagnostics, low_contrast=low_contrast,
             )
             count = result[0].num_reg_images()
             self.assertEqual((work / "sparse/witness").read_text(), str(count))
@@ -53,6 +54,16 @@ class VideoMatchingTests(unittest.TestCase):
             self.assertEqual(self.diagnostics, {
                 "pairing": "exhaustive", "mapper": mapper, "incremental_registered_frames": 3,
             })
+
+    def test_only_contrast_pass_uses_weaker_peaks_and_guided_matches(self):
+        for retry in (False, True):
+            _, api, _ = self.solve(low_contrast=retry)
+            extraction = api.extract_features.call_args.kwargs["extraction_options"]
+            matching = api.match_exhaustive.call_args.kwargs["matching_options"]
+            self.assertAlmostEqual(extraction.sift.peak_threshold, 0.002 if retry else 0.006)
+            self.assertEqual(matching.guided_matching is True, retry)
+            if retry:
+                self.assertEqual(extraction.sift.max_num_features, 2000)
 
     def test_reference_defaults_keep_exhaustive_matching(self):
         count, api, workload = self.solve()

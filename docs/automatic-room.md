@@ -282,3 +282,49 @@ heavy --gpu uv run --no-sync --directory tools/semantic-sidecar python -m semant
 ```
 
 All 28 initial matches survived. Two additional pairs came from deeper crops on both sides, with 91.7% and 68.8% overlap on the aligned pixels. The first pair covers a seat detail. The second covers only 27 left pixels. These observations test repeatability, without identifying mechanical components or establishing their depth. This example informed the crop budget.
+
+### Object scans and weak camera coverage
+
+For a single mask-derived volume without a grounded room, the export leaves the viewing directions open. The empty scene retains only an inferred display surface. This avoids hiding observed faces behind invented walls. A mask that occupies most of every fitting image, spans three image edges and encloses a substantial gap can be the background around an object. The hull fitter declines that track and reports the reason. Very close views of real perforated surfaces can be ambiguous. Include a view showing the outer contour.
+
+When fewer than half the frames register and the median frame has fewer than 512 keypoints, local COLMAP makes one more CPU pass with a third of the default SIFT peak threshold, a 2,000 feature target and guided matching. The second model must pass the same support checks, add cameras while keeping all previously supported frames, retain at least as many unambiguous tracks and average at most 1.5 pixels of reprojection error. The receipt records the retry outcome and original support. Use the path in `selected-model.txt` for subsequent processing. The reference fixture solver keeps its original settings.
+
+#### Two additional RGB-D checks
+
+Use [TUM RGB-D](https://webshare.cvg.cit.tum.de/g/rgbd/dataset/) Freiburg 3 teddy and cabinet. Encode the first 720 ordered RGB images as VP9 at 30 fps. Use the same command for both clips and change only the paths. The original sensor trajectory and depth maps are for scoring only.
+
+```bash
+ffmpeg -framerate 30 -pattern_type glob -i "$sequence/rgb/*.png" -frames:v 720 -c:v libvpx-vp9 -crf 12 -b:v 0 -threads 5 -row-mt 1 -deadline realtime -cpu-used 5 -g 12 -pix_fmt yuv420p "$clip"
+bun run room "$run" --video "$clip" --frames 72 --fps 3 --part-depth 2 \
+  --prompt 'teddy bear' --prompt cabinet --prompt chair --prompt desk --prompt table
+uv run --script tools/colmap-dense/score_room.py "$run/library" "$run/library" "$sequence" "$run/frames/keyframes.json"
+```
+
+The two inputs to the scorer must share cameras. Score each run against itself and read the `before` column when registration changes. The same interleaved evaluation times and valid sensor rays are used across runs. Scale and trajectory alignment are fitted separately. Count all valid rays in the last column, including misses. The display surface contributes there. Object hits use just the first intersection with the exported object. The set of hit rays changes with visibility.
+
+| Sequence and version | Cameras of 72 | Object hits | Median / p90 object error | All rays within 10 cm |
+| --- | ---: | ---: | ---: | ---: |
+| Teddy at 92fe734 | 72 | 24,188 | 0.87 / 2.7 cm | 10.77% |
+| Teddy with open display | 72 | 60,591 | 1.14 / 4.7 cm | 27.38% |
+| Cabinet at 92fe734 | 22 | 29,225 | 3.89 / 10.9 cm | 10.03% |
+| Cabinet with retry and open display | 40 | 90,450 | 3.84 / 14.4 cm | 63.45% |
+
+Teddy used 249,015 valid rays across 69 views. Cabinet used 286,081 across 70. Of the 181,518 successful cabinet rays, 74,646 hit the object and 106,872 hit the inferred support. With the original registration and only the background rejection and open display, 61.51% were within 10 cm. The original background track alone had a median error of 90.43 cm. The final cabinet run also fixed an empty first video frame by sampling the same decoded frame for pixels and timestamp. Initial registration on that run yielded 23 cameras. After retry it used 40, with 1,665 tracks and 1.23 cm aligned camera-center RMSE. Exact registration counts vary between runs.
+
+These two recordings were new at baseline and became development examples during the comparison. The four candidate submeshes in each scan did not establish separable depth. They remain available for inspection. The tests do not establish complete room coverage, true dimensions from RGB alone or reliable attachment of small parts. Shared convention source revision for this run was `d3f519264c4de4f086d19a1c704de47fba37c5a4-dirty`.
+
+### Check curved surface appearance
+
+When a carved surface lacks a fitted profile or planar material, the exporter tests fitting cameras against the mask and depth buffer at the triangle corners and center. It requires at least one source pixel of projected area and favors nearby, well-aligned views with colors supported by other observations. Neighboring triangles vote for a common camera. Interpolated corrections bring the corners of adjoining patches to a common color. The check frame cannot supply pixels. The projection preserves topology, scale and evidence origin.
+
+The full padded atlas must fit within 2,048 pixels per side. It is only worth baking when the majority of triangles have usable source detail. Otherwise the object retains its vertex colors. The offline review reports the choice and projected face count. Photo projection costs extra space and UV seams can still be visible. It cannot recover unseen details.
+
+For an automatic video run with a projected object, compare the baked recipe with its original vertex colors on the same triangles. Pass the object ID shown in the review.
+
+```bash
+uv run --script tools/colmap-dense/score_texture.py "$run" track-0
+```
+
+The scorer casts rays at every second row and column in registered frames outside the object's fitting set. It uses the object mask when available and otherwise compares all hits on the isolated object. It compares unlit sRGB values, without Blender lighting or occlusion by other objects. Pose estimation can use these images. This checks appearance only.
+
+On the teddy replay, 14,420 of 19,000 triangles used photos from 17 cameras. Mean absolute channel error fell from 18.96 to 17.04 out of 255 across 791,941 samples, improving 47 of 55 views. The vertex positions, triangles and sensor-depth results stayed unchanged. Projection on a low-resolution office desk raised error from 50.58 to 51.37 with only 10,533 of 35,404 faces supported. This motivated the majority rule. The final office replay retained the original colors. Both are development measurements.
