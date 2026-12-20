@@ -15,6 +15,7 @@ type Part = { frame: number; file: string; observations: string[]; overlap: numb
   direction?: [number, number, number];
   local?: boolean;
   contrastFrames?: number[];
+  topology?: { status: "closed" | "repaired" | "unresolved" };
   attachment?: { tiles?: number[]; matched_texels: number; inferred_texels: number };
   parallax?: Parallax; flat?: { fit_iou: number; held_iou: number; ambiguous: boolean } };
 type Neighbor = { id: string; offset: [number, number, number]; blob: string };
@@ -186,9 +187,17 @@ function showDepth(part?: Part) {
   } else {
     depth.textContent = "Depth unverified. " + (messages[d?.status ?? ""] ?? "Only the silhouettes constrain this shape.");
   }
+  if (part.topology?.status === "unresolved") {
+    depth.textContent += " Mesh warning. The candidate may contain disconnected pieces or invalid seams.";
+  }
   const lines = [];
+  if (part.topology?.status === "repaired") {
+    lines.push("The reconstructed outline was rechecked after repairing its mesh connections." +
+      " It now forms a single closed surface. This does not establish depth.");
+  }
   if (part.contrastFrames?.length) {
-    lines.push("Contrast-adjusted masks on frames " + part.contrastFrames.join(", ") +
+    const where = part.contrastFrames.length === 1 ? "frame " : "frames ";
+    lines.push("Contrast-adjusted masks in " + where + part.contrastFrames.join(", ") +
       ". Depth and color use the original images.");
   }
   if (part.local) {
@@ -367,7 +376,7 @@ function showGroup() {
   frameSelect.replaceChildren(...group.frames.map(f => new Option("Frame " + f.frame + " · " + f.nodes.length + " masks", String(f.frame))));
   void showPart(group.parts.find(p => p.attachment) ?? group.parts.find(p => p.parallax?.geometry?.accepted) ?? group.parts[0]);
 }
-groupSelect.replaceChildren(...groups.map(g => new Option(g.label + " · " + g.id + (g.assembly ? " · Editable detail" : ""), g.id)));
+groupSelect.replaceChildren(...groups.map(g => new Option(g.label + " · " + g.id + (g.parts.some(p => p.attachment) ? " · Editable detail" : ""), g.id)));
 groupSelect.onchange = showGroup;
 frameSelect.onchange = showFrame;
 showGroup();

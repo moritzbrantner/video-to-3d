@@ -54,7 +54,7 @@ for (const row of recipe.diagnostics ?? []) {
       mesh.vertices.reduce((sum: number, v: number[]) => sum + v[axis], 0) / mesh.vertices.length);
     parts.push({ file, direction, local: mesh.local_window, contrastFrames: mesh.contrast_frames,
       blob: bytes.toString("base64"), observations: mesh.observations,
-      frame: mesh.held_frame, overlap: mesh.held_iou, flat: mesh.flat, parallax: mesh.parallax, attachment: mesh.attachment });
+      frame: mesh.held_frame, overlap: mesh.held_iou, flat: mesh.flat, topology: mesh.topology, parallax: mesh.parallax, attachment: mesh.attachment });
   }
   const parent = recipe.objects.find((o: { id: string }) => o.id === row.track);
   const assembly = parts.length && parent?.layer === "object" ?
