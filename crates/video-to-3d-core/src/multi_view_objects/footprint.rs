@@ -152,7 +152,15 @@ mod tests {
                 .map(|(c, o)| View::new(c, o).unwrap())
                 .collect::<Vec<_>>();
             let mut out = HullOutcome::default();
-            reconstruct_one(&masks, &[], false, &mut out, &[], Carving::SoftIntersection).unwrap();
+            reconstruct_one(
+                &masks,
+                &[],
+                false,
+                &mut out,
+                &[],
+                Carving::SoftIntersection(None),
+            )
+            .unwrap();
             let mesh = out.mesh.unwrap();
             let check = &masks[2];
             let (iou, runs) = crate::multi_view_objects::check_outline(check, &mesh);
