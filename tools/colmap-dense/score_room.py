@@ -133,7 +133,70 @@ def score_parts(reference, recipes, alignment, to_reference):
     return result
 
 
-def score(before, after, dataset, frames, parts=False):
+def visible_errors(errors, room):
+    """Compare identical rays, counting the room's first hit as an occluder."""
+    return np.where(np.isnan(room) | (errors <= room), errors, np.nan)
+
+
+def trace(caster, origins, rays, forward, scale, sensor):
+    hits, ids, _ = caster.intersects_location(origins, rays, multiple_hits=False)
+    error = np.full(len(sensor), np.nan)
+    if len(ids):
+        error[ids] = (hits - origins[ids]) @ forward * scale - sensor[ids]
+    return error
+
+
+def intermediate_part(name, reference, recipes, scenes, alignment, transform):
+    """No part labels exist between samples. Report both raw and visible intersections."""
+    import trimesh
+    from trimesh.ray.ray_pyembree import RayMeshIntersector
+
+    before, after = map(part_masks, recipes)
+    key = next((k for k, item in after.items() if item[0] == name), None)
+    if key not in before or before[key][2] != after[key][2]:
+        raise ValueError(f"no matching part and check mask for {name}")
+    actors = []
+    for (_, part, _), change in zip((before[key], after[key]), (None, transform)):
+        if part.get("attachment"):
+            raise ValueError("use the room score for parts already attached to the furnished model")
+        mesh = trimesh.Trimesh(part["vertices"], part["faces"], process=False)
+        if change is not None:
+            mesh.apply_transform(change)
+        actors.append(RayMeshIntersector(mesh))
+
+    rotation = alignment.rotation.matrix()
+    results = []
+    for eyes, directions, normal, distances in reference.views(reference.between(), np.mgrid[:480, :640]):
+        valid = distances > 0
+        if not valid.any():
+            continue
+        rays = directions[valid] @ rotation
+        origins = np.broadcast_to((eyes[0] - alignment.translation) @ rotation / alignment.scale, rays.shape)
+        forward = normal @ rotation
+        sensor = distances[valid]
+        pair = np.array([trace(actor, origins, rays, forward, alignment.scale, sensor) for actor in actors])
+        # Trace the room only on the union of part hits. Do not select rays by sensor error.
+        hits = np.isfinite(pair).any(axis=0)
+        raw = pair[:, hits]
+        visible = raw.copy()
+        if hits.any():
+            for i, (caster, _) in enumerate(scenes):
+                room = trace(caster, origins[hits], rays[hits], forward, alignment.scale, sensor[hits])
+                visible[i] = visible_errors(raw[i], room)
+        results.append((raw, visible))
+    if not results:
+        raise ValueError("no valid depth samples between registered frames")
+    raw, visible = np.concatenate(results, axis=2)
+    return {
+        "previous": before[key][0], "views": len(results),
+        "isolated": compare_errors(*raw, np.isfinite(raw).any(axis=0)),
+        "visible": compare_errors(*visible, np.isfinite(visible).any(axis=0)),
+        "new_visible": summarize(visible[1, np.isnan(visible[0]) & np.isfinite(visible[1])]),
+        "lost_visible": summarize(visible[0, np.isnan(visible[1]) & np.isfinite(visible[0])]),
+    }
+
+
+def score(before, after, dataset, frames, parts=False, visible_part=None):
     from compare_room import room_geometry
     from score_surface import Freiburg3
 
@@ -149,6 +212,10 @@ def score(before, after, dataset, frames, parts=False):
     rotation = alignment.rotation.matrix()
     scenes = [room_geometry(root / "furnished.glb", {o["id"] for o in recipe["objects"]}, transform)
               for root, recipe, transform in zip((before, after), recipes, (None, to_reference))]
+    if visible_part:
+        return {"camera_center_rmse_m": rmse,
+                "intermediate_parts": {name: intermediate_part(name, reference, recipes, scenes, alignment, to_reference)
+                                       for name in dict.fromkeys(visible_part)}}
     walls = [o["id"] for o in recipes[0]["objects"] if o["kind"] == "wall"]
     owners = []
     errors = []
@@ -189,8 +256,11 @@ def score(before, after, dataset, frames, parts=False):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--parts", action="store_true",
-                        help="score isolated layout meshes on sensor rays inside each held mask")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--visible-part", action="append", metavar="ID",
+                      help="compare a detached part on intermediate sensor views, e.g. part-track-0-1. Repeat for more.")
+    mode.add_argument("--parts", action="store_true",
+                      help="score isolated layout meshes on sensor rays inside each held mask")
     for name in ("before", "after", "dataset", "frames"):
         parser.add_argument(name, type=Path)
     print(json.dumps(score(**vars(parser.parse_args())), indent=2, allow_nan=False))
