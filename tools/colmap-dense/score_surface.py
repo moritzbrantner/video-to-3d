@@ -98,9 +98,9 @@ class Freiburg3:
         middle = (self.evaluation[:-1] + self.evaluation[1:]) // 2
         return np.setdiff1d(middle, np.union1d(self.evaluation, self.samples))
 
-    def views(self, ordinals):
+    def views(self, ordinals, pixels=None):
         # Native TUM Freiburg 3 rectified color/depth intrinsics; use integer source pixel centers.
-        y, x = np.mgrid[3:480:8, 3:640:8]
+        y, x = np.mgrid[3:480:8, 3:640:8] if pixels is None else pixels
         rays = np.column_stack(((x.ravel() - 320.1) / 535.4, (y.ravel() - 247.6) / 539.2, np.ones(x.size)))
         for ordinal in ordinals:
             time = self.rgb[ordinal]

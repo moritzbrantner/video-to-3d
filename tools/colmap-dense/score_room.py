@@ -51,7 +51,89 @@ def summarize(errors):
     }
 
 
-def score(before, after, dataset, frames):
+def part_masks(recipe):
+    """Match by observation identity. Candidate numbers can change after reconstruction."""
+    parts = {}
+    for row in recipe["diagnostics"]:
+        group = row.get("parts") or {}
+        nodes = {(frame["frame"], node["id"]): (frame, node)
+                 for frame in group.get("frames", []) for node in frame["nodes"]}
+        for number, mesh in enumerate(group.get("meshes", []), 1):
+            frame = mesh["held_frame"]
+            obs = mesh["observations"][mesh["views"].index(frame)]
+            key = row["track"], frame, obs
+            if key in parts:
+                raise ValueError(f"duplicate check mask {key}")
+            image, node = nodes[frame, obs]
+            parts[key] = (f"part-{row['track']}-{number}", mesh,
+                          (image["height"], image["width"], node["runs"]))
+    return parts
+
+
+def mask_pixels(height, width, runs):
+    if min(height, width) <= 0 or sum(runs) != height * width:
+        raise ValueError("invalid check mask")
+    mask = np.repeat(np.arange(len(runs)) % 2, runs).reshape(height, width)
+    y = ((np.arange(480) + 0.5) * height / 480).astype(int)
+    x = ((np.arange(640) + 0.5) * width / 640).astype(int)
+    return np.nonzero(mask[np.ix_(y, x)])
+
+
+def compare_errors(baseline, candidate, mask):
+    common = mask & np.isfinite(baseline) & np.isfinite(candidate)
+    return {
+        "valid_rays": int(mask.sum()),
+        "before": summarize(baseline[mask]), "after": summarize(candidate[mask]),
+        "common_before": summarize(baseline[common]), "common_after": summarize(candidate[common]),
+    }
+
+
+def score_parts(reference, recipes, alignment, to_reference):
+    """Score each isolated part in its reserved mask. Sensor depth includes any occluders."""
+    import trimesh
+    from trimesh.ray.ray_pyembree import RayMeshIntersector
+
+    before, after = map(part_masks, recipes)
+    if not before or not after:
+        raise ValueError("expected part meshes in both reconstructions")
+    result = {"added": [after[k][0] for k in sorted(after.keys() - before.keys())],
+              "removed": [before[k][0] for k in sorted(before.keys() - after.keys())],
+              "matched": {}}
+    for key in sorted(before.keys() & after.keys()):
+        old_id, old, mask = before[key]
+        new_id, new, other = after[key]
+        if mask != other:
+            raise ValueError(f"changed check mask for {key}")
+        frame = key[1]
+        entry = {"previous": old_id, "check_frame": frame}
+        result["matched"][new_id] = entry
+        pixels = mask_pixels(*mask)
+        view = next(reference.views([reference.samples[frame]], pixels), None)
+        if view is None:
+            entry["unavailable"] = "no synchronized sensor pose or depth"
+            continue
+        origins, rays, forward, distances = view
+        valid = distances > 0
+        if not valid.any():
+            entry["unavailable"] = "no valid depth inside check mask"
+            continue
+        pair = []
+        for part, transform in ((old, None), (new, to_reference)):
+            mesh = trimesh.Trimesh(part["vertices"], part["faces"], process=False)
+            if transform is not None:
+                mesh.apply_transform(transform)
+            mesh.vertices = alignment * mesh.vertices
+            hits, ids, _ = RayMeshIntersector(mesh).intersects_location(
+                origins[valid], rays[valid], multiple_hits=False)
+            error = np.full(valid.sum(), np.nan)
+            if len(ids):
+                error[ids] = (hits - origins[valid][ids]) @ forward - distances[valid][ids]
+            pair.append(error)
+        entry.update(compare_errors(*pair, np.ones(valid.sum(), dtype=bool)))
+    return result
+
+
+def score(before, after, dataset, frames, parts=False):
     from compare_room import room_geometry
     from score_surface import Freiburg3
 
@@ -61,6 +143,9 @@ def score(before, after, dataset, frames):
     to_reference = shared_frame(*recipes)
     centers = np.array([c["position"] for c in cameras])
     alignment, rmse = reference.align([c["id"] for c in cameras], centers)
+    if parts:
+        return {"camera_center_rmse_m": rmse,
+                "parts": score_parts(reference, recipes, alignment, to_reference)}
     rotation = alignment.rotation.matrix()
     scenes = [room_geometry(root / "furnished.glb", {o["id"] for o in recipe["objects"]}, transform)
               for root, recipe, transform in zip((before, after), recipes, (None, to_reference))]
@@ -90,12 +175,7 @@ def score(before, after, dataset, frames):
     baseline, candidate = np.concatenate(errors, axis=1)
 
     def compare(mask):
-        common = mask & np.isfinite(baseline) & np.isfinite(candidate)
-        return {
-            "valid_rays": int(mask.sum()),
-            "before": summarize(baseline[mask]), "after": summarize(candidate[mask]),
-            "common_before": summarize(baseline[common]), "common_after": summarize(candidate[common]),
-        }
+        return compare_errors(baseline, candidate, mask)
 
     return {
         "views": len(errors), "camera_center_rmse_m": rmse,
@@ -109,6 +189,8 @@ def score(before, after, dataset, frames):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--parts", action="store_true",
+                        help="score isolated layout meshes on sensor rays inside each held mask")
     for name in ("before", "after", "dataset", "frames"):
         parser.add_argument(name, type=Path)
     print(json.dumps(score(**vars(parser.parse_args())), indent=2, allow_nan=False))
