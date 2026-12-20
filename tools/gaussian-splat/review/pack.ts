@@ -52,16 +52,18 @@ for (const row of recipe.diagnostics ?? []) {
     // while both camera and source vertices are still in room coordinates.
     const direction = eye?.map((e: number, axis: number) => e -
       mesh.vertices.reduce((sum: number, v: number[]) => sum + v[axis], 0) / mesh.vertices.length);
-    parts.push({ file, direction, local: mesh.local_window, blob: bytes.toString("base64"), observations: mesh.observations,
+    parts.push({ file, direction, local: mesh.local_window, contrastFrames: mesh.contrast_frames,
+      blob: bytes.toString("base64"), observations: mesh.observations,
       frame: mesh.held_frame, overlap: mesh.held_iou, flat: mesh.flat, parallax: mesh.parallax, attachment: mesh.attachment });
   }
-  const assembly = parts.some(p => p.attachment) ?
+  const parent = recipe.objects.find((o: { id: string }) => o.id === row.track);
+  const assembly = parts.length && parent?.layer === "object" ?
     (await readFile(join(directory, row.track + ".glb"))).toString("base64") : undefined;
   // Hull-only exports use a local pivot, with axes parallel to room axes.
   // Show recovered neighbors in context without merging the downloads.
   const neighbors = [];
-  if (assembly) {
-    const parent = recipe.objects.find((o: { id: string }) => o.id === row.track);
+  if (parts.some(p => p.attachment)) {
+    if (!assembly) throw new Error("Missing assembly for attached geometry");
     for (const extra of recipe.diagnostics) {
       if (extra.remainder?.inner !== row.track) continue;
       const item = recipe.objects.find((o: { id: string }) => o.id === extra.track);
@@ -73,7 +75,8 @@ for (const row of recipe.diagnostics ?? []) {
         blob: (await readFile(join(directory, item.id + ".glb"))).toString("base64") });
     }
   }
-  groups.push({ id: row.track, label: row.label, frames, parts, refined, assembly, neighbors, ...summary });
+  const pose = assembly ? { position: parent.position, angle: parent.angle } : undefined;
+  groups.push({ id: row.track, label: row.label, frames, parts, refined, assembly, pose, neighbors, ...summary });
 }
 if (groups.length) {
   groups.sort((a, b) => b.refined - a.refined || b.parts.length - a.parts.length || b.nested - a.nested);
