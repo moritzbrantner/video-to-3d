@@ -7,6 +7,7 @@ use crate::{
     placement_validation::PlacementVerdict,
     semantic_inventory::{MaskEncoding, SemanticFrame, SemanticObservation},
 };
+mod alignment;
 mod correspondence;
 mod flat;
 mod parallax;
@@ -368,6 +369,13 @@ fn carve(
             }
         }
     }
+    let alignment = if cleanup["status"] != "unresolved"
+        && (cleanup["boundary"].is_object() || temporal["accepted"] == true)
+    {
+        alignment::adjust(samples, &cameras, &masks, bounds, &mut mesh)
+    } else {
+        Value::Null
+    };
     let (check, outline) = mv::check_outline(&masks[samples.len() / 2], &mesh);
     if check < 0.55 {
         return Err("weak reserved silhouette");
@@ -402,7 +410,7 @@ fn carve(
     let colors = points.iter().map(|p| [p.r, p.g, p.b]).collect::<Vec<_>>();
     Ok(
         json!({"vertices":mesh.vertices,"faces":mesh.triangles,"colors":colors,"origin":origin,
-        "topology":cleanup,"temporal":temporal,"parallax":parallax,"flat":flat::compare(samples,&masks,&mesh.vertices),
+        "topology":cleanup,"temporal":temporal,"alignment":alignment,"parallax":parallax,"flat":flat::compare(samples,&masks,&mesh.vertices),
         "held_frame":outcome.holdout_frame,"held_iou":check,"check_outline":outline,"views":outcome.views,
         "observations":samples.iter().map(|s|&s.obs.id).collect::<Vec<_>>()}),
     )
