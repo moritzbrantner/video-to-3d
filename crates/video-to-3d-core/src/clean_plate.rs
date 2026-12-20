@@ -167,7 +167,7 @@ impl CleanPlateArtifact {
     }
 }
 
-fn decode(mask: &SemanticMask) -> Vec<bool> {
+pub(crate) fn decode(mask: &SemanticMask) -> Vec<bool> {
     let mut pixels = Vec::with_capacity((mask.width * mask.height) as usize);
     for (index, &run) in mask.counts.iter().enumerate() {
         pixels.extend(std::iter::repeat_n(index % 2 == 1, run as usize));
@@ -195,7 +195,7 @@ pub(crate) fn encode(width: u32, height: u32, pixels: &[bool]) -> SemanticMask {
     }
 }
 
-fn dilate(width: u32, height: u32, pixels: &[bool], radius: u32) -> Vec<bool> {
+pub(crate) fn dilate(width: u32, height: u32, pixels: &[bool], radius: u32) -> Vec<bool> {
     let (w, h, r) = (width as i64, height as i64, radius as i64);
     // Separable square dilation: rows, then columns.
     let mut rows = vec![false; pixels.len()];

@@ -39,6 +39,9 @@ function check(o: Assembly) {
     : "";
   const extent = escape(o.metric ?? "box");
   const info = recipe.diagnostics?.find((d: { track: string }) => d.track === o.id);
+  const remainder = info?.remainder
+    ? "<br>Separate region after subtracting " + escape(info.remainder.inner) + " in " +
+      info.remainder.observations.length + " views · Overlap measures this region only" : "";
   const plane = info?.plane;
   const backing = info?.backing;
   const fit = info?.depth_fit;
@@ -73,7 +76,7 @@ function check(o: Assembly) {
   const sides = fit?.side_depth !== undefined ? "<br>Side depth estimated from multiple views" : "";
   const contact = info?.seated ? "<br>Inferred surface contact · Previously " + percent(info.seated.previous_check) + " overlap"
     : plane?.floor_contact || info?.backing?.floor_contact ? "<br>Inferred floor contact" : "";
-  return `<div class="check">${link}<span>${o.id} · Frame ${o.held_frame}<br>${Math.round(100 * o.held_iou)}% ${extent} overlap${front}${method}${outline}${sides}${contact}${glare}${recess}${joined}${span}${finish}${trimmed}</span></div>`;
+  return `<div class="check">${link}<span>${o.id} · Frame ${o.held_frame}<br>${Math.round(100 * o.held_iou)}% ${extent} overlap${remainder}${front}${method}${outline}${sides}${contact}${glare}${recess}${joined}${span}${finish}${trimmed}</span></div>`;
 }
 const plan = roomPlan(recipe.objects);
 if (plan) await writeFile(join(delivery, "plan.svg"), plan);

@@ -57,7 +57,23 @@ for (const row of recipe.diagnostics ?? []) {
   }
   const assembly = parts.some(p => p.attachment) ?
     (await readFile(join(directory, row.track + ".glb"))).toString("base64") : undefined;
-  groups.push({ id: row.track, label: row.label, frames, parts, refined, assembly, ...summary });
+  // Hull-only exports use a local pivot, with axes parallel to room axes.
+  // Show recovered neighbors in context without merging the downloads.
+  const neighbors = [];
+  if (assembly) {
+    const parent = recipe.objects.find((o: { id: string }) => o.id === row.track);
+    for (const extra of recipe.diagnostics) {
+      if (extra.remainder?.inner !== row.track) continue;
+      const item = recipe.objects.find((o: { id: string }) => o.id === extra.track);
+      if (!item || !parent || item.angle || parent.angle || !/^[a-z0-9-]+$/i.test(item.id)) {
+        throw new Error("Missing or incompatible geometry for mask difference");
+      }
+      neighbors.push({ id: item.id,
+        offset: item.position.map((v: number, i: number) => v - parent.position[i]),
+        blob: (await readFile(join(directory, item.id + ".glb"))).toString("base64") });
+    }
+  }
+  groups.push({ id: row.track, label: row.label, frames, parts, refined, assembly, neighbors, ...summary });
 }
 if (groups.length) {
   groups.sort((a, b) => b.refined - a.refined || b.parts.length - a.parts.length || b.nested - a.nested);

@@ -16,7 +16,8 @@ type Part = { frame: number; file: string; observations: string[]; overlap: numb
   local?: boolean;
   attachment?: { tiles?: number[]; matched_texels: number; inferred_texels: number };
   parallax?: Parallax; flat?: { fit_iou: number; held_iou: number; ambiguous: boolean } };
-type Group = { assembly?: string; id: string; label: string; frames: Frame[]; parts: Part[]; tracks: number; masks: number;
+type Neighbor = { id: string; offset: [number, number, number]; blob: string };
+type Group = { neighbors: Neighbor[]; assembly?: string; id: string; label: string; frames: Frame[]; parts: Part[]; tracks: number; masks: number;
   nested: number; rejected: Record<string, number> };
 const el = (id: string) => document.getElementById(id)!;
 const { groups, images }: { groups: Group[]; images: Record<number, string> } = JSON.parse(el("payload").textContent!);
@@ -240,10 +241,12 @@ async function showPart(part?: Part) {
   link.textContent = "Download GLB";
   el("result").append(link);
   const assembly = part.attachment && group.assembly;
-  const bytes = Uint8Array.from(atob(assembly || part.blob), c => c.charCodeAt(0));
-  const gltf = await new GLTFLoader().parseAsync(bytes.buffer, "");
+  const parse = (data: string) => new GLTFLoader().parseAsync(Uint8Array.from(atob(data), c => c.charCodeAt(0)).buffer, "");
+  const neighbors = assembly ? group.neighbors : [];
+  const [gltf, ...context] = await Promise.all([parse(assembly || part.blob), ...neighbors.map(n => parse(n.blob))]);
   if (token !== modelVersion) {
     dispose(gltf.scene);
+    for (const item of context) dispose(item.scene);
     return;
   }
   model = gltf.scene;
@@ -251,6 +254,11 @@ async function showPart(part?: Part) {
   const number = group.parts.indexOf(part) + 1;
   const detail = root?.children.find(o => o.userData.component === "segmented_part" && o.userData.part_number === number);
   if (assembly && !detail) throw new Error("Missing attached geometry");
+  context.forEach(({ scene }, i) => {
+    const [x, y, z] = neighbors[i].offset;
+    scene.position.set(x, z, -y);
+    root?.add(scene);
+  });
   model.updateMatrixWorld(true);
   const box = new THREE.Box3().setFromObject(detail ?? model);
   const scale = 1 / box.getSize(new THREE.Vector3()).length();
@@ -278,7 +286,8 @@ async function showPart(part?: Part) {
 function showGroup() {
   group = groups[groupSelect.selectedIndex];
   el("summary").textContent = group.masks + " masks across views · " + group.nested + " from nested crops · " +
-    group.parts.length + " of " + group.tracks + " multi-view matches passed";
+    group.parts.length + " of " + group.tracks + " multi-view matches passed" +
+    (group.neighbors.length ? " · Separate region shown with the object · " + group.neighbors.map(n => n.id).join(", ") : "");
   el("rejected").textContent = Object.entries(group.rejected).map(([reason, count]) => count + " × " + reason).join(" · ") ||
     "No rejected matches. Unmatched masks stay in the source views.";
   frameSelect.replaceChildren(...group.frames.map(f => new Option("Frame " + f.frame + " · " + f.nodes.length + " masks", String(f.frame))));
