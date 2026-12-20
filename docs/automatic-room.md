@@ -312,3 +312,19 @@ The two inputs to the scorer must share cameras. Score each run against itself a
 Teddy used 249,015 valid rays across 69 views. Cabinet used 286,081 across 70. Of the 181,518 successful cabinet rays, 74,646 hit the object and 106,872 hit the inferred support. With the original registration and only the background rejection and open display, 61.51% were within 10 cm. The original background track alone had a median error of 90.43 cm. The final cabinet run also fixed an empty first video frame by sampling the same decoded frame for pixels and timestamp. Initial registration on that run yielded 23 cameras. After retry it used 40, with 1,665 tracks and 1.23 cm aligned camera-center RMSE. Exact registration counts vary between runs.
 
 These two recordings were new at baseline and became development examples during the comparison. The four candidate submeshes in each scan did not establish separable depth. They remain available for inspection. The tests do not establish complete room coverage, true dimensions from RGB alone or reliable attachment of small parts. Shared convention source revision for this run was `d3f519264c4de4f086d19a1c704de47fba37c5a4-dirty`.
+
+### Check curved surface appearance
+
+When a carved surface lacks a fitted profile or planar material, the exporter tests fitting cameras against the mask and depth buffer at the triangle corners and center. It requires at least one source pixel of projected area and favors nearby, well-aligned views with colors supported by other observations. Neighboring triangles vote for a common camera. Interpolated corrections bring the corners of adjoining patches to a common color. The check frame cannot supply pixels. The projection preserves topology, scale and evidence origin.
+
+The full padded atlas must fit within 2,048 pixels per side. It is only worth baking when the majority of triangles have usable source detail. Otherwise the object retains its vertex colors. The offline review reports the choice and projected face count. Photo projection costs extra space and UV seams can still be visible. It cannot recover unseen details.
+
+For an automatic video run with a projected object, compare the baked recipe with its original vertex colors on the same triangles. Pass the object ID shown in the review.
+
+```bash
+uv run --script tools/colmap-dense/score_texture.py "$run" track-0
+```
+
+The scorer casts rays at every second row and column in registered frames outside the object's fitting set. It uses the object mask when available and otherwise compares all hits on the isolated object. It compares unlit sRGB values, without Blender lighting or occlusion by other objects. Pose estimation can use these images. This checks appearance only.
+
+On the teddy replay, 14,420 of 19,000 triangles used photos from 17 cameras. Mean absolute channel error fell from 18.96 to 17.04 out of 255 across 791,941 samples, improving 47 of 55 views. The vertex positions, triangles and sensor-depth results stayed unchanged. Projection on a low-resolution office desk raised error from 50.58 to 51.37 with only 10,533 of 35,404 faces supported. This motivated the majority rule. The final office replay retained the original colors. Both are development measurements.

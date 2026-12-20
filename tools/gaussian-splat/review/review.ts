@@ -19,6 +19,8 @@ type Diagnostic = {
   label: string; track: string; reason: string; held_iou?: number;
   parts?: { masks: number; nested: number; tracks: number; candidates: number; refined: number };
   removed_vertices?: number;
+  vertex_colors?: boolean;
+  projected?: { frames: Record<string, number>; faces: number; total: number };
   supported?: { posts: number; landmarks: number; previous_check: number };
   seated?: { previous_check: number };
   depth_fit?: { slab: boolean; side_depth?: number; landmarks: number; before: number; after: number; adjusted_check: number };
@@ -315,6 +317,12 @@ async function start() {
             : " · No supports confirmed";
         }
         if (info?.inferred_finish) desc.textContent += " · Inferred finish from the dominant surface color";
+        if (info?.vertex_colors) desc.textContent += " · Interpolated vertex colors · Limited photo coverage or texture budget";
+        if (info?.projected) {
+          const { frames, faces, total } = info.projected;
+          desc.textContent += " · Photo texture from " + Object.keys(frames).length + " views on " +
+            faces + " of " + total + " triangles. Remaining colors interpolated.";
+        }
         if (info?.removed_vertices) desc.textContent += " · Discarded disconnected fragments (" + info.removed_vertices + " vertices)";
         if (info?.swept) desc.textContent += info.attached ? " · Fitted to support" : " · Contact uncertain";
         for (const change of info?.reduced_glare ?? []) {

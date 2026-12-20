@@ -12,6 +12,7 @@ mod oblique;
 mod occlusion;
 mod panel;
 pub(super) use panel::recover_panels;
+mod photo;
 mod planar;
 mod prism;
 mod span;
@@ -447,7 +448,10 @@ pub(super) fn carve(
         &cameras,
         mv::ColorGaps::Interpolate,
     )?;
-    let colors = colored.into_iter().map(|p| [p.r, p.g, p.b]).collect();
+    let colors: Vec<_> = colored.into_iter().map(|p| [p.r, p.g, p.b]).collect();
+    if plane.is_none() && profile.is_none() {
+        atlas = photo::paint(&mesh, &colors, &cameras, &masks, request);
+    }
     let mut vertices = mesh.vertices;
     let faces = mesh.triangles;
     let mut lo = V::repeat(f64::INFINITY);

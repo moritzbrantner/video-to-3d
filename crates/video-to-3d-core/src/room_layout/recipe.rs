@@ -444,6 +444,18 @@ pub(super) fn assemble(
         {
             row["inferred_finish"] = json!(true);
         }
+        if let Some(projection) = surfaces
+            .get(a.track.id)
+            .and_then(|s| s.atlas.as_ref())
+            .and_then(|a| a.get("projected"))
+        {
+            row["projected"] = projection.clone();
+        } else if surfaces
+            .get(a.track.id)
+            .is_some_and(|s| s.profile.is_none() && s.plane.is_none() && s.atlas.is_none())
+        {
+            row["vertex_colors"] = json!(true);
+        }
         if let Some(corrections) = surfaces
             .get(a.track.id)
             .and_then(|s| s.atlas.as_ref())
@@ -523,7 +535,12 @@ pub(super) fn assemble(
                 cut.apply(&mut surface, a.dims);
                 bounds[0][2] += cut.bottom();
             }
-            params = json!({"vertices":surface.vertices,"faces":surface.faces,"colors":surface.colors,"smooth":surface.atlas.is_none() && !matches!(surface.profile, Some(hull::Profile::Supported{..}))});
+            let smooth = surface
+                .atlas
+                .as_ref()
+                .is_none_or(|a| a.get("projected").is_some())
+                && !matches!(surface.profile, Some(hull::Profile::Supported { .. }));
+            params = json!({"vertices":surface.vertices,"faces":surface.faces,"colors":surface.colors,"smooth":smooth});
             if let Some(atlas) = surface.atlas {
                 params["atlas"] = atlas;
             }
