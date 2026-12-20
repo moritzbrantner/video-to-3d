@@ -41,7 +41,7 @@ pub(crate) fn registered_depths(
     )
 }
 
-fn sample(image: &FramePixels<'_>, uv: [f64; 2]) -> Option<f64> {
+pub(crate) fn sample(image: &FramePixels<'_>, uv: [f64; 2]) -> Option<f64> {
     let [x, y] = uv.map(|n| n - 0.5);
     if !(x >= 0. && y >= 0. && x + 1. < image.1 as f64 && y + 1. < image.2 as f64) {
         return None;

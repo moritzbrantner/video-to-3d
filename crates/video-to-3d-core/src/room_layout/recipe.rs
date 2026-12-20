@@ -10,7 +10,7 @@ mod uprights;
 mod wall_patch;
 
 pub(super) struct Scene<'a> {
-    pub parts: Option<&'a parts::Evidence>,
+    pub parts: Option<&'a parts::Evidence<'a>>,
     pub aligned_back: Option<&'a str>,
     pub regions: &'a [crate::SurfaceEvidenceRegion],
     pub landmarks: &'a [[f64; 3]],
@@ -465,7 +465,7 @@ pub(super) fn assemble(
             row["backing"] = info;
         }
         if let Some(proposals) = parts {
-            if let Some(report) = proposals.reconstruct(a, request) {
+            if let Some(report) = proposals.reconstruct(a, request, surfaces.get_mut(a.track.id)) {
                 row["parts"] = report;
             }
         }
