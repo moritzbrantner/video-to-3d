@@ -3,6 +3,7 @@
 use super::*;
 use crate::object_identity::ObservationIndex;
 use correspondence::Sample;
+use mv::component::single_surface;
 mod sweep;
 
 pub(super) struct Parent<'a> {
@@ -216,46 +217,4 @@ fn refine(
             "closed":closed,"compact":taper.is_some(),"margin":margin,"previous_extent":before,"proposed_extent":after});
     }
     json!({"accepted":false,"reason":"insufficient silhouette support","fit_iou":[baseline,best_fit]})
-}
-
-// Each vertex of an editable solid must have one oriented fan of faces.
-// Crossing edges, open seams and two fans that just touch all fail.
-fn single_surface(faces: &[[u32; 3]], count: usize) -> bool {
-    if count < 4 {
-        return false;
-    }
-    let mut links = vec![Vec::new(); count];
-    for &[a, b, c] in faces {
-        for (i, u, v) in [(a, b, c), (b, c, a), (c, a, b)] {
-            links[i as usize].push((u, v));
-        }
-    }
-    let mut seen = vec![false; count];
-    let mut stack = vec![0usize];
-    while let Some(i) = stack.pop() {
-        if std::mem::replace(&mut seen[i], true) {
-            continue;
-        }
-        let fan = &mut links[i];
-        if fan.len() < 3 {
-            return false;
-        }
-        let (first, mut next) = fan.pop().unwrap();
-        while next != first {
-            stack.push(next as usize);
-            let mut candidates = fan.iter().enumerate().filter(|(_, pair)| pair.0 == next);
-            let Some((index, _)) = candidates.next() else {
-                return false;
-            };
-            if candidates.next().is_some() {
-                return false;
-            }
-            next = fan.swap_remove(index).1;
-        }
-        if !fan.is_empty() {
-            return false;
-        }
-        stack.push(first as usize);
-    }
-    seen.into_iter().all(|v| v)
 }

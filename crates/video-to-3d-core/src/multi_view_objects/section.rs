@@ -81,7 +81,7 @@ pub(super) fn smooth_section(field: &mut [bool], n: usize) {
     bridge_contacts(field, &source, n);
 }
 
-fn bridge_contacts(field: &mut [bool], source: &[bool], n: usize) {
+pub(super) fn bridge_contacts(field: &mut [bool], source: &[bool], n: usize) {
     // A checkerboard on a lattice face would give one surface-net edge
     // four incident triangles. Bridge it on the side with more neighbors.
     // Revisit adjacent faces and reject any residual defect at validation.
