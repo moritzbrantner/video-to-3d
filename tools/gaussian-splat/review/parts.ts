@@ -2,7 +2,7 @@ import * as THREE from "three";
 import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 
-type Region = { id: string; parent: number | null; level: number; runs: number[]; bounds: number[] };
+type Region = { contrast?: boolean; id: string; parent: number | null; level: number; runs: number[]; bounds: number[] };
 type Frame = { frame: number; width: number; height: number; nodes: Region[] };
 type Parallax = {
   status: string;
@@ -14,10 +14,12 @@ type Parallax = {
 type Part = { frame: number; file: string; observations: string[]; overlap: number; blob: string;
   direction?: [number, number, number];
   local?: boolean;
+  contrastFrames?: number[];
+  topology?: { status: "closed" | "repaired" | "unresolved" };
   attachment?: { tiles?: number[]; matched_texels: number; inferred_texels: number };
   parallax?: Parallax; flat?: { fit_iou: number; held_iou: number; ambiguous: boolean } };
 type Neighbor = { id: string; offset: [number, number, number]; blob: string };
-type Group = { neighbors: Neighbor[]; assembly?: string; id: string; label: string; frames: Frame[]; parts: Part[]; tracks: number; masks: number;
+type Group = { pose?: { position: [number, number, number]; angle: number }; neighbors: Neighbor[]; assembly?: string; id: string; label: string; frames: Frame[]; parts: Part[]; tracks: number; masks: number;
   nested: number; rejected: Record<string, number> };
 const el = (id: string) => document.getElementById(id)!;
 const { groups, images }: { groups: Group[]; images: Record<number, string> } = JSON.parse(el("payload").textContent!);
@@ -31,7 +33,35 @@ const scene = new THREE.Scene();
 scene.background = new THREE.Color(0x252b30);
 const camera = new THREE.PerspectiveCamera(36, 4 / 3, .001, 10);
 const orbit = new OrbitControls(camera, renderer.domElement);
-const draw = () => renderer.render(scene, camera);
+type Overlay = { parent: THREE.Group; candidate: THREE.Group; xray: boolean };
+let overlay: Overlay | undefined;
+const visible = new THREE.MeshStandardMaterial({ color: 0x50edbb, roughness: .8 });
+const hidden = new THREE.MeshStandardMaterial({ color: 0xff9b49, roughness: .8, depthWrite: false,
+  depthFunc: THREE.GreaterDepth });
+
+function draw() {
+  if (!overlay) return renderer.render(scene, camera);
+  const { parent, candidate, xray } = overlay;
+  const { background, overrideMaterial } = scene;
+  // Retain the object's depth buffer. The candidate uses the same camera
+  // and scene coordinates, including when the user orbits around the back.
+  candidate.visible = false;
+  renderer.render(scene, camera);
+  candidate.visible = true;
+  parent.visible = false;
+  renderer.autoClear = false;
+  scene.background = null;
+  if (xray) {
+    scene.overrideMaterial = hidden;
+    renderer.render(scene, camera);
+  }
+  scene.overrideMaterial = visible;
+  renderer.render(scene, camera);
+  scene.overrideMaterial = overrideMaterial;
+  scene.background = background;
+  renderer.autoClear = true;
+  parent.visible = true;
+}
 orbit.addEventListener("change", draw);
 const clay = new THREE.MeshStandardMaterial({ color: 0xc2cacc, roughness: .8 });
 el("shape").onclick = () => {
@@ -62,7 +92,8 @@ async function showMask(index: number) {
   const node = frame.nodes[index];
   const parent = node?.parent;
   const lineage = parent == null ? "Object crop" : "Crop of mask " + (parent + 1);
-  el("description").textContent = node ? lineage + " · Level " + node.level + " · Mask " + (index + 1) :
+  el("description").textContent = node ? lineage + " · Level " + node.level + " · Mask " + (index + 1) +
+    (node.contrast ? " · Contrast-adjusted segmentation" : "") :
     "All proposals in this view. Select a mask to inspect its parent.";
   el("nodes").replaceChildren();
   button("nodes", "All", !node, () => showMask(-1));
@@ -156,7 +187,19 @@ function showDepth(part?: Part) {
   } else {
     depth.textContent = "Depth unverified. " + (messages[d?.status ?? ""] ?? "Only the silhouettes constrain this shape.");
   }
+  if (part.topology?.status === "unresolved") {
+    depth.textContent += " Mesh warning. The candidate may contain disconnected pieces or invalid seams.";
+  }
   const lines = [];
+  if (part.topology?.status === "repaired") {
+    lines.push("The reconstructed outline was rechecked after repairing its mesh connections." +
+      " It now forms a single closed surface. This does not establish depth.");
+  }
+  if (part.contrastFrames?.length) {
+    const where = part.contrastFrames.length === 1 ? "frame " : "frames ";
+    lines.push("Contrast-adjusted masks in " + where + part.contrastFrames.join(", ") +
+      ". Depth and color use the original images.");
+  }
   if (part.local) {
     lines.push("Only a shorter stretch of the recording matched this detail. Its own middle view was reserved for checking.");
   }
@@ -212,9 +255,26 @@ function placement(root: THREE.Object3D, detail: THREE.Object3D, state: string) 
   draw();
 }
 
+function compareCandidate(parent: THREE.Group, candidate: THREE.Group, state: string) {
+  parent.visible = state !== "Isolated";
+  const xray = state === "X-ray";
+  overlay = parent.visible ? { parent, candidate, xray } : undefined;
+  const legend = el("legend");
+  legend.hidden = !overlay;
+  legend.textContent = "Preview only. Green shows the visible candidate." +
+    (xray ? " Orange shows areas hidden by the object." : "");
+  el("placement").replaceChildren();
+  for (const label of ["Isolated", "In place", "X-ray"]) {
+    button("placement", label, label === state, () => compareCandidate(parent, candidate, label));
+  }
+  draw();
+}
+
 async function showPart(part?: Part) {
   const token = ++modelVersion;
   selected = part;
+  overlay = undefined;
+  el("legend").hidden = true;
   el("placement").replaceChildren();
   if (model) {
     scene.remove(model);
@@ -243,7 +303,9 @@ async function showPart(part?: Part) {
   const assembly = part.attachment && group.assembly;
   const parse = (data: string) => new GLTFLoader().parseAsync(Uint8Array.from(atob(data), c => c.charCodeAt(0)).buffer, "");
   const neighbors = assembly ? group.neighbors : [];
-  const [gltf, ...context] = await Promise.all([parse(assembly || part.blob), ...neighbors.map(n => parse(n.blob))]);
+  const preview = !part.attachment && group.assembly && group.pose;
+  const [gltf, ...context] = await Promise.all([parse(assembly || part.blob),
+    ...(preview ? [parse(group.assembly!)] : neighbors.map(n => parse(n.blob)))]);
   if (token !== modelVersion) {
     dispose(gltf.scene);
     for (const item of context) dispose(item.scene);
@@ -254,8 +316,9 @@ async function showPart(part?: Part) {
   const number = group.parts.indexOf(part) + 1;
   const detail = root?.children.find(o => o.userData.component === "segmented_part" && o.userData.part_number === number);
   if (assembly && !detail) throw new Error("Missing attached geometry");
-  context.forEach(({ scene }, i) => {
-    const [x, y, z] = neighbors[i].offset;
+  neighbors.forEach(({ offset }, i) => {
+    const { scene } = context[i];
+    const [x, y, z] = offset;
     scene.position.set(x, z, -y);
     root?.add(scene);
   });
@@ -264,6 +327,26 @@ async function showPart(part?: Part) {
   const scale = 1 / box.getSize(new THREE.Vector3()).length();
   model.scale.multiplyScalar(scale);
   model.position.sub(box.getCenter(new THREE.Vector3()).multiplyScalar(scale));
+  if (preview) {
+    const center = model.getObjectByName("part-" + group.id + "-" + number)?.userData.room_position;
+    if (!Array.isArray(center) || center.length !== 3 || !center.every(Number.isFinite)) {
+      throw new Error("Missing candidate position");
+    }
+    const parent = context[0].scene;
+    // The part GLB is centered on its room pivot. The object GLB has its
+    // translation and yaw removed, and keeps its original local scale.
+    const [x, y, z] = preview.position.map((v, i) => v - center[i]);
+    parent.position.set(x, z, -y);
+    parent.rotation.y = THREE.MathUtils.degToRad(preview.angle);
+    const candidate = gltf.scene;
+    model = new THREE.Group();
+    model.position.copy(candidate.position);
+    model.scale.copy(candidate.scale);
+    candidate.position.set(0, 0, 0);
+    candidate.scale.setScalar(1);
+    model.add(candidate, parent);
+    compareCandidate(parent, candidate, "Isolated");
+  }
   scene.add(model);
   orbit.target.set(0, 0, 0);
   if (root && detail) placement(root, detail, "Attached");
@@ -293,7 +376,7 @@ function showGroup() {
   frameSelect.replaceChildren(...group.frames.map(f => new Option("Frame " + f.frame + " · " + f.nodes.length + " masks", String(f.frame))));
   void showPart(group.parts.find(p => p.attachment) ?? group.parts.find(p => p.parallax?.geometry?.accepted) ?? group.parts[0]);
 }
-groupSelect.replaceChildren(...groups.map(g => new Option(g.label + " · " + g.id + (g.assembly ? " · Editable detail" : ""), g.id)));
+groupSelect.replaceChildren(...groups.map(g => new Option(g.label + " · " + g.id + (g.parts.some(p => p.attachment) ? " · Editable detail" : ""), g.id)));
 groupSelect.onchange = showGroup;
 frameSelect.onchange = showFrame;
 showGroup();

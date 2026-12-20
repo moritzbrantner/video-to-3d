@@ -73,6 +73,54 @@ class Segmenter:
                 yield min(1., score), mask
 
 
+def contrast_crop(rgb, mask):
+    """Expand a narrow luminance range, preserving the original pixels for reconstruction."""
+    low, high = np.percentile(rgb[mask].mean(axis=1), [2, 98])
+    # Allow headroom at both ends and avoid magnifying sensor noise in uniform regions.
+    gain = 255 / max(high - low + 20, 50)
+    if high == low or gain < np.sqrt(2):
+        return None
+    return np.clip((rgb.astype(float) - low + 10) * gain, 0, 255).astype(np.uint8)
+
+
+def proposals(crop, mask, region, segment, accepted):
+    """Deduplicate against every prior level in the original frame."""
+    local = mask[region]
+    size = local.sum()
+    options = []
+    for score, proposal in segment(crop, local):
+        area = proposal.sum()
+        if area < 24 or area > .82 * size:
+            continue
+        child = proposal & local
+        if child.sum() >= .85 * area:
+            options.append((score, child))
+    for score, child in sorted(options, key=lambda pair: -pair[0]):
+        area = int(child.sum())
+        if any(.70 * count < area < count / .70 and
+               (child & other[region]).sum() > .70 / 1.70 * (area + count)
+               for count, other in accepted):
+            continue
+        full = np.zeros_like(mask)
+        full[region] = child
+        yield score, area, full
+
+
+def supplement(rgb, root, segment, accepted, nodes):
+    """One alternate exposure after native crops. Never renumber or replace a mask."""
+    if not nodes or len(nodes) >= 48:
+        return
+    region = bounds(root)
+    crop = contrast_crop(rgb[region], root[region])
+    if crop is None:
+        return
+    for score, area, full in proposals(crop, root, region, segment, accepted):
+        if len(nodes) >= 48:
+            break
+        accepted.append((area, full))
+        nodes.append(dict(parent=None, confidence=score, counts=rle(full), contrast=True))
+
+
 def subdivide(rgb, root, segment, depth, budget=6):
     """Breadth first. Child coordinates always refer to the unscaled source frame."""
     if depth < 1 or not root.any():
@@ -88,30 +136,13 @@ def subdivide(rgb, root, segment, depth, budget=6):
         local = mask[region]
         if min(local.shape) < 24 or local.sum() < 600:
             continue
-        options = []
-        size = local.sum()
-        for score, proposal in segment(rgb[region], local):
-            area = proposal.sum()
-            if area < 24 or area > .82 * size:
-                continue
-            child = proposal & local
-            if child.sum() < .85 * area:
-                continue
-            options.append((score, child))
         children = []
         # Leave room to re-encode smaller regions even on very busy crops.
         remaining_levels = min(depth - level - 1, budget - step - 1)
         limit = 48 + 16 * level
-        for score, child in sorted(options, key=lambda pair: -pair[0]):
+        for score, area, full in proposals(rgb[region], mask, region, segment, accepted):
             if len(nodes) >= limit:
                 break
-            area = int(child.sum())
-            if any(.70 * count < area < count / .70 and
-                   (child & other[region]).sum() > .70 / 1.70 * (area + count)
-                   for count, other in accepted):
-                continue
-            full = np.zeros_like(root)
-            full[region] = child
             accepted.append((area, full))
             index = len(nodes)
             nodes.append(dict(parent=parent, confidence=score, counts=rle(full)))
@@ -121,6 +152,7 @@ def subdivide(rgb, root, segment, depth, budget=6):
         # Before entering the next level reserve one encoding per deeper level.
         if queue and queue[0][2] > level:
             queue = queue[:budget - step - remaining_levels]
+    supplement(rgb, root, segment, accepted, nodes)
     return nodes
 
 

@@ -12,6 +12,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 type TriangleSurface = (Vec<[f64; 3]>, Vec<[u32; 3]>);
 
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod component;
 mod export;
 #[cfg(not(target_arch = "wasm32"))]
 mod surround;
@@ -409,6 +411,8 @@ fn triangulated_depth(views: &[&View<'_>], reference: &FrameCamera) -> Option<f6
 
 #[derive(Clone, Copy)]
 pub(crate) enum Carving {
+    #[cfg(not(target_arch = "wasm32"))]
+    ConnectedIntersection,
     Consensus,
     #[cfg(not(target_arch = "wasm32"))]
     Intersection {
@@ -572,6 +576,8 @@ pub(crate) fn reconstruct_one(
                         && match carving {
                             Carving::Consensus => inside * 5 >= available * 4,
                             #[cfg(not(target_arch = "wasm32"))]
+                            Carving::ConnectedIntersection => inside == available,
+                            #[cfg(not(target_arch = "wasm32"))]
                             Carving::Intersection { clip } => {
                                 clip.map_or(inside == available, |band| {
                                     let depth = band.normal.dot(&Vector3::from(point));
@@ -602,9 +608,13 @@ pub(crate) fn reconstruct_one(
         {
             section::smooth_section(&mut occupied, resolution);
         }
-        let (vertices, triangles) = surface_nets(&occupied, resolution, world);
+        let (vertices, triangles) = match carving {
+            #[cfg(not(target_arch = "wasm32"))]
+            Carving::ConnectedIntersection => component::repair(occupied, resolution, world),
+            _ => surface_nets(&occupied, resolution, world),
+        };
         #[cfg(not(target_arch = "wasm32"))]
-        let vertices = if matches!(carving, Carving::Intersection { .. }) {
+        let vertices = if !matches!(carving, Carving::Consensus) {
             relax(vertices, &triangles, step)
         } else {
             vertices
@@ -631,7 +641,7 @@ pub(crate) fn reconstruct_one(
     let mut validation = match carving {
         Carving::Consensus => validate_placement(&placed, &checked, points),
         #[cfg(not(target_arch = "wasm32"))]
-        Carving::Intersection { .. } => {
+        Carving::ConnectedIntersection | Carving::Intersection { .. } => {
             validate_surface(&placed, &triangles, views, &checked, points, points)
         }
     };

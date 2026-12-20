@@ -27,12 +27,15 @@ struct Record {
 
 #[derive(Deserialize)]
 struct Node {
+    #[serde(default)]
+    contrast: bool,
     parent: Option<usize>,
     confidence: f64,
     counts: Vec<u64>,
 }
 
 struct Proposal {
+    contrast: bool,
     obs: SemanticObservation,
     level: usize,
     parent: Option<usize>,
@@ -84,6 +87,7 @@ fn read_nodes(
         }
         let bbox = mask.foreground_bounds().ok_or("Empty part mask")?;
         proposals.push(Proposal {
+            contrast: n.contrast,
             level,
             parent: n.parent,
             obs: SemanticObservation {
@@ -190,6 +194,14 @@ impl<'a> Evidence<'a> {
                         mesh["local_window"] = json!(true);
                         local += 1;
                     }
+                    let contrast = observations
+                        .iter()
+                        .filter(|s| s.contrast)
+                        .map(|s| s.view.frame)
+                        .collect::<Vec<_>>();
+                    if !contrast.is_empty() {
+                        mesh["contrast_frames"] = json!(contrast);
+                    }
                     meshes.push(mesh);
                     matched.push(observations);
                 }
@@ -232,8 +244,14 @@ impl<'a> Evidence<'a> {
             .filter(|n| n.level > 1)
             .count();
         let frames=records.iter().filter(|(_,c)|!c.nodes.is_empty()).map(|(&frame,Crop { nodes, .. })| {
-            let regions=nodes.iter().map(|p|json!({"id":p.obs.id,"parent":p.parent,"level":p.level,
-               "confidence":p.obs.mask_confidence,"bounds":p.obs.bbox,"runs":p.obs.mask.as_ref().unwrap().counts})).collect::<Vec<_>>();
+            let regions = nodes.iter().map(|p| {
+                let mut row = json!({"id":p.obs.id,"parent":p.parent,"level":p.level,
+                    "confidence":p.obs.mask_confidence,"bounds":p.obs.bbox,"runs":p.obs.mask.as_ref().unwrap().counts});
+                if p.contrast {
+                    row["contrast"] = json!(true);
+                }
+                row
+            }).collect::<Vec<_>>();
             json!({"frame":frame,"width":request.frames[frame].width,"height":request.frames[frame].height,"nodes":regions})
         }).collect::<Vec<_>>();
         Some(
@@ -299,6 +317,7 @@ fn carve(
     // A raw intersection can extend well past the surface. Validate the
     // selected mesh after clipping it to the measured relief interval.
     let parallax = parent.map(|parent| parent.measure(samples, &masks, &frames, &mut mesh));
+    let cleanup = connected(&masks, &frames, &mut mesh);
     let check = mv::mask_iou(&masks[samples.len() / 2], &mesh.vertices, &mesh.triangles);
     if check < 0.55 {
         return Err("weak reserved silhouette");
@@ -333,10 +352,55 @@ fn carve(
     let colors = points.iter().map(|p| [p.r, p.g, p.b]).collect::<Vec<_>>();
     Ok(
         json!({"vertices":mesh.vertices,"faces":mesh.triangles,"colors":colors,"origin":origin,
-        "parallax":parallax,"flat":flat::compare(samples,&masks,&mesh.vertices),
+        "topology":cleanup,"parallax":parallax,"flat":flat::compare(samples,&masks,&mesh.vertices),
         "held_frame":outcome.holdout_frame,"held_iou":check,"views":outcome.views,
         "observations":samples.iter().map(|s|&s.obs.id).collect::<Vec<_>>()}),
     )
+}
+
+// Do not use topology cleanup as evidence of relief. The original mesh
+// alone is tested for depth and attachment before this diagnostic pass.
+fn connected(
+    masks: &[mv::View<'_>],
+    frames: &[mv::FramePixels<'_>],
+    mesh: &mut mv::HullMesh,
+) -> Value {
+    if mv::component::single_surface(&mesh.triangles, mesh.vertices.len()) {
+        return json!({"status":"closed"});
+    }
+    let mut trial = mv::HullOutcome::default();
+    if let Err(reason) = mv::reconstruct_one(
+        masks,
+        &[],
+        false,
+        &mut trial,
+        frames,
+        mv::Carving::ConnectedIntersection,
+    ) {
+        return json!({"status":"unresolved","reason":reason});
+    }
+    let Some(candidate) = trial.mesh else {
+        return json!({"status":"unresolved"});
+    };
+    let scores = |m: &mv::HullMesh| {
+        [
+            hull::training_iou(masks, &m.vertices, &m.triangles),
+            mv::mask_iou(&masks[masks.len() / 2], &m.vertices, &m.triangles),
+        ]
+    };
+    let before = scores(mesh);
+    let after = scores(&candidate);
+    let closed = mv::component::single_surface(&candidate.triangles, candidate.vertices.len());
+    let accepted = closed
+        && candidate.validation.verdict == PlacementVerdict::Accepted
+        && after
+            .iter()
+            .zip(before)
+            .all(|(&new, old)| new >= 0.55 && new + 0.05 >= old);
+    if accepted {
+        *mesh = candidate;
+    }
+    json!({"status":if accepted {"repaired"} else {"unresolved"}, "closed":closed,"before":before,"after":after})
 }
 
 #[cfg(test)]
@@ -383,6 +447,7 @@ mod tests {
     }
     fn node(parent: Option<usize>, counts: Vec<u64>) -> Node {
         Node {
+            contrast: false,
             parent,
             counts,
             confidence: 0.91,
@@ -452,6 +517,7 @@ mod tests {
             let nodes = views
                 .iter()
                 .map(|view| Proposal {
+                    contrast: false,
                     obs: sphere_mask(&view.camera(), if view.frame == 2 { shift } else { 0 }),
                     level: 2,
                     parent: Some(0),

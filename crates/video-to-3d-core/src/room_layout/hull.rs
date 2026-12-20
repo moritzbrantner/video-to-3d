@@ -4,7 +4,6 @@ use super::*;
 use crate::placement_validation::PlacedMesh;
 mod atlas;
 mod axial;
-mod component;
 mod contact;
 pub(super) use contact::seat_on_surface;
 mod contour;
@@ -385,7 +384,9 @@ pub(super) fn carve(
     };
     let mut removed_vertices = 0;
     let (mesh, score) = if plane.is_none() && profile.is_none() {
-        if let Some((vertices, triangles)) = component::dominant(&mesh.vertices, &mesh.triangles) {
+        if let Some((vertices, triangles)) =
+            mv::component::dominant(&mesh.vertices, &mesh.triangles)
+        {
             let removed = mesh.vertices.len() - vertices.len();
             if let Some((main, quality, check)) = validate_profile(
                 views,

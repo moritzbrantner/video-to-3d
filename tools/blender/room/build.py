@@ -29,6 +29,10 @@ def part_metadata(obj, mesh):
     obj['depth_status'] = ('parallax_refined' if refined else 'flat_patch_also_fits'
                            if (mesh.get('flat') or {}).get('ambiguous') else 'unverified')
     obj['depth_evidence'] = json.dumps(evidence)
+    if mesh.get('topology'):
+        obj['surface_topology'] = mesh['topology']['status']
+    if mesh.get('contrast_frames'):
+        obj['contrast_frames'] = mesh['contrast_frames']
     obj['geometry_origin'] = mesh['origin']
     obj['held_frame'] = mesh['held_frame']
     obj['held_iou'] = mesh['held_iou']

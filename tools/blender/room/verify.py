@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 import sys
 
+import bmesh
 import bpy
 from mathutils import Vector
 
@@ -102,9 +103,49 @@ def check_scene(recipe, bare):
         bpy.context.view_layer.update()
 
 
+def verify_candidate(path, source):
+    """Recheck the downloaded GLB independently of the solver's lattice."""
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    bpy.ops.import_scene.gltf(filepath=str(path))
+    root = bpy.context.scene.objects.get(path.stem)
+    if not root or root.get('surface_topology') != source['topology']['status']:
+        raise ValueError(f'Missing topology metadata in {path.name}')
+    surfaces = [child for child in root.children if child.type == 'MESH']
+    if len(surfaces) != 1 or len(surfaces[0].data.polygons) != len(source['faces']):
+        raise ValueError(f'Changed candidate geometry in {path.name}')
+    if root['surface_topology'] == 'unresolved':
+        return
+    mesh = bmesh.new()
+    try:
+        mesh.from_mesh(surfaces[0].data)
+        if (not mesh.verts or any(not v.is_manifold for v in mesh.verts)
+                or any(not e.is_contiguous for e in mesh.edges)):
+            raise ValueError(f'Invalid surface connections in {path.name}')
+        mesh.verts.ensure_lookup_table()
+        pending = [mesh.verts[0]]
+        seen = set()
+        while pending:
+            vertex = pending.pop()
+            if vertex not in seen:
+                seen.add(vertex)
+                pending.extend(edge.other_vert(vertex) for edge in vertex.link_edges)
+        if len(seen) != len(mesh.verts):
+            raise ValueError(f'Disconnected candidate in {path.name}')
+    finally:
+        mesh.free()
+
+
 def main():
     source, directory = map(Path, sys.argv[sys.argv.index('--')+1:])
     recipe = json.loads(source.read_text())
+    for row in recipe.get('diagnostics', []):
+        for i, part in enumerate(row.get('parts', {}).get('meshes', [])):
+            if 'topology' in part:
+                name = f"part-{row['track']}-{i + 1}"
+                if not name.isascii() or not name.replace('-', '').isalnum():
+                    raise ValueError('Unsafe part identifier')
+                verify_candidate(directory.resolve() / 'parts' / f'{name}.glb', part)
+                print(f'Validated {name}.glb')
     for name in ['furnished', 'empty']:
         for ext in ['glb', 'blend']:
             path = str(directory.resolve() / f'{name}.{ext}')
