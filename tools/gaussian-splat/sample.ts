@@ -71,11 +71,16 @@ try {
       const seeked = wait("seeked");
       video.currentTime = start + i / fps;
       await seeked;
-      context.drawImage(video, (video.videoWidth - w) / 2, (video.videoHeight - h) / 2, w, h, 0, 0, width, height);
-      const image = context.getImageData(0, 0, width, height);
+      // Capture the pixels and presentation timestamp from the same decoded
+      // frame. The video element can still paint an empty canvas on first seek.
       const frame = new VideoFrame(video);
       const time = frame.timestamp / 1e6;
-      frame.close();
+      try {
+        context.drawImage(frame, (video.videoWidth - w) / 2, (video.videoHeight - h) / 2, w, h, 0, 0, width, height);
+      } finally {
+        frame.close();
+      }
+      const image = context.getImageData(0, 0, width, height);
       await saveFrame(time, new Uint8Array(image.data.buffer).toBase64());
     }
   }, { start, fps, count: samples, width, height });

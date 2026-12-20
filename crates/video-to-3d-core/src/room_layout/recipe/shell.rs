@@ -70,6 +70,12 @@ fn ceiling(profiles: &[(f64, f64)], top: f64) -> Option<f64> {
     Some(ends.fold(first.min(second), f64::min))
 }
 
+// Without a measured room, inferred walls can hide the only object
+// from cameras that actually saw it. Keep a separate display surface.
+pub(super) fn object_study(mut modes: impl Iterator<Item = Mode>, grounded: bool) -> bool {
+    !grounded && modes.next() == Some(Mode::Hull) && modes.next().is_none()
+}
+
 pub(super) fn build(
     accepted: &[Candidate],
     aligned_back: Option<&str>,
@@ -91,13 +97,14 @@ pub(super) fn build(
         && accepted
             .iter()
             .all(|a| matches!(a.track.spec.fit, Mode::Sampled | Mode::Hull));
+    let display = small || object_study(accepted.iter().map(|a| a.track.spec.fit), grounded);
     let padding = if small { 0.35 } else { 0.6 };
     let mut min = lo - V::new(padding, padding, 0.);
     let mut max = hi + V::new(padding, padding, 0.);
     let aligned = wall_evidence
         .as_ref()
         .and_then(|e| ceiling(e.profiles, hi.z));
-    let height = if small {
+    let height = if display {
         1.5
     } else if grounded {
         aligned.unwrap_or(hi.z * 1.08)
@@ -135,7 +142,7 @@ pub(super) fn build(
     let initial = outline::Rect { lo: min, hi: max };
     let mut clearances = BTreeMap::new();
     let mut walls = vec![];
-    for angle in [0, 90, -90, 180].into_iter().filter(|_| !small) {
+    for angle in [0, 90, -90, 180].into_iter().filter(|_| !display) {
         let y = depth(angle);
         let back = accepted
             .iter()
@@ -218,7 +225,7 @@ pub(super) fn build(
             format!("{s}-{i}")
         }
     };
-    if small {
+    if display {
         // A tabletop has no measured room boundaries. Keep the display surface
         // and inferred risers separate from every movable, color-sampled prop.
         objects.push(part(
@@ -361,7 +368,7 @@ pub(super) fn build(
             );
         }
     }
-    if !small {
+    if !display {
         for (i, r) in spans.iter().enumerate() {
             let mut slab = part(
                 &name("ceiling", i),
@@ -473,6 +480,14 @@ fn frame_bounds(lo: V, hi: V, direction: V, lens: f64) -> (V, V) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_lone_unanchored_hull_is_an_object_study() {
+        assert!(object_study([Mode::Hull].into_iter(), false));
+        assert!(!object_study([Mode::Hull].into_iter(), true));
+        assert!(!object_study([Mode::Hull, Mode::Hull].into_iter(), false));
+        assert!(!object_study([Mode::Front].into_iter(), false));
+    }
 
     #[test]
     fn ceiling_requires_repeated_elevated_endpoints() {

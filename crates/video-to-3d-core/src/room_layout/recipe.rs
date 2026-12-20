@@ -209,7 +209,13 @@ pub(super) fn assemble(
         (format!("Inferred catalog proposals. Scale assumes a nominal {} mm {}. Hidden faces, finishes and room limits are inferred.", (anchor.model.x*1000.).round(),anchor.label),support_height(&tracks,scale))
     } else {
         let (_, floor) = relative_frame.ok_or("No visible surface to anchor the room")?;
-        (format!("Relative units. The longest dimension of {} is one unit. Room boundaries are inferred.",anchor.id),floor)
+        (
+            format!(
+                "Relative units. The longest dimension of {} is one unit.",
+                anchor.id
+            ),
+            floor,
+        )
     };
     if !surfaces.is_empty() {
         assumption.push_str(" Mask-derived shapes use fitted planes, rotational profiles or carved volumes. Hidden depth and unseen colors are inferred.");
@@ -365,6 +371,12 @@ pub(super) fn assemble(
     }
     for t in &extra_tracks {
         accepted.push(hull_candidate(t, scale, surfaces[t.id].check));
+    }
+    let object_study = shell::object_study(accepted.iter().map(|a| a.track.spec.fit), grounded);
+    if object_study {
+        assumption.push_str(" One object was reconstructed without measured room boundaries. The neutral display surface is inferred.");
+    } else if relative && !tabletop {
+        assumption.push_str(" Room boundaries are inferred.");
     }
     let mut extents = vec![];
     let mut backs = vec![];
@@ -668,7 +680,7 @@ pub(super) fn assemble(
         assumption.push_str(" No exposed wall texture passed the coverage and color checks.");
     }
     Ok(
-        json!({"version":1,"scene":if tabletop {"Tabletop study"}else{"Automatic room"},"source":format!("{} registered cameras · {} semantic tracks",cameras.len(),inventory.tracks.len()),
+        json!({"version":1,"scene":if object_study {"Object study"}else if tabletop {"Tabletop study"}else{"Automatic room"},"source":format!("{} registered cameras · {} semantic tracks",cameras.len(),inventory.tracks.len()),
         "assumption":assumption,"reference":reference,"objects":objects,"transform":transform,"cameras":cameras,
         "diagnostics":diagnostics,"lights":lights,"views":views,"provenance":"Automatic reconstruction • inferred"}),
     )

@@ -14,6 +14,10 @@ type TriangleSurface = (Vec<[f64; 3]>, Vec<[u32; 3]>);
 
 mod export;
 #[cfg(not(target_arch = "wasm32"))]
+mod surround;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use surround::unbounded_surround;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod outlines;
 mod plane;
 pub(crate) mod stereo;

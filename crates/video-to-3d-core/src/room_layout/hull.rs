@@ -226,6 +226,9 @@ pub(super) fn carve(
             mv::View::new(cam, observations[&cam.frame_index]).ok_or("Missing registered mask")
         })
         .collect::<Result<_, _>>()?;
+    if mv::unbounded_surround(&masks) {
+        return Err("The mask surrounds an opening and runs off at least three image edges in every fitting view. No bounded object was observed.".into());
+    }
     let mut result = mv::HullOutcome {
         views: views.iter().map(|v| v.frame).collect(),
         ..Default::default()
