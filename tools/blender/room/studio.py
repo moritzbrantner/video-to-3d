@@ -106,7 +106,7 @@ def room(scene, roots, recipe, out, options):
         save_empty(out/'empty.blend')
 
 
-def viewing_direction(span, sources):
+def viewing_direction(span, sources, meshes):
     angle = .62 if span.z < span.x else .36
     if not sources:
         return Vector((.59, -1, angle)).normalized()
@@ -115,6 +115,21 @@ def viewing_direction(span, sources):
     y = 1 if sources[3] is not None and sources[2] is None else -1
     face_x = any(f is not None for f in sources[:2])
     face_y = any(f is not None for f in sources[2:4])
+    # Show the photographed face with the most repeated details. A silhouette
+    # can guide a preview even when its depth was too uncertain to attach.
+    votes = [0] * 4
+    for mesh in meshes:
+        normal = mesh.get('parallax', {}).get('normal')
+        if normal:
+            for tile, component in enumerate((-normal[0], normal[0], -normal[1], normal[1])):
+                if component > .9 and sources[tile] is not None:
+                    votes[tile] += 1
+    if max(votes) * 2 > sum(votes):
+        tile = votes.index(max(votes))
+        sign = 1 if tile % 2 else -1
+        if tile < 2:
+            return Vector((sign, .48*y, angle)).normalized()
+        return Vector((.48*x, sign, angle)).normalized()
     if face_x and (not face_y or span.y > span.x):
         return Vector((x, .48*y, angle)).normalized()
     return Vector((.48*x, y, angle)).normalized()
@@ -123,6 +138,8 @@ def viewing_direction(span, sources):
 def isolate(scene, roots, out, options, recipe):
     faces = {o['id']: o['params'].get('atlas', {}).get('primary_frames')
              for o in recipe['objects']}
+    details = {row['track']: row['parts']['meshes'] for row in recipe.get('diagnostics', [])
+               if row.get('parts', {}).get('meshes')}
     for root in roots.values():
         visible(root, False)
     scene.camera.data.clip_end = 800
@@ -150,7 +167,7 @@ def isolate(scene, roots, out, options, recipe):
         root.scale *= scale
         root.location = Vector((-center.x, -center.y, -lo.z)) * scale
         target = Vector((0, 0, span.z*scale*.48))
-        direction = viewing_direction(span, faces[key])
+        direction = viewing_direction(span, faces[key], details.get(key, []))
         rotation = (-direction).to_track_quat('-Z', 'Y').inverted()
         distance = 0
         for p in corners:
