@@ -317,8 +317,29 @@ fn carve(
     // A raw intersection can extend well past the surface. Validate the
     // selected mesh after clipping it to the measured relief interval.
     let parallax = parent.map(|parent| parent.measure(samples, &masks, &frames, &mut mesh));
-    let cleanup = connected(&masks, &frames, &mut mesh);
-    let check = mv::mask_iou(&masks[samples.len() / 2], &mesh.vertices, &mesh.triangles);
+    let mut cleanup = connected(&masks, &frames, &mut mesh);
+    if !parallax
+        .as_ref()
+        .is_some_and(|p| p["geometry"]["accepted"] == true)
+    {
+        let eyes = samples
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != samples.len() / 2)
+            .map(|(_, sample)| sample.view.eye);
+        let center =
+            mesh.vertices.iter().map(|&v| V::from(v)).sum::<V>() / mesh.vertices.len() as f64;
+        if mv::footprint::diverse(center, eyes) {
+            let trial = refine_masks(&masks, &frames, &mut mesh, bounds);
+            if trial["accepted"] == true {
+                cleanup = json!({"status":"closed"});
+            }
+            cleanup["boundary"] = trial;
+        } else {
+            cleanup["boundary"] = json!({"accepted":false,"reason":"limited angles"});
+        }
+    }
+    let (check, outline) = mv::check_outline(&masks[samples.len() / 2], &mesh);
     if check < 0.55 {
         return Err("weak reserved silhouette");
     }
@@ -353,9 +374,63 @@ fn carve(
     Ok(
         json!({"vertices":mesh.vertices,"faces":mesh.triangles,"colors":colors,"origin":origin,
         "topology":cleanup,"parallax":parallax,"flat":flat::compare(samples,&masks,&mesh.vertices),
-        "held_frame":outcome.holdout_frame,"held_iou":check,"views":outcome.views,
+        "held_frame":outcome.holdout_frame,"held_iou":check,"check_outline":outline,"views":outcome.views,
         "observations":samples.iter().map(|s|&s.obs.id).collect::<Vec<_>>()}),
     )
+}
+
+fn scores(masks: &[mv::View<'_>], m: &mv::HullMesh) -> [f64; 2] {
+    [
+        hull::training_iou(masks, &m.vertices, &m.triangles),
+        mv::mask_iou(&masks[masks.len() / 2], &m.vertices, &m.triangles),
+    ]
+}
+
+// This is still a silhouette hypothesis. Never replace a shape with
+// measured relief, infer contact, or use the check mask to tune the filter.
+fn refine_masks(
+    masks: &[mv::View<'_>],
+    frames: &[mv::FramePixels<'_>],
+    mesh: &mut mv::HullMesh,
+    bounds: (V, V),
+) -> Value {
+    let mut trial = mv::HullOutcome::default();
+    if let Err(reason) = mv::reconstruct_one(
+        masks,
+        &[],
+        false,
+        &mut trial,
+        frames,
+        mv::Carving::SoftIntersection,
+    ) {
+        return json!({"accepted":false,"reason":reason});
+    }
+    let Some(candidate) = trial.mesh else {
+        return json!({"accepted":false,"reason":"empty"});
+    };
+    let before = scores(masks, mesh);
+    let after = scores(masks, &candidate);
+    let closed = mv::component::single_surface(&candidate.triangles, candidate.vertices.len());
+    let reason = if !closed {
+        "open"
+    } else if candidate.validation.verdict != PlacementVerdict::Accepted {
+        "invalid"
+    } else if !within_parent(&candidate.vertices, bounds, None) {
+        "outside"
+    } else if after[0] < 0.55 || after[0] <= before[0] {
+        "fit"
+    } else if after[1] < 0.55 || after[1] < before[1] {
+        "check"
+    } else {
+        "improved"
+    };
+    let accepted = reason == "improved";
+    let mut report = json!({"accepted":accepted,"reason":reason,"before":before,"after":after});
+    if accepted {
+        report["previous_outline"] = json!(mv::check_outline(&masks[masks.len() / 2], mesh).1);
+        *mesh = candidate;
+    }
+    report
 }
 
 // Do not use topology cleanup as evidence of relief. The original mesh
@@ -382,14 +457,8 @@ fn connected(
     let Some(candidate) = trial.mesh else {
         return json!({"status":"unresolved"});
     };
-    let scores = |m: &mv::HullMesh| {
-        [
-            hull::training_iou(masks, &m.vertices, &m.triangles),
-            mv::mask_iou(&masks[masks.len() / 2], &m.vertices, &m.triangles),
-        ]
-    };
-    let before = scores(mesh);
-    let after = scores(&candidate);
+    let before = scores(masks, mesh);
+    let after = scores(masks, &candidate);
     let closed = mv::component::single_surface(&candidate.triangles, candidate.vertices.len());
     let accepted = closed
         && candidate.validation.verdict == PlacementVerdict::Accepted

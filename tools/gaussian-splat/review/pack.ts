@@ -52,7 +52,7 @@ for (const row of recipe.diagnostics ?? []) {
     // while both camera and source vertices are still in room coordinates.
     const direction = eye?.map((e: number, axis: number) => e -
       mesh.vertices.reduce((sum: number, v: number[]) => sum + v[axis], 0) / mesh.vertices.length);
-    parts.push({ file, direction, local: mesh.local_window, contrastFrames: mesh.contrast_frames,
+    parts.push({ file, direction, outline: mesh.check_outline, local: mesh.local_window, contrastFrames: mesh.contrast_frames,
       blob: bytes.toString("base64"), observations: mesh.observations,
       frame: mesh.held_frame, overlap: mesh.held_iou, flat: mesh.flat, topology: mesh.topology, parallax: mesh.parallax, attachment: mesh.attachment });
   }

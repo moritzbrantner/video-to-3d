@@ -266,6 +266,31 @@ In the viewer, **In place** shows the visible portion of a separate candidate in
 
 On the Freiburg 3 pedestal scan, contrast recovered a fifth candidate. Four original fitting masks determined the outline and an adjusted mask on frame 40 gave 67% check overlap. None of the five passed the depth checks. The teddy retained four candidates. The kitchen gained two candidates on tracks 13 and 36, both consistent with surface markings. Its original two attachments were unchanged. All 27 exported part files across these three development scans had one connected surface, watertight edges and consistent winding in an independent trimesh check. On separate replays of the original office and hotel masks, one candidate in each still failed repair. The Middlebury motorcycle test retained 30 reciprocal matches. Neither image produced additional contrast masks.
 
+### Compare a part with its check image and sensor depth
+
+In `parts.html`, select a part to return to its check image. **Source** shows the input crop. **SAM mask** shows the segmentation. **Current mesh** compares the projected triangles with the mask on the same pixel grid used to compute overlap. Green is shared, orange is absent from the mesh and purple extends past the mask. **Earlier mesh** is available for accepted boundary adjustments. These controls affect the overlay only. The orbit view and download always use the current mesh.
+
+The solver can retry a silhouette candidate when three fitting directions have pairwise angles between 30° and 150°. This limits amplification of image errors during triangulation. It skips meshes with a validated depth adjustment. A separable three-pixel binomial filter and bilinear sampling estimate foreground coverage. Each view must support at least one eighth of the footprint and the two weakest must sum to at least three quarters. The trial must be closed, stay within the parent allowance, pass placement validation, improve mean fitting overlap and preserve check overlap. Both overlaps must reach 55%. The adjustment alone cannot establish contact or relative depth. The same procedure runs on any nested mask track. See `topology.boundary` for the outcome and `check_outline` for the projected row-major runs.
+
+To compare isolated candidate meshes from two runs on the same Freiburg 3 frames, use the libraries and original RGB-D sequence from the object scan instructions below.
+
+```bash
+uv run --script tools/colmap-dense/score_room.py --parts "$before/library" "$after/library" "$sequence" "$run/frames/keyframes.json"
+```
+
+This scores the room-space vertices in each layout before Blender export. It pairs candidates by parent, check frame and observation ID and requires identical check masks. New and removed candidates are listed separately. It uses one camera alignment. Read `common_before` and `common_after` together with total hits and misses. A missed ray contributes no error sample. Sensor rays include occluders and any background inside the mask. This measures visible depth at the check frame only. Neither the sensor nor its trajectory enters reconstruction.
+
+On the Freiburg 3 cabinet development run compared with f96465c, the check image was frame 40. The median and p90 columns are absolute axial depth errors on common hits, in millimetres.
+
+| Candidate | Check overlap | Sensor hits before → after / valid | Common hits | Median | p90 |
+| --- | --- | --- | --- | --- | --- |
+| 1 | 80.4 → 85.3% | 541 → 593 / 1,116 | 541 | 7.32 → 4.64 | 22.17 → 16.54 |
+| 2 | 60.7 → 74.8% | 438 → 573 / 1,014 | 438 | 6.12 → 4.43 | 19.41 → 13.56 |
+| 3 | 83.2 → 86.6% | 360 → 399 / 983 | 360 | 14.32 → 13.62 | 35.45 → 21.71 |
+| 4 | 64.9 → 73.8% | 0 → 0 / 77 | 0 | unavailable | unavailable |
+
+Camera-center RMSE was 12.3 mm. The small differences do not establish absolute accuracy. The fifth candidate stayed unchanged. None of the five has verified clearance. A trial without the three-direction requirement worsened median depth on two office candidates despite better silhouettes. The final replay preserved all seven earlier office meshes and recovered a separate eighth proposal at 55.9% overlap. The original teddy, kitchen and hotel meshes and the two kitchen attachments were unchanged. One office and one hotel candidate still had unresolved topology. These were development inputs. Shared policy sourceRevision was `d3f519264c4de4f086d19a1c704de47fba37c5a4-dirty`.
+
 ### Local depth replay
 
 On the same two-level mask inputs, one of 23 candidate volumes passed the relative depth, topology, contact and texture checks. The kitchen had 15 candidates, the office six and the hotel two. One hotel region and two kitchen regions moved with their surrounding surface at the available resolution. All office and hotel proposals stayed separate. No scene supplied independent ground truth for these small parts.
