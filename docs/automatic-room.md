@@ -307,6 +307,32 @@ A separate check traced sensor rays from 70 intermediate views, excluding part h
 
 Fresh inference reproduced the cached layout. A changed intermediate image fingerprint reverted the fit. All 36 other part meshes across the pedestal, teddy, kitchen, office and hotel were unchanged. The office contraction lacked sufficient camera separation. Only one real example exercised a successful retry. These are development results. Shared policy sourceRevision was `d3f519264c4de4f086d19a1c704de47fba37c5a4-dirty`.
 
+### Aligning the size and position of small parts
+
+Intersecting several silhouettes can leave a mesh smaller than the object. The solver tries a translation and a uniform scale on closed part candidates without an accepted depth adjustment. It keeps the orientation, proportions, triangles and openings. Use the same part search or mask replay on any recording. No category or dimension is required.
+
+Each fitting mask supplies support planes along 64 image directions. The solver includes the full pixel footprint at each edge. It requires four unclipped masks and checks camera spread using the weakest eigenvalue of the average projection onto planes perpendicular to the viewing rays. Values below 1/8 indicate poor depth conditioning. Robust least squares estimates one shared correction. The solver rejects translations above 20% of the part radius and scale changes above 20%. It tests quarter steps against the complete fitting masks, including any holes. Only the best improving fit is evaluated on the reserved image. A decrease there, either overlap below 55%, a parent bounds violation or a failed placement check prevents the update.
+
+See `alignment` on each candidate. **Before alignment** and **Current mesh** in the inspector compare the same reserved mask. The orbit view always uses the exported geometry. Accepted GLBs include `silhouette_scale` and `silhouette_shift` as evidence of the adjustment already applied to the vertices. A better fit supplies no independent evidence of thickness or attachment.
+
+Use the current part filename without its extension for the intermediate-view depth check. Repeat `--visible-part` for additional detached parts. Both libraries need their matching `layout.json` and `furnished.glb`.
+
+```bash
+uv run --script tools/colmap-dense/score_room.py --visible-part part-track-0-5 \
+  "$before/library" "$after/library" "$sequence" "$run/frames/keyframes.json"
+```
+
+The scorer matches by track and reserved observation, fixes a single camera alignment and uses native sensor rays with valid depth between sampled frames. It reports all rays intersecting either candidate under `isolated`. Under `visible`, each candidate is occluded by the first nearer hit on its corresponding furnished mesh. Compare common hits separately from newly visible or lost rays. These images have no independent part labels. Neither visibility nor sensor depth participates in the fit.
+
+| Development case | Reserved IoU | Intermediate views | Median visible error | Mean visible error | Median on shared visible rays |
+|---|---:|---:|---:|---:|---:|
+| Freiburg 3 pedestal, part 1 | 85.3 → 87.9% | 70 | 19.7 → 19.1 mm | 33.6 → 33.1 mm | 19.7 → 18.5 mm |
+| Pedestal, part 3 | 86.6 → 88.7% | 70 | 27.1 → 27.0 mm | 37.2 → 37.0 mm | 27.1 → 26.6 mm |
+| Pedestal, part 5 | 67.2 → 77.2% | 70 | 21.2 → 15.8 mm | 26.7 → 29.8 mm | 21.0 → 12.1 mm |
+| Office, `detail2-track-3` part 1 | 89.7 → 93.5% | 83 | 25.2 → 25.5 mm | 59.4 → 60.6 mm | 25.2 → 26.5 mm |
+
+Part 5 gained 10,893 visible hits overall. Some new hits have large errors. The office poster still has excess thickness. Trials compressing the thinnest axis did not improve the selected fits. Camera-center alignment RMSE was 12.3 mm for the pedestal and 15.0 mm for the office. The lower pull kept its previous mesh because the proposed correction lost reserved overlap. The remaining 33 of 37 candidates, including the kitchen, hotel and teddy meshes, retained their previous vertices and colors. All room geometry and attachments stayed unchanged. Shared convention sourceRevision was `d3f519264c4de4f086d19a1c704de47fba37c5a4-dirty`.
+
 ### Local depth replay
 
 On the same two-level mask inputs, one of 23 candidate volumes passed the relative depth, topology, contact and texture checks. The kitchen had 15 candidates, the office six and the hotel two. One hotel region and two kitchen regions moved with their surrounding surface at the available resolution. All office and hotel proposals stayed separate. No scene supplied independent ground truth for these small parts.

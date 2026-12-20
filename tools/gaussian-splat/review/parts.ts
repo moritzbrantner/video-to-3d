@@ -11,15 +11,16 @@ type Parallax = {
   pairs?: [number, number];
   geometry?: { accepted: boolean; compact?: boolean; closed?: boolean; check_iou?: [number, number]; previous_extent: number; proposed_extent: number };
 };
+type Adjustment = { accepted: boolean; reason?: string; previous_outline?: number[];
+  before?: [number, number]; after?: [number, number] };
 type Part = { frame: number; file: string; observations: string[]; overlap: number; blob: string;
   direction?: [number, number, number];
   outline?: number[];
-  temporal?: { target: string; frames: [number, number, number]; accepted: boolean; reason?: string;
-    runs?: number[]; added?: number; previous_outline?: number[]; before?: [number, number] };
+  temporal?: Adjustment & { target: string; frames: [number, number, number]; runs?: number[]; added?: number };
+  alignment?: Adjustment & { scale?: number };
   local?: boolean;
   contrastFrames?: number[];
-  topology?: { status: "closed" | "repaired" | "unresolved";
-    boundary?: { accepted: boolean; reason: string; previous_outline?: number[]; before?: [number, number]; after?: [number, number] } };
+  topology?: { status: "closed" | "repaired" | "unresolved"; boundary?: Adjustment };
   attachment?: { tiles?: number[]; matched_texels: number; inferred_texels: number };
   parallax?: Parallax; flat?: { fit_iou: number; held_iou: number; ambiguous: boolean } };
 type Neighbor = { id: string; offset: [number, number, number]; blob: string };
@@ -121,11 +122,14 @@ async function showMask(index: number, mode = "SAM mask") {
   const part = node && selected?.frame === frame.frame && selected.observations.includes(node.id) ? selected : undefined;
   const track = selected?.temporal?.accepted ? selected.temporal : undefined;
   const adjustment = part?.temporal?.accepted ? part.temporal : part?.topology?.boundary;
-  const previous = adjustment?.previous_outline;
+  const aligned = part?.alignment?.accepted ? part.alignment : undefined;
+  const history = new Map<string, Adjustment>();
+  if (adjustment?.previous_outline) history.set("Earlier mesh", adjustment);
+  if (aligned?.previous_outline) history.set("Before alignment", aligned);
   const tracked = track && node?.id === track.target ? track : undefined;
-  const outline = mode === "Earlier mesh" ? previous : mode === "Current mesh" ? part?.outline : undefined;
+  const outline = mode === "Current mesh" ? part?.outline : history.get(mode)?.previous_outline;
   if (part?.outline) {
-    for (const label of ["Source", "SAM mask", ...(previous ? ["Earlier mesh"] : []), "Current mesh"]) {
+    for (const label of ["Source", "SAM mask", ...history.keys(), "Current mesh"]) {
       button("comparison", label, label === mode, () => showMask(index, label));
     }
     if (track) button("comparison", "Tracked frame " + track.frames[0], false, () => {
@@ -133,7 +137,7 @@ async function showMask(index: number, mode = "SAM mask") {
       showFrame();
     });
     if (outline) {
-      const overlap = mode === "Earlier mesh" ? adjustment?.before?.[1] : part.overlap;
+      const overlap = history.get(mode)?.before?.[1] ?? part.overlap;
       el("description").textContent = mode + " · " + ((overlap ?? 0) * 100).toFixed(1) +
         "% overlap. Green is shared, orange is missing from the mesh and purple extends beyond the mask.";
     } else if (mode === "Source") {
@@ -266,15 +270,23 @@ function showDepth(part?: Part) {
     lines.push(track.reason === "requested" ? "This mask may be partial. No video retry was supplied." :
       "Video adjustment skipped on frame " + track.frames[0] + " (" + track.reason + ").");
   }
+  const alignment = part.alignment;
+  const percent = (value: number) => (value * 100).toFixed(1) + "%";
+  if (alignment?.accepted && alignment.before && alignment.after && alignment.scale) {
+    lines.push("Fitting the position and uniform scale (" + percent(alignment.scale) +
+      " of the earlier size) changed check overlap from " + percent(alignment.before[1]) +
+      " to " + percent(alignment.after[1]) + ". This cannot establish depth or reveal an opening.");
+  } else if (alignment && alignment.reason !== "limited angles") {
+    lines.push("Kept the previous position and size (" + alignment.reason + ").");
+  }
   const edge = part.topology?.boundary;
   if (edge?.accepted && edge.before && edge.after) {
-    const percent = (value: number) => (value * 100).toFixed(1) + "%";
     lines.push("Allowing for uncertainty at mask edges changed overlap on the check image from " +
       percent(edge.before[1]) + " to " + percent(edge.after[1]) + ". The volume is inferred.");
   } else if (edge?.reason === "limited angles") {
     lines.push("The camera angles were too similar to refine the mask edges safely.");
   } else if (edge) {
-    lines.push("The proposed edge adjustment failed the geometry or image checks. The earlier outline is shown.");
+    lines.push("The proposed edge adjustment failed the geometry or image checks.");
   }
   if (part.topology?.status === "repaired") {
     lines.push("The reconstructed outline was rechecked after repairing its mesh connections." +
