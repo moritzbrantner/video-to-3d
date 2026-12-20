@@ -38,20 +38,29 @@ const groups = [];
 for (const row of recipe.diagnostics ?? []) {
   if (!row.parts) continue;
   const { frames, meshes, ...summary } = row.parts;
-  row.parts = { ...summary, candidates: meshes.length };
+  const refined = meshes.filter((m: { parallax?: { geometry?: { accepted: boolean } } }) =>
+    m.parallax?.geometry?.accepted).length;
+  row.parts = { ...summary, candidates: meshes.length, refined };
   if (!frames.length) continue;
   if (!/^[a-z0-9-]+$/i.test(row.track)) throw new Error("Unsafe track name");
   const parts = [];
   for (const [index, mesh] of meshes.entries()) {
     const file = "parts/part-" + row.track + "-" + (index + 1) + ".glb";
     const bytes = await readFile(join(directory, file));
-    parts.push({ file, blob: bytes.toString("base64"), observations: mesh.observations,
-      frame: mesh.held_frame, overlap: mesh.held_iou, flat: mesh.flat });
+    const eye = recipe.cameras?.find((c: { id: number }) => c.id === mesh.held_frame)?.position;
+    // The exported object's pivot is local. Compute the viewing direction
+    // while both camera and source vertices are still in room coordinates.
+    const direction = eye?.map((e: number, axis: number) => e -
+      mesh.vertices.reduce((sum: number, v: number[]) => sum + v[axis], 0) / mesh.vertices.length);
+    parts.push({ file, direction, blob: bytes.toString("base64"), observations: mesh.observations,
+      frame: mesh.held_frame, overlap: mesh.held_iou, flat: mesh.flat, parallax: mesh.parallax, attachment: mesh.attachment });
   }
-  groups.push({ id: row.track, label: row.label, frames, parts, ...summary });
+  const assembly = parts.some(p => p.attachment) ?
+    (await readFile(join(directory, row.track + ".glb"))).toString("base64") : undefined;
+  groups.push({ id: row.track, label: row.label, frames, parts, refined, assembly, ...summary });
 }
 if (groups.length) {
-  groups.sort((a, b) => b.parts.length - a.parts.length || b.nested - a.nested);
+  groups.sort((a, b) => b.refined - a.refined || b.parts.length - a.parts.length || b.nested - a.nested);
   const images: Record<number, string> = {};
   for (const group of groups) {
     for (const { frame } of group.frames) {

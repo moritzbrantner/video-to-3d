@@ -17,7 +17,7 @@ type Panel = {
 };
 type Diagnostic = {
   label: string; track: string; reason: string; held_iou?: number;
-  parts?: { masks: number; nested: number; tracks: number; candidates: number };
+  parts?: { masks: number; nested: number; tracks: number; candidates: number; refined: number };
   removed_vertices?: number;
   supported?: { posts: number; landmarks: number; previous_check: number };
   seated?: { previous_check: number };
@@ -262,7 +262,7 @@ async function start() {
         if (info?.parts) {
           const p = info.parts;
           desc.textContent += " · " + p.masks + " part masks, " + p.nested + " from deeper crops · " +
-            p.candidates + " of " + p.tracks + " matches passed geometry checks";
+            p.candidates + " of " + p.tracks + " matches passed silhouette checks · " + p.refined + " refined by parallax";
         }
         const plane = info?.plane;
         desc.textContent += plane
