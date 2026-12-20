@@ -61,8 +61,22 @@ pub(super) fn associate<'a>(
     frames: &'a [Vec<Sample<'a>>],
     (lo, hi): (V, V),
 ) -> Vec<Vec<&'a Sample<'a>>> {
-    let mut candidates = vec![];
     let frames = frames.iter().filter(|g| !g.is_empty()).collect::<Vec<_>>();
+    let mut used = BTreeSet::new();
+    let mut matches = window(&frames, (lo, hi), &mut used);
+    let mid = frames.len() / 2;
+    for side in [&frames[..mid], &frames[(mid + 1).min(frames.len())..]] {
+        matches.extend(window(side, (lo, hi), &mut used));
+    }
+    matches
+}
+
+fn window<'a>(
+    frames: &[&'a Vec<Sample<'a>>],
+    (lo, hi): (V, V),
+    used: &mut BTreeSet<&'a String>,
+) -> Vec<Vec<&'a Sample<'a>>> {
+    let mut candidates = vec![];
     if frames.len() < 4 {
         return vec![];
     }
@@ -112,7 +126,6 @@ pub(super) fn associate<'a>(
         }
     }
     candidates.sort_by(|(a, x), (b, y)| b.len().cmp(&a.len()).then(x.total_cmp(y)));
-    let mut used = BTreeSet::new();
     candidates
         .into_iter()
         .filter_map(|(group, _)| {
@@ -180,5 +193,67 @@ mod tests {
             assert!(run(0., false).is_empty());
             assert!(run(0.25, true).is_empty());
         }
+    }
+
+    #[test]
+    fn occlusion_at_the_middle_of_a_pan_does_not_hide_side_tracks() {
+        let views = (0..9)
+            .map(|i| View {
+                frame: i,
+                eye: V::x() * (i as f64 - 4.) * 0.25,
+                rotation: M::identity(),
+                size: [300., 300.],
+                f: 200.,
+                bounds: [0.; 4],
+            })
+            .collect::<Vec<_>>();
+        let nodes = views
+            .iter()
+            .map(|view| {
+                let frame = view.frame;
+                let region = |height: f64, part: usize| {
+                    let ([x, y], _) = project(&view.camera(), [0., height, 4.]).unwrap();
+                    Proposal {
+                        parent: None,
+                        level: 1,
+                        obs: SemanticObservation {
+                            id: format!("{frame}/{part}"),
+                            frame_index: frame,
+                            label: "part".into(),
+                            bbox: [x - 7., y - 7., x + 7., y + 7.],
+                            mask: None,
+                            mask_confidence: None,
+                            detection_confidence: 1.,
+                        },
+                    }
+                };
+                let mut out = vec![region(0., 0)];
+                if frame < 4 {
+                    out.push(region(0.7, 1));
+                }
+                if frame > 4 {
+                    out.push(region(-0.7, 2));
+                }
+                out
+            })
+            .collect::<Vec<_>>();
+        let groups = nodes
+            .iter()
+            .zip(&views)
+            .map(|(nodes, v)| nodes.iter().map(|n| Sample::new(n, v)).collect::<Vec<_>>())
+            .collect::<Vec<_>>();
+        let hits = associate(&groups, (V::new(-1., -1., 3.), V::new(1., 1., 5.)));
+        assert_eq!(
+            hits.iter()
+                .map(|g| (g.len(), g[g.len() / 2].view.frame))
+                .collect::<Vec<_>>(),
+            [(9, 4), (4, 2), (4, 7)]
+        );
+        let ids = hits
+            .iter()
+            .flatten()
+            .map(|s| &s.obs.id)
+            .collect::<BTreeSet<_>>();
+        assert_eq!(ids.len(), 17);
     }
 }

@@ -9,11 +9,12 @@ type Parallax = {
   normal?: [number, number, number];
   shift?: [number, number];
   pairs?: [number, number];
-  geometry?: { accepted: boolean; compact?: boolean; closed?: boolean; previous_extent: number; proposed_extent: number };
+  geometry?: { accepted: boolean; compact?: boolean; closed?: boolean; check_iou?: [number, number]; previous_extent: number; proposed_extent: number };
 };
 type Part = { frame: number; file: string; observations: string[]; overlap: number; blob: string;
   direction?: [number, number, number];
-  attachment?: { matched_texels: number; inferred_texels: number };
+  local?: boolean;
+  attachment?: { tiles?: number[]; matched_texels: number; inferred_texels: number };
   parallax?: Parallax; flat?: { fit_iou: number; held_iou: number; ambiguous: boolean } };
 type Group = { assembly?: string; id: string; label: string; frames: Frame[]; parts: Part[]; tracks: number; masks: number;
   nested: number; rejected: Record<string, number> };
@@ -124,6 +125,7 @@ function showFrame() {
 }
 
 function depthLabel(part: Part) {
+  if (part.attachment) return " · Editable";
   if (part.parallax?.geometry?.accepted) return " · Refined";
   if (part.parallax?.status === "shared depth") return " · Surface";
   return part.flat?.ambiguous ? " · Flat fit" : "";
@@ -154,6 +156,14 @@ function showDepth(part?: Part) {
     depth.textContent = "Depth unverified. " + (messages[d?.status ?? ""] ?? "Only the silhouettes constrain this shape.");
   }
   const lines = [];
+  if (part.local) {
+    lines.push("Only a shorter stretch of the recording matched this detail. Its own middle view was reserved for checking.");
+  }
+  if (d?.geometry?.accepted && d.geometry.check_iou) {
+    const [before, after] = d.geometry.check_iou.map(value => (value * 100).toFixed(1) + "%");
+    lines.push("Check silhouette overlap changed from " + before + " to " + after +
+      ". The rear surface and any gap behind the part are inferred.");
+  }
   if (d?.shift && d.pairs && d.status !== "weak texture match") {
     lines.push("The two fitted depths predict a median image shift of " + d.shift[0].toFixed(2) +
       " px across " + d.pairs[0] + " fitting projections and " + d.shift[1].toFixed(2) +
@@ -166,9 +176,10 @@ function showDepth(part?: Part) {
     lines.push("The cameras saw this surface at a shallow angle. The unseen width is inferred from local mask clearance.");
   }
   if (part.attachment) {
-    const { matched_texels, inferred_texels } = part.attachment;
-    lines.push("The part moves with its parent and can be edited separately. Behind it, " + matched_texels +
-      " texture pixels came from other images and " + inferred_texels + " were filled from nearby colors.");
+    const { matched_texels, inferred_texels, tiles } = part.attachment;
+    const faces = tiles && tiles.length > 1 ? tiles.length + " texture faces" : "one texture face";
+    lines.push("The part moves with its parent and can be edited separately. Repair covered " + faces +
+      ". Other images supplied " + matched_texels + " pixels. Interpolation supplied the remaining " + inferred_texels + ".");
   }
   if (part.flat?.ambiguous) {
     lines.push("A flat patch alone also matches " + Math.round(100 * part.flat.held_iou) +
@@ -271,9 +282,9 @@ function showGroup() {
   el("rejected").textContent = Object.entries(group.rejected).map(([reason, count]) => count + " × " + reason).join(" · ") ||
     "No rejected matches. Unmatched masks stay in the source views.";
   frameSelect.replaceChildren(...group.frames.map(f => new Option("Frame " + f.frame + " · " + f.nodes.length + " masks", String(f.frame))));
-  void showPart(group.parts.find(p => p.parallax?.geometry?.accepted) ?? group.parts[0]);
+  void showPart(group.parts.find(p => p.attachment) ?? group.parts.find(p => p.parallax?.geometry?.accepted) ?? group.parts[0]);
 }
-groupSelect.replaceChildren(...groups.map(g => new Option(g.label + " · " + g.id, g.id)));
+groupSelect.replaceChildren(...groups.map(g => new Option(g.label + " · " + g.id + (g.assembly ? " · Editable detail" : ""), g.id)));
 groupSelect.onchange = showGroup;
 frameSelect.onchange = showFrame;
 showGroup();

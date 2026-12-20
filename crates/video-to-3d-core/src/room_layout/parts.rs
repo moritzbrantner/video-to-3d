@@ -174,6 +174,9 @@ impl<'a> Evidence<'a> {
         }
         groups.sort_by_key(|g| g.first().map(|s| s.view.frame));
         let tracks = correspondence::associate(&groups, a.bounds());
+        let visible = groups.iter().filter_map(|g| g.first()).collect::<Vec<_>>();
+        let middle = visible.get(visible.len() / 2).map(|s| s.view.frame);
+        let mut local = 0;
         let parent = surface
             .as_deref()
             .map(|s| parallax::Parent::new(a, s, records));
@@ -182,7 +185,11 @@ impl<'a> Evidence<'a> {
         let mut failures = BTreeMap::new();
         for observations in &tracks {
             match carve(observations, request, a.bounds(), parent.as_ref()) {
-                Ok(mesh) => {
+                Ok(mut mesh) => {
+                    if Some(observations[observations.len() / 2].view.frame) != middle {
+                        mesh["local_window"] = json!(true);
+                        local += 1;
+                    }
                     meshes.push(mesh);
                     matched.push(observations);
                 }
@@ -203,9 +210,17 @@ impl<'a> Evidence<'a> {
                         Some((s.view.camera(), s.obs, records.get(&s.view.frame)?.root))
                     })
                     .collect::<Vec<_>>();
-                if let Some(receipt) =
-                    hull::detach(atlas, tile as usize, a.bounds(), &fitting, request)
-                {
+                if let Some(receipt) = hull::detach(
+                    atlas,
+                    tile as usize,
+                    a.bounds(),
+                    &fitting,
+                    request,
+                    Some((
+                        samples[samples.len() / 2].view.camera(),
+                        samples[samples.len() / 2].obs,
+                    )),
+                ) {
                     mesh["attachment"] = receipt;
                 }
             }
@@ -223,9 +238,25 @@ impl<'a> Evidence<'a> {
         }).collect::<Vec<_>>();
         Some(
             json!({"model":self.model,"revision":self.revision,"crops":records.len(),"masks":masks,"nested":nested,
-        "tracks":tracks.len(),"rejected":failures,"frames":frames,"meshes":meshes}),
+        "tracks":tracks.len(),"local_matches":local,"rejected":failures,"frames":frames,"meshes":meshes}),
         )
     }
+}
+
+// Only a revalidated, depth-bounded mesh crossing the fitted parent face
+// can extend past that face. Keep all other parent bounds unchanged.
+fn within_parent(vertices: &[[f64; 3]], (lo, hi): (V, V), contact: Option<(usize, f64)>) -> bool {
+    let padding = (hi - lo).max() * 0.06;
+    let limit = |tile| {
+        contact
+            .filter(|&(face, _)| face == tile)
+            .map_or(padding, |(_, depth)| depth.max(padding))
+    };
+    vertices.iter().all(|v| {
+        (0..3).all(|axis| {
+            v[axis] >= lo[axis] - limit(2 * axis) && v[axis] <= hi[axis] + limit(2 * axis + 1)
+        })
+    })
 }
 
 fn carve(
@@ -265,28 +296,25 @@ fn carve(
         mv::Carving::Intersection { clip: None },
     )?;
     let mut mesh = outcome.mesh.take().ok_or("no shared volume")?;
-    let check = outcome.holdout_mask_iou.ok_or("no check view")?;
+    // A raw intersection can extend well past the surface. Validate the
+    // selected mesh after clipping it to the measured relief interval.
+    let parallax = parent.map(|parent| parent.measure(samples, &masks, &frames, &mut mesh));
+    let check = mv::mask_iou(&masks[samples.len() / 2], &mesh.vertices, &mesh.triangles);
     if check < 0.55 {
         return Err("weak reserved silhouette");
     }
     if mesh.validation.verdict == PlacementVerdict::Contradicted {
         return Err("contradicted placement");
     }
-    let padding = (bounds.1 - bounds.0).max() * 0.06;
-    if mesh.vertices.iter().any(|&v| {
-        let p = V::from(v);
-        (p - bounds.0).min() < -padding || (bounds.1 - p).min() < -padding
-    }) {
+    let contact = parallax.as_ref().and_then(|d| {
+        Some((
+            d["contact_tile"].as_u64()? as usize,
+            d["offset"].as_f64()? + d["geometry"]["margin"].as_f64()? + d["step"].as_f64()?,
+        ))
+    });
+    if !within_parent(&mesh.vertices, bounds, contact) {
         return Err("outside parent extent");
     }
-    let parallax = parent.map(|parent| parent.measure(samples, &masks, &frames, &mut mesh));
-    if mesh.vertices.iter().any(|&v| {
-        let p = V::from(v);
-        (p - bounds.0).min() < -padding || (bounds.1 - p).min() < -padding
-    }) {
-        return Err("refined part outside parent extent");
-    }
-    let check = mv::mask_iou(&masks[samples.len() / 2], &mesh.vertices, &mesh.triangles);
     outcome.holdout_mask_iou = Some(check);
     let sources = samples
         .iter()
@@ -314,6 +342,22 @@ fn carve(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn relief_only_extends_the_measured_side_within_its_uncertainty() {
+        let bounds = (-V::repeat(0.5), V::repeat(0.5));
+        for face in 0..6 {
+            let axis = face / 2;
+            let sign = if face % 2 == 0 { -1. } else { 1. };
+            let p = V::ith(axis, sign * 0.58);
+            let accepted = |p: V, f| within_parent(&[p.into()], bounds, Some((f, 0.09)));
+            assert!(!within_parent(&[p.into()], bounds, None));
+            assert!(accepted(p, face));
+            assert!(!accepted(p, face ^ 1));
+            assert!(!accepted(p * 1.1, face));
+            assert!(!accepted(p + V::ith((axis + 1) % 3, 0.59), face));
+        }
+    }
+
     fn source() -> (SemanticFrame, SemanticObservation) {
         let frame = SemanticFrame {
             frame_index: 7,

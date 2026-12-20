@@ -529,7 +529,20 @@ pub(crate) fn reconstruct_one(
         };
         let step = span * 1.5 / (resolution as f64 - 3.);
         let offset = (resolution - 1) as f64 / 2.;
+        #[cfg(not(target_arch = "wasm32"))]
+        let grid = match carving {
+            Carving::Intersection { clip: Some(band) }
+                if band.max.is_finite() && band.taper.is_none() =>
+            {
+                section::grid(&fit, band, resolution)
+            }
+            _ => None,
+        };
         let world = |p: [f64; 3]| -> [f64; 3] {
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(ref grid) = grid {
+                return grid.point(p, offset);
+            }
             (center
                 + step
                     * (right * (p[0] - offset)
@@ -560,9 +573,14 @@ pub(crate) fn reconstruct_one(
                                     let depth = band.normal.dot(&Vector3::from(point));
                                     depth >= band.min
                                         && depth <= band.max
-                                        && band.taper.map_or(inside == available, |t| {
-                                            t.contains(point, &fit)
-                                        })
+                                        && band.taper.map_or(
+                                            if grid.is_some() {
+                                                inside * 5 >= fit.len() * 4
+                                            } else {
+                                                inside == available
+                                            },
+                                            |t| t.contains(point, &fit),
+                                        )
                                 })
                             }
                         };
@@ -570,9 +588,13 @@ pub(crate) fn reconstruct_one(
             }
         }
         #[cfg(not(target_arch = "wasm32"))]
-        if let Carving::Intersection {
-            clip: Some(DepthInterval { taper: Some(_), .. }),
-        } = carving
+        if grid.is_some()
+            || matches!(
+                carving,
+                Carving::Intersection {
+                    clip: Some(DepthInterval { taper: Some(_), .. }),
+                }
+            )
         {
             section::smooth_section(&mut occupied, resolution);
         }
