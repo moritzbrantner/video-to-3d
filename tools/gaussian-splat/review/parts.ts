@@ -4,9 +4,20 @@ import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 
 type Region = { id: string; parent: number | null; level: number; runs: number[]; bounds: number[] };
 type Frame = { frame: number; width: number; height: number; nodes: Region[] };
+type Parallax = {
+  status: string;
+  normal?: [number, number, number];
+  shift?: [number, number];
+  pairs?: [number, number];
+  geometry?: { accepted: boolean; compact?: boolean; closed?: boolean; check_iou?: [number, number]; previous_extent: number; proposed_extent: number };
+};
 type Part = { frame: number; file: string; observations: string[]; overlap: number; blob: string;
-  flat?: { fit_iou: number; held_iou: number; ambiguous: boolean } };
-type Group = { id: string; label: string; frames: Frame[]; parts: Part[]; tracks: number; masks: number;
+  direction?: [number, number, number];
+  local?: boolean;
+  attachment?: { tiles?: number[]; matched_texels: number; inferred_texels: number };
+  parallax?: Parallax; flat?: { fit_iou: number; held_iou: number; ambiguous: boolean } };
+type Neighbor = { id: string; offset: [number, number, number]; blob: string };
+type Group = { neighbors: Neighbor[]; assembly?: string; id: string; label: string; frames: Frame[]; parts: Part[]; tracks: number; masks: number;
   nested: number; rejected: Record<string, number> };
 const el = (id: string) => document.getElementById(id)!;
 const { groups, images }: { groups: Group[]; images: Record<number, string> } = JSON.parse(el("payload").textContent!);
@@ -22,6 +33,12 @@ const camera = new THREE.PerspectiveCamera(36, 4 / 3, .001, 10);
 const orbit = new OrbitControls(camera, renderer.domElement);
 const draw = () => renderer.render(scene, camera);
 orbit.addEventListener("change", draw);
+const clay = new THREE.MeshStandardMaterial({ color: 0xc2cacc, roughness: .8 });
+el("shape").onclick = () => {
+  scene.overrideMaterial = scene.overrideMaterial ? null : clay;
+  el("shape").setAttribute("aria-pressed", String(!!scene.overrideMaterial));
+  draw();
+};
 const key = new THREE.DirectionalLight(0xfff8ec, 2.4);
 key.position.set(1, 2, 2);
 scene.add(key, new THREE.HemisphereLight(0xfafcff, 0xaba7a1, 1.65));
@@ -30,6 +47,7 @@ let frame: Frame;
 let model: THREE.Group | undefined;
 let selected: Part | undefined;
 let version = 0;
+let modelVersion = 0;
 
 function button(container: string, text: string, active: boolean, action: () => void) {
   const b = document.createElement("button");
@@ -107,22 +125,107 @@ function showFrame() {
   void showMask(mask);
 }
 
+function depthLabel(part: Part) {
+  if (part.attachment) return " · Editable";
+  if (part.parallax?.geometry?.accepted) return " · Refined";
+  if (part.parallax?.status === "shared depth") return " · Surface";
+  return part.flat?.ambiguous ? " · Flat fit" : "";
+}
+
+function showDepth(part?: Part) {
+  const d = part?.parallax;
+  const depth = el("depth");
+  el("evidence").hidden = !part;
+  depth.dataset.refined = String(!!d?.geometry?.accepted);
+  depth.textContent = "";
+  if (!part) return;
+  const messages: Record<string, string> = {
+    "no local plane": "No broad surface behind the mask provides a reliable reference.",
+    "limited baseline": "Too few views provide a clear side angle.",
+    "weak texture match": "The detail or its surroundings could not be matched reliably.",
+    "search boundary": "The best match fell at the edge of the depth search.",
+    "weak separation": "The relative motion is too small or inconsistent to establish depth.",
+    "check disagrees": "The check image disagrees with the estimated separation.",
+    "behind surrounding pixels": "The detail appears farther away than its surroundings.",
+    "shared depth": "This region moves with the surrounding surface. The volume shown here may be a flat marking.",
+    raised: "The detail appears raised, but the revised mesh failed validation.",
+  };
+  if (d?.geometry?.accepted) {
+    const reduction = Math.round(100 * (1 - d.geometry.proposed_extent / d.geometry.previous_extent));
+    depth.textContent = "Relative motion supports a raised detail. The revised mesh is " + reduction + "% thinner.";
+  } else {
+    depth.textContent = "Depth unverified. " + (messages[d?.status ?? ""] ?? "Only the silhouettes constrain this shape.");
+  }
+  const lines = [];
+  if (part.local) {
+    lines.push("Only a shorter stretch of the recording matched this detail. Its own middle view was reserved for checking.");
+  }
+  if (d?.geometry?.accepted && d.geometry.check_iou) {
+    const [before, after] = d.geometry.check_iou.map(value => (value * 100).toFixed(1) + "%");
+    lines.push("Check silhouette overlap changed from " + before + " to " + after +
+      ". The rear surface and any gap behind the part are inferred.");
+  }
+  if (d?.shift && d.pairs && d.status !== "weak texture match") {
+    lines.push("The two fitted depths predict a median image shift of " + d.shift[0].toFixed(2) +
+      " px across " + d.pairs[0] + " fitting projections and " + d.shift[1].toFixed(2) +
+      " px across " + d.pairs[1] + " projections into check frame " + part.frame + ".");
+  }
+  if (d?.geometry?.closed === false) {
+    lines.push("The revised mesh did not form one closed surface. The original candidate is shown.");
+  }
+  if (d?.geometry?.accepted && d.geometry.compact) {
+    lines.push("The cameras saw this surface at a shallow angle. The unseen width is inferred from local mask clearance.");
+  }
+  if (part.attachment) {
+    const { matched_texels, inferred_texels, tiles } = part.attachment;
+    const faces = tiles && tiles.length > 1 ? tiles.length + " texture faces" : "one texture face";
+    lines.push("The part moves with its parent and can be edited separately. Repair covered " + faces +
+      ". Other images supplied " + matched_texels + " pixels. Interpolation supplied the remaining " + inferred_texels + ".");
+  }
+  if (part.flat?.ambiguous) {
+    lines.push("A flat patch alone also matches " + Math.round(100 * part.flat.held_iou) +
+      "% of the check silhouette. This test ignores the surrounding surface.");
+  } else {
+    lines.push("The flat patch test was inconclusive.");
+  }
+  el("motion").textContent = lines.join(" ");
+}
+
+function dispose(root: THREE.Group) {
+  root.traverse(o => {
+    if (!(o instanceof THREE.Mesh)) return;
+    o.geometry.dispose();
+    for (const m of [o.material].flat()) {
+      m.map?.dispose();
+      m.dispose();
+    }
+  });
+}
+
+function placement(root: THREE.Object3D, detail: THREE.Object3D, state: string) {
+  for (const child of root.children) child.visible = state !== "Isolated" || child === detail;
+  detail.visible = state !== "Removed";
+  el("placement").replaceChildren();
+  for (const label of ["Attached", "Isolated", "Removed"]) {
+    button("placement", label, label === state, () => placement(root, detail, label));
+  }
+  draw();
+}
+
 async function showPart(part?: Part) {
+  const token = ++modelVersion;
   selected = part;
+  el("placement").replaceChildren();
   if (model) {
     scene.remove(model);
-    model.traverse(o => {
-      if (!(o instanceof THREE.Mesh)) return;
-      o.geometry.dispose();
-      for (const m of [o.material].flat()) m.dispose();
-    });
+    dispose(model);
     model = undefined;
   }
   draw();
   el("parts").replaceChildren();
-  group.parts.forEach((p, i) => button("parts", "Part " + (i+1) + (p.flat?.ambiguous ? " · Flat fit" : ""),
+  group.parts.forEach((p, i) => button("parts", "Part " + (i+1) + depthLabel(p),
     part === p, () => showPart(p)));
-  el("depth").textContent = "";
+  showDepth(part);
   if (!part) {
     el("result").textContent = "No part passed the multi-view checks for this object.";
     showFrame();
@@ -130,11 +233,6 @@ async function showPart(part?: Part) {
   }
   frameSelect.value = String(part.frame);
   showFrame();
-  const flat = part.flat;
-  el("depth").textContent = flat?.ambiguous ?
-    "A flat patch also fits. This may be a surface marking. Check overlap for the flat patch was " +
-    Math.round(100 * flat.held_iou) + "%." :
-    "Depth unverified. The flat patch test was inconclusive.";
   el("result").textContent = Math.round(100 * part.overlap) + "% mask overlap on frame " + part.frame +
     " · " + (part.observations.length - 1) + " fitting views · ";
   const link = document.createElement("a");
@@ -142,16 +240,45 @@ async function showPart(part?: Part) {
   link.download = "";
   link.textContent = "Download GLB";
   el("result").append(link);
-  const gltf = await new GLTFLoader().parseAsync(Uint8Array.from(atob(part.blob), c => c.charCodeAt(0)).buffer, "");
-  if (part !== selected) return;
+  const assembly = part.attachment && group.assembly;
+  const parse = (data: string) => new GLTFLoader().parseAsync(Uint8Array.from(atob(data), c => c.charCodeAt(0)).buffer, "");
+  const neighbors = assembly ? group.neighbors : [];
+  const [gltf, ...context] = await Promise.all([parse(assembly || part.blob), ...neighbors.map(n => parse(n.blob))]);
+  if (token !== modelVersion) {
+    dispose(gltf.scene);
+    for (const item of context) dispose(item.scene);
+    return;
+  }
   model = gltf.scene;
-  const box = new THREE.Box3().setFromObject(model);
+  const root = model.getObjectByName(group.id);
+  const number = group.parts.indexOf(part) + 1;
+  const detail = root?.children.find(o => o.userData.component === "segmented_part" && o.userData.part_number === number);
+  if (assembly && !detail) throw new Error("Missing attached geometry");
+  context.forEach(({ scene }, i) => {
+    const [x, y, z] = neighbors[i].offset;
+    scene.position.set(x, z, -y);
+    root?.add(scene);
+  });
+  model.updateMatrixWorld(true);
+  const box = new THREE.Box3().setFromObject(detail ?? model);
   const scale = 1 / box.getSize(new THREE.Vector3()).length();
   model.scale.multiplyScalar(scale);
   model.position.sub(box.getCenter(new THREE.Vector3()).multiplyScalar(scale));
   scene.add(model);
   orbit.target.set(0, 0, 0);
-  camera.position.set(.9, .55, 1.55);
+  if (root && detail) placement(root, detail, "Attached");
+  const [x, y, z] = part.parallax?.normal ?? [0, -1, 0];
+  const normal = new THREE.Vector3(x, z, -y);
+  const tangent = Math.abs(z) > .9 ? new THREE.Vector3(1, 0, 0) : new THREE.Vector3(-y, 0, -x);
+  // Open the detail from the same direction as its check image.
+  if (part.direction) {
+    const [ex, ey, ez] = part.direction;
+    camera.position.set(ex, ez, -ey).setLength(1.8);
+  } else {
+    camera.position.copy(normal).multiplyScalar(1.55).addScaledVector(tangent, .9);
+    camera.position.y += .35 * (z < 0 ? -1 : 1);
+  }
+  key.position.copy(camera.position).add(new THREE.Vector3(1, 1, 0));
   orbit.update();
   draw();
 }
@@ -159,13 +286,14 @@ async function showPart(part?: Part) {
 function showGroup() {
   group = groups[groupSelect.selectedIndex];
   el("summary").textContent = group.masks + " masks across views · " + group.nested + " from nested crops · " +
-    group.parts.length + " of " + group.tracks + " multi-view matches passed";
+    group.parts.length + " of " + group.tracks + " multi-view matches passed" +
+    (group.neighbors.length ? " · Separate region shown with the object · " + group.neighbors.map(n => n.id).join(", ") : "");
   el("rejected").textContent = Object.entries(group.rejected).map(([reason, count]) => count + " × " + reason).join(" · ") ||
     "No rejected matches. Unmatched masks stay in the source views.";
   frameSelect.replaceChildren(...group.frames.map(f => new Option("Frame " + f.frame + " · " + f.nodes.length + " masks", String(f.frame))));
-  void showPart(group.parts[0]);
+  void showPart(group.parts.find(p => p.attachment) ?? group.parts.find(p => p.parallax?.geometry?.accepted) ?? group.parts[0]);
 }
-groupSelect.replaceChildren(...groups.map(g => new Option(g.label + " · " + g.id, g.id)));
+groupSelect.replaceChildren(...groups.map(g => new Option(g.label + " · " + g.id + (g.assembly ? " · Editable detail" : ""), g.id)));
 groupSelect.onchange = showGroup;
 frameSelect.onchange = showFrame;
 showGroup();

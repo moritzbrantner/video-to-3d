@@ -102,6 +102,11 @@ impl<'a> View<'a> {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn pixels(&self) -> &[bool] {
+        &self.mask
+    }
+
     fn pixel(&self, xyz: [f64; 3]) -> Option<usize> {
         let ([u, v], _) = project(self.cam, xyz)?;
         if !(u >= 0. && v >= 0. && u < self.width as f64 && v < self.height as f64) {
@@ -333,7 +338,7 @@ pub fn reconstruct_hulls_with_frames(
         .collect()
 }
 
-fn ray_at(camera: &FrameCamera, pixel: [f64; 2]) -> Vector3<f64> {
+pub(crate) fn ray_at(camera: &FrameCamera, pixel: [f64; 2]) -> Vector3<f64> {
     let [right, down, forward] = camera_axes(camera);
     forward
         + right * ((pixel[0] - camera.principal_point[0]) / camera.focal_pixels)
@@ -403,9 +408,24 @@ pub(crate) enum Carving {
     Consensus,
     #[cfg(not(target_arch = "wasm32"))]
     Intersection {
-        floor: Option<f64>,
+        clip: Option<DepthInterval>,
     },
 }
+
+/// Permitted signed coordinates along a unit normal in the camera gauge.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy)]
+pub(crate) struct DepthInterval {
+    pub normal: Vector3<f64>,
+    pub min: f64,
+    pub max: f64,
+    pub taper: Option<Taper>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+mod section;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use section::Taper;
 
 pub(crate) fn reconstruct_one(
     views: &[View<'_>],
@@ -499,9 +519,30 @@ pub(crate) fn reconstruct_one(
             .unwrap_or(reference.obs.bbox);
         let pixel_extent = (mask_bounds[2] - mask_bounds[0]).max(mask_bounds[3] - mask_bounds[1]);
         let resolution = (pixel_extent * 1.5).ceil().clamp(40., 88.) as usize;
+        // Thin sections need the full grid to avoid gaps at pixel boundaries.
+        #[cfg(not(target_arch = "wasm32"))]
+        let resolution = match carving {
+            Carving::Intersection {
+                clip: Some(DepthInterval { taper: Some(_), .. }),
+            } => 88,
+            _ => resolution,
+        };
         let step = span * 1.5 / (resolution as f64 - 3.);
         let offset = (resolution - 1) as f64 / 2.;
+        #[cfg(not(target_arch = "wasm32"))]
+        let grid = match carving {
+            Carving::Intersection { clip: Some(band) }
+                if band.max.is_finite() && band.taper.is_none() =>
+            {
+                section::grid(&fit, band, resolution)
+            }
+            _ => None,
+        };
         let world = |p: [f64; 3]| -> [f64; 3] {
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(ref grid) = grid {
+                return grid.point(p, offset);
+            }
             (center
                 + step
                     * (right * (p[0] - offset)
@@ -527,12 +568,35 @@ pub(crate) fn reconstruct_one(
                         && match carving {
                             Carving::Consensus => inside * 5 >= available * 4,
                             #[cfg(not(target_arch = "wasm32"))]
-                            Carving::Intersection { floor } => {
-                                inside == available && floor.is_none_or(|z| point[2] >= z)
+                            Carving::Intersection { clip } => {
+                                clip.map_or(inside == available, |band| {
+                                    let depth = band.normal.dot(&Vector3::from(point));
+                                    depth >= band.min
+                                        && depth <= band.max
+                                        && band.taper.map_or(
+                                            if grid.is_some() {
+                                                inside * 5 >= fit.len() * 4
+                                            } else {
+                                                inside == available
+                                            },
+                                            |t| t.contains(point, &fit),
+                                        )
+                                })
                             }
                         };
                 }
             }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if grid.is_some()
+            || matches!(
+                carving,
+                Carving::Intersection {
+                    clip: Some(DepthInterval { taper: Some(_), .. }),
+                }
+            )
+        {
+            section::smooth_section(&mut occupied, resolution);
         }
         let (vertices, triangles) = surface_nets(&occupied, resolution, world);
         #[cfg(not(target_arch = "wasm32"))]

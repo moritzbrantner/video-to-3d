@@ -5,12 +5,13 @@ use catalog::{depth, right, Candidate};
 mod backing;
 mod paint;
 mod recess;
+mod remainder;
 mod shell;
 mod uprights;
 mod wall_patch;
 
 pub(super) struct Scene<'a> {
-    pub parts: Option<&'a parts::Evidence>,
+    pub parts: Option<&'a parts::Evidence<'a>>,
     pub aligned_back: Option<&'a str>,
     pub regions: &'a [crate::SurfaceEvidenceRegion],
     pub landmarks: &'a [[f64; 3]],
@@ -346,6 +347,25 @@ pub(super) fn assemble(
     } else {
         BTreeMap::new()
     };
+    let recovered = if relative {
+        remainder::recover(&accepted, inventory, &evidence, &mut diagnostics)
+    } else {
+        vec![]
+    };
+    let mut differences = BTreeMap::new();
+    let mut extra_tracks = vec![];
+    for extra in recovered {
+        let id = extra.track.id;
+        differences.insert(
+            id,
+            json!({"inner":extra.inner,"observations":extra.sources}),
+        );
+        surfaces.insert(id, extra.surface);
+        extra_tracks.push(extra.track);
+    }
+    for t in &extra_tracks {
+        accepted.push(hull_candidate(t, scale, surfaces[t.id].check));
+    }
     let mut extents = vec![];
     let mut backs = vec![];
     let mut profiles = vec![];
@@ -464,8 +484,10 @@ pub(super) fn assemble(
         if let Some(info) = completion.diagnostics.remove(a.track.id) {
             row["backing"] = info;
         }
-        if let Some(proposals) = parts {
-            if let Some(report) = proposals.reconstruct(a, request) {
+        if let Some(info) = differences.remove(a.track.id) {
+            row["remainder"] = info;
+        } else if let Some(proposals) = parts {
+            if let Some(report) = proposals.reconstruct(a, request, surfaces.get_mut(a.track.id)) {
                 row["parts"] = report;
             }
         }

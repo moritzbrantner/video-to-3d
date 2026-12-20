@@ -17,7 +17,7 @@ type Panel = {
 };
 type Diagnostic = {
   label: string; track: string; reason: string; held_iou?: number;
-  parts?: { masks: number; nested: number; tracks: number; candidates: number };
+  parts?: { masks: number; nested: number; tracks: number; candidates: number; refined: number };
   removed_vertices?: number;
   supported?: { posts: number; landmarks: number; previous_check: number };
   seated?: { previous_check: number };
@@ -33,6 +33,8 @@ type Diagnostic = {
   plane?: { surface_detail?: boolean; panel?: Panel; span?: { check: number; coverage: number }; landmarks: number; back_landmarks: number; contour?: boolean; floor_contact?: boolean; occluded_frames?: number[] };
   backing?: { front_iou?: number; reason?: string; neighbors?: number; matching?: number; checked?: number; floor_contact?: boolean };
   partial_frames?: number[];
+  remainder?: { inner: string; observations: string[] };
+  remainder_error?: string;
 };
 type Camera = { id: number; position: Point; forward: Point };
 type Layer = {
@@ -67,6 +69,7 @@ async function start() {
     for (const d of omitted) {
       const row = document.createElement("p");
       row.textContent = d.track + " · " + d.label + " · " + d.reason +
+        (d.remainder_error ? " · Mask difference rejected · " + d.remainder_error : "") +
         (d.held_iou === undefined ? "" : " · check overlap " + Math.round(100 * d.held_iou) + "%");
       details.append(row);
     }
@@ -262,7 +265,7 @@ async function start() {
         if (info?.parts) {
           const p = info.parts;
           desc.textContent += " · " + p.masks + " part masks, " + p.nested + " from deeper crops · " +
-            p.candidates + " of " + p.tracks + " matches passed geometry checks";
+            p.candidates + " of " + p.tracks + " matches passed silhouette checks · " + p.refined + " refined by parallax";
         }
         const plane = info?.plane;
         desc.textContent += plane
@@ -334,6 +337,10 @@ async function start() {
         if (plane?.floor_contact || backing?.floor_contact) desc.textContent += " · Inferred floor contact";
         if (plane?.occluded_frames?.length) {
           desc.textContent += " · Partial occlusion in frames " + plane.occluded_frames.join(", ");
+        }
+        if (info?.remainder) {
+          desc.textContent += " · Separate region after subtracting " + info.remainder.inner +
+            " in " + info.remainder.observations.length + " views · Overlap measures this region only";
         }
         if (info?.partial_frames?.length) {
           desc.textContent += " · Partial views omitted " + info.partial_frames.join(", ");

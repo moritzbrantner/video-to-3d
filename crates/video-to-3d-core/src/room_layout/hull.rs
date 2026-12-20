@@ -17,7 +17,7 @@ mod prism;
 mod span;
 mod sweep;
 type Mesh = (Vec<[f64; 3]>, Vec<[u32; 3]>);
-pub(super) use atlas::tile_uv;
+pub(super) use atlas::{detach, tile_uv};
 pub(super) use planar::Solid;
 pub(super) use sweep::attach;
 #[cfg(test)]
@@ -258,7 +258,12 @@ pub(super) fn carve(
             &mut result,
             &frames,
             mv::Carving::Intersection {
-                floor: constraints.floor,
+                clip: constraints.floor.map(|min| mv::DepthInterval {
+                    normal: V::z(),
+                    min,
+                    max: f64::INFINITY,
+                    taper: None,
+                }),
             },
         )
     };
@@ -478,7 +483,11 @@ pub(super) fn carve(
     ))
 }
 
-fn training_iou(masks: &[mv::View<'_>], vertices: &[[f64; 3]], faces: &[[u32; 3]]) -> f64 {
+pub(super) fn training_iou(
+    masks: &[mv::View<'_>],
+    vertices: &[[f64; 3]],
+    faces: &[[u32; 3]],
+) -> f64 {
     masks
         .iter()
         .enumerate()

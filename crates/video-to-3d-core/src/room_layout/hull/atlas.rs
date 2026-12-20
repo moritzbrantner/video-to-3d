@@ -118,6 +118,13 @@ fn fill_gaps(tile: &mut [[u8; 4]], side: usize) {
     }
 }
 
+fn tile_coord(i: usize) -> f64 {
+    ((i as f64 + 0.5 - BORDER as f64) / (TILE - 2 * BORDER) as f64).clamp(0.001, 0.999)
+}
+
+mod detach;
+pub(in crate::room_layout) use detach::detach;
+
 pub(super) fn paint(
     vertices: &[[f64; 3]],
     views: &[View],
@@ -154,7 +161,6 @@ pub(super) fn paint(
             V::from(vertices[d as usize]) - a,
         );
         let (x0, y0) = (tile % 3 * TILE, tile / 3 * TILE);
-        let side = (TILE - 2 * BORDER) as f64;
         uv.extend(tile_uv(tile, TILE, BORDER));
         let mut ranked: Vec<_> = sources
             .iter()
@@ -166,7 +172,6 @@ pub(super) fn paint(
         if ranked.is_empty() {
             continue;
         }
-        let coord = |i: usize| ((i as f64 + 0.5 - BORDER as f64) / side).clamp(0.001, 0.999);
         let glancing = |s: &Source<'_>| {
             let ray = s.view.eye - (a + (u + v) * 0.5);
             u.cross(&v).normalize().dot(&ray.normalize()) < 0.4
@@ -182,7 +187,7 @@ pub(super) fn paint(
         let mut tile_pixels = vec![];
         for y in 0..TILE {
             for x in 0..TILE {
-                let p = a + u * coord(x) + v * coord(y);
+                let p = a + u * tile_coord(x) + v * tile_coord(y);
                 samples.clear();
                 for &(_, s) in &ranked {
                     if let Some(rgb) = s.color(p) {

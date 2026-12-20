@@ -9,6 +9,7 @@ use crate::{
 };
 mod correspondence;
 mod flat;
+mod parallax;
 
 #[derive(Deserialize)]
 struct Report {
@@ -37,10 +38,15 @@ struct Proposal {
     parent: Option<usize>,
 }
 
-pub(super) struct Evidence {
+struct Crop<'a> {
+    root: &'a SemanticObservation,
+    nodes: Vec<Proposal>,
+}
+
+pub(super) struct Evidence<'a> {
     model: String,
     revision: String,
-    by_track: BTreeMap<String, BTreeMap<usize, Vec<Proposal>>>,
+    by_track: BTreeMap<String, BTreeMap<usize, Crop<'a>>>,
 }
 
 fn read_nodes(
@@ -94,8 +100,8 @@ fn read_nodes(
     Ok(proposals)
 }
 
-impl Evidence {
-    pub fn read(text: &str, inventory: &SemanticInventoryArtifact) -> Result<Self, String> {
+impl<'a> Evidence<'a> {
+    pub fn read(text: &str, inventory: &'a SemanticInventoryArtifact) -> Result<Self, String> {
         let report: Report = serde_json::from_str(text).map_err(|e| e.to_string())?;
         if report.version != 1 || report.model.is_empty() || report.revision.is_empty() {
             return Err("Invalid nested mask provider".into());
@@ -133,7 +139,13 @@ impl Evidence {
                 .by_track
                 .entry((*track).clone())
                 .or_default()
-                .insert(frame.frame_index, checked)
+                .insert(
+                    frame.frame_index,
+                    Crop {
+                        root: parent,
+                        nodes: checked,
+                    },
+                )
                 .is_some()
             {
                 return Err("Duplicate part proposal frame".into());
@@ -146,11 +158,12 @@ impl Evidence {
         &self,
         a: &catalog::Candidate,
         request: &ReconstructionRequest,
+        surface: Option<&mut hull::Surface>,
     ) -> Option<Value> {
         let records = self.by_track.get(a.track.id)?;
         let mut groups = vec![];
         for v in a.track.views.iter().chain([&a.track.held]) {
-            if let Some(nodes) = records.get(&v.frame) {
+            if let Some(Crop { nodes, .. }) = records.get(&v.frame) {
                 groups.push(
                     nodes
                         .iter()
@@ -161,32 +174,96 @@ impl Evidence {
         }
         groups.sort_by_key(|g| g.first().map(|s| s.view.frame));
         let tracks = correspondence::associate(&groups, a.bounds());
+        let visible = groups.iter().filter_map(|g| g.first()).collect::<Vec<_>>();
+        let middle = visible.get(visible.len() / 2).map(|s| s.view.frame);
+        let mut local = 0;
+        let parent = surface
+            .as_deref()
+            .map(|s| parallax::Parent::new(a, s, records));
         let mut meshes = vec![];
+        let mut matched = vec![];
         let mut failures = BTreeMap::new();
         for observations in &tracks {
-            match carve(observations, request, a.bounds()) {
-                Ok(mesh) => meshes.push(mesh),
+            match carve(observations, request, a.bounds(), parent.as_ref()) {
+                Ok(mut mesh) => {
+                    if Some(observations[observations.len() / 2].view.frame) != middle {
+                        mesh["local_window"] = json!(true);
+                        local += 1;
+                    }
+                    meshes.push(mesh);
+                    matched.push(observations);
+                }
                 Err(why) => *failures.entry(why).or_insert(0usize) += 1,
             }
         }
-        let masks = records.values().map(Vec::len).sum::<usize>();
-        let nested = records.values().flatten().filter(|n| n.level > 1).count();
-        let frames=records.iter().filter(|(_,nodes)|!nodes.is_empty()).map(|(&frame,nodes)| {
+        if let Some(atlas) = surface.and_then(|s| s.atlas.as_mut()) {
+            for (mesh, samples) in meshes.iter_mut().zip(matched) {
+                let Some(tile) = mesh["parallax"]["contact_tile"].as_u64() else {
+                    continue;
+                };
+                let fitting = samples
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| *i != samples.len() / 2)
+                    .filter_map(|(_, s)| {
+                        a.track.masks.get(&s.view.frame)?;
+                        Some((s.view.camera(), s.obs, records.get(&s.view.frame)?.root))
+                    })
+                    .collect::<Vec<_>>();
+                if let Some(receipt) = hull::detach(
+                    atlas,
+                    tile as usize,
+                    a.bounds(),
+                    &fitting,
+                    request,
+                    Some((
+                        samples[samples.len() / 2].view.camera(),
+                        samples[samples.len() / 2].obs,
+                    )),
+                ) {
+                    mesh["attachment"] = receipt;
+                }
+            }
+        }
+        let masks = records.values().map(|c| c.nodes.len()).sum::<usize>();
+        let nested = records
+            .values()
+            .flat_map(|c| &c.nodes)
+            .filter(|n| n.level > 1)
+            .count();
+        let frames=records.iter().filter(|(_,c)|!c.nodes.is_empty()).map(|(&frame,Crop { nodes, .. })| {
             let regions=nodes.iter().map(|p|json!({"id":p.obs.id,"parent":p.parent,"level":p.level,
                "confidence":p.obs.mask_confidence,"bounds":p.obs.bbox,"runs":p.obs.mask.as_ref().unwrap().counts})).collect::<Vec<_>>();
             json!({"frame":frame,"width":request.frames[frame].width,"height":request.frames[frame].height,"nodes":regions})
         }).collect::<Vec<_>>();
         Some(
             json!({"model":self.model,"revision":self.revision,"crops":records.len(),"masks":masks,"nested":nested,
-        "tracks":tracks.len(),"rejected":failures,"frames":frames,"meshes":meshes}),
+        "tracks":tracks.len(),"local_matches":local,"rejected":failures,"frames":frames,"meshes":meshes}),
         )
     }
+}
+
+// Only a revalidated, depth-bounded mesh crossing the fitted parent face
+// can extend past that face. Keep all other parent bounds unchanged.
+fn within_parent(vertices: &[[f64; 3]], (lo, hi): (V, V), contact: Option<(usize, f64)>) -> bool {
+    let padding = (hi - lo).max() * 0.06;
+    let limit = |tile| {
+        contact
+            .filter(|&(face, _)| face == tile)
+            .map_or(padding, |(_, depth)| depth.max(padding))
+    };
+    vertices.iter().all(|v| {
+        (0..3).all(|axis| {
+            v[axis] >= lo[axis] - limit(2 * axis) && v[axis] <= hi[axis] + limit(2 * axis + 1)
+        })
+    })
 }
 
 fn carve(
     samples: &[&correspondence::Sample],
     request: &ReconstructionRequest,
     bounds: (V, V),
+    parent: Option<&parallax::Parent<'_>>,
 ) -> Result<Value, &'static str> {
     let cameras = samples.iter().map(|s| s.view.camera()).collect::<Vec<_>>();
     let masks = samples
@@ -216,23 +293,29 @@ fn carve(
         false,
         &mut outcome,
         &frames,
-        mv::Carving::Intersection { floor: None },
+        mv::Carving::Intersection { clip: None },
     )?;
-    let mesh = outcome.mesh.take().ok_or("no shared volume")?;
-    let check = outcome.holdout_mask_iou.ok_or("no check view")?;
+    let mut mesh = outcome.mesh.take().ok_or("no shared volume")?;
+    // A raw intersection can extend well past the surface. Validate the
+    // selected mesh after clipping it to the measured relief interval.
+    let parallax = parent.map(|parent| parent.measure(samples, &masks, &frames, &mut mesh));
+    let check = mv::mask_iou(&masks[samples.len() / 2], &mesh.vertices, &mesh.triangles);
     if check < 0.55 {
         return Err("weak reserved silhouette");
     }
     if mesh.validation.verdict == PlacementVerdict::Contradicted {
         return Err("contradicted placement");
     }
-    let padding = (bounds.1 - bounds.0).max() * 0.06;
-    if mesh.vertices.iter().any(|&v| {
-        let p = V::from(v);
-        (p - bounds.0).min() < -padding || (bounds.1 - p).min() < -padding
-    }) {
+    let contact = parallax.as_ref().and_then(|d| {
+        Some((
+            d["contact_tile"].as_u64()? as usize,
+            d["offset"].as_f64()? + d["geometry"]["margin"].as_f64()? + d["step"].as_f64()?,
+        ))
+    });
+    if !within_parent(&mesh.vertices, bounds, contact) {
         return Err("outside parent extent");
     }
+    outcome.holdout_mask_iou = Some(check);
     let sources = samples
         .iter()
         .enumerate()
@@ -250,7 +333,7 @@ fn carve(
     let colors = points.iter().map(|p| [p.r, p.g, p.b]).collect::<Vec<_>>();
     Ok(
         json!({"vertices":mesh.vertices,"faces":mesh.triangles,"colors":colors,"origin":origin,
-        "flat":flat::compare(samples,&masks,&mesh.vertices),
+        "parallax":parallax,"flat":flat::compare(samples,&masks,&mesh.vertices),
         "held_frame":outcome.holdout_frame,"held_iou":check,"views":outcome.views,
         "observations":samples.iter().map(|s|&s.obs.id).collect::<Vec<_>>()}),
     )
@@ -259,6 +342,22 @@ fn carve(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn relief_only_extends_the_measured_side_within_its_uncertainty() {
+        let bounds = (-V::repeat(0.5), V::repeat(0.5));
+        for face in 0..6 {
+            let axis = face / 2;
+            let sign = if face % 2 == 0 { -1. } else { 1. };
+            let p = V::ith(axis, sign * 0.58);
+            let accepted = |p: V, f| within_parent(&[p.into()], bounds, Some((f, 0.09)));
+            assert!(!within_parent(&[p.into()], bounds, None));
+            assert!(accepted(p, face));
+            assert!(!accepted(p, face ^ 1));
+            assert!(!accepted(p * 1.1, face));
+            assert!(!accepted(p + V::ith((axis + 1) % 3, 0.59), face));
+        }
+    }
+
     fn source() -> (SemanticFrame, SemanticObservation) {
         let frame = SemanticFrame {
             frame_index: 7,
@@ -367,6 +466,7 @@ mod tests {
                 &samples.iter().collect::<Vec<_>>(),
                 &request,
                 (V::new(-1., -1., 1.), V::new(1., 1., 5.)),
+                None,
             )
         };
         let mesh = check(0).unwrap();

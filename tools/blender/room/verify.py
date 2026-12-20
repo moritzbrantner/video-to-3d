@@ -7,6 +7,29 @@ import bpy
 from mathutils import Vector
 
 
+def verify_parts(root, expected):
+    parts = [m for m in root.children if m.get('component') == 'segmented_part']
+    if len(parts) != len(expected):
+        raise ValueError(f'Unexpected part count under {root.name}')
+    for part in parts:
+        source = expected.pop(part['part_number'])
+        center = Vector([sum(v)/len(v) for v in zip(*source['vertices'])])
+        if (part.get('depth_status') != 'parallax_refined'
+                or part.get('geometry_origin') != source['origin']
+                or json.loads(part['surface_repair']) != source['attachment']
+                or len(part.data.polygons) != len(source['faces'])
+                or (part.matrix_world.translation-center).length > .0001):
+            raise ValueError(f'Changed part placement, geometry or provenance under {root.name}')
+        others = [(m, m.matrix_world.copy()) for m in [root, *root.children] if m != part]
+        initial = part.location.copy()
+        part.location += Vector((.1, 0, 0))
+        bpy.context.view_layer.update()
+        if (part.matrix_world.translation-center).length < .09 or any(m.matrix_world != v for m, v in others):
+            raise ValueError(f'Part is not independently editable under {root.name}')
+        part.location = initial
+        bpy.context.view_layer.update()
+
+
 def check_scene(recipe, bare):
     scene = bpy.context.scene
     shell = {s['id'] for s in recipe['objects'] if s['layer'] == 'shell'}
@@ -18,6 +41,8 @@ def check_scene(recipe, bare):
                 if (s.get('params') or {}).get('uprights')}
     patches = {s['id']: s['params']['patch'] for s in recipe['objects']
                if (s.get('params') or {}).get('patch')}
+    details = {row['track']: {i+1: m for i, m in enumerate(row['parts']['meshes']) if m.get('attachment')}
+               for row in recipe.get('diagnostics', []) if row.get('parts')}
     for key in shell | objects:
         obj = scene.objects.get(key)
         if bare and key in objects:
@@ -49,8 +74,9 @@ def check_scene(recipe, bare):
         for post, source in zip(posts, uprights.get(key, []), strict=True):
             if post.get('geometry_origin') != source['origin'] or len(post.data.polygons) != len(source['faces']):
                 raise ValueError(f'Changed upright geometry or provenance under {key}')
+        verify_parts(obj, details.get(key, {}))
         if key in textured:
-            surfaces = [m for m in obj.children if m.get('component') not in ('backing', 'upright')]
+            surfaces = [m for m in obj.children if m.get('component') not in ('backing', 'upright', 'segmented_part')]
             if not surfaces:
                 raise ValueError(f'Missing fitted surface under {key}')
         for child in (surfaces + parts if key in textured else panels):

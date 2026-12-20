@@ -5,15 +5,15 @@
 <style>
 *{box-sizing:border-box}body{margin:0;background:#14181b;color:#f2f4f3;font:15px/1.5 system-ui,sans-serif}
 main{max-width:1180px;margin:auto;padding:20px}header,.row{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
-header{justify-content:space-between}a{color:#a7edcf}h1{font-size:24px;letter-spacing:-.6px}
+header{justify-content:space-between}section header{min-height:54px}a{color:#a7edcf}h1{font-size:24px;letter-spacing:-.6px}
 label,h2{color:#afbfbb;font-size:12px;text-transform:uppercase;letter-spacing:1.5px}label{flex:1}
 button,select{background:#242b2f;color:inherit;padding:10px;font:inherit;border:1px solid #495259;border-radius:8px;cursor:pointer}
 select{display:block;width:100%;margin-top:5px;font:15px system-ui;color:#fff}
 button[aria-pressed=true]{color:#102a20;background:#abe8ce}button{min-height:44px}
 .grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px}
 canvas{display:block;width:100%;aspect-ratio:4/3;background:#252b30;border-radius:10px}
-#mesh{touch-action:none}p{color:#c3cfca;max-width:88ch}#nodes{gap:6px;margin-top:12px}
-#result{color:#abe8ce}#depth{color:#ffce85}summary{cursor:pointer}section{min-width:0}
+#mesh{touch-action:none}#placement:empty{display:none}p{color:#c3cfca;max-width:88ch}#nodes,#placement{gap:6px;margin-top:12px}
+#result{color:#abe8ce}#depth{color:#ffce85}#depth[data-refined=true]{color:#abe8ce}summary{cursor:pointer}section{min-width:0}
 @media(max-width:720px){.grid{grid-template-columns:1fr}main{padding:14px}.row label{min-width:140px}}
 </style>
 <main>
@@ -21,14 +21,16 @@ canvas{display:block;width:100%;aspect-ratio:4/3;background:#252b30;border-radiu
 <div class="row"><label>Object<select id="group"></select></label><label>Source view<select id="frame"></select></label></div>
 <p id="summary"></p>
 <div class="grid">
-<section><h2>Source and SAM masks</h2><canvas id="photo"></canvas>
+<section><header><h2>Source and SAM masks</h2></header><canvas id="photo"></canvas>
 <p id="description"></p><div id="nodes" class="row"></div></section>
-<section><h2>Separate mesh candidates</h2>
-<p id="depth"></p>
+<section><header><h2>Part mesh</h2><button id="shape" aria-pressed="false">Shape only</button></header>
 <canvas id="mesh"></canvas>
+<div class="row" id="placement" aria-label="Part placement"></div>
+<p id="depth" role="status"></p>
+<details id="evidence" hidden><summary>Depth evidence</summary><p id="motion"></p></details>
 <p id="result"></p>
 <div id="parts" class="row"></div>
-<p>Choose a candidate to see its check mask. Drag the model to orbit. Shapes come from silhouettes. Their backs, thickness and attachment remain uncertain. These proposals are separate from the room.</p>
+<p>Choose a candidate to see its check mask. Drag the model to orbit. Silhouettes constrain the outline. Relative motion can limit its depth. The backs and attachment points remain uncertain.</p>
 <details><summary>Rejected matches</summary><p id="rejected"></p></details>
 </section>
 </div>

@@ -6,6 +6,7 @@ from pathlib import Path
 import sys
 
 import bpy
+from mathutils import Matrix, Vector
 
 sys.path.insert(0, str(Path(__file__).parent.resolve()))
 import appliances
@@ -20,6 +21,20 @@ CATALOG = {f.__name__: f for f in [
     sampled, millwork.display_cabinet, millwork.counter, millwork.bank, millwork.island, millwork.pendant, millwork.sideboard, millwork.bridge,
     envelope.panel, envelope.floor, envelope.slab, envelope.wall, envelope.casing, envelope.downlight,
 ]}
+
+
+def part_metadata(obj, mesh):
+    evidence = mesh.get('parallax') or {}
+    refined = (evidence.get('geometry') or {}).get('accepted', False)
+    obj['depth_status'] = ('parallax_refined' if refined else 'flat_patch_also_fits'
+                           if (mesh.get('flat') or {}).get('ambiguous') else 'unverified')
+    obj['depth_evidence'] = json.dumps(evidence)
+    obj['geometry_origin'] = mesh['origin']
+    obj['held_frame'] = mesh['held_frame']
+    obj['held_iou'] = mesh['held_iou']
+    obj['mask_observations'] = json.dumps(mesh['observations'])
+    if mesh.get('attachment'):
+        obj['surface_repair'] = json.dumps(mesh['attachment'])
 
 
 def build(recipe, identity):
@@ -47,6 +62,21 @@ def build(recipe, identity):
             root.scale.x = -1
         CATALOG[spec['kind']](shop, **spec['params'])
         roots[key] = root
+    bpy.context.view_layer.update()
+    for row in recipe.get('diagnostics', []):
+        for index, mesh in enumerate(row.get('parts', {}).get('meshes', [])):
+            if not mesh.get('attachment'):
+                continue
+            root = roots[row['track']]
+            shop.root = root
+            center = Vector([sum(v)/len(v) for v in zip(*mesh['vertices'])])
+            part = sampled(shop, mesh['vertices'], mesh['faces'], mesh['colors'], smooth=True)
+            part.data.transform(Matrix.Translation(-center))
+            part.matrix_basis = root.matrix_world.inverted() @ Matrix.Translation(center)
+            part.name = f"Detail {index + 1} of {row['track']}"
+            part['component'] = 'segmented_part'
+            part['part_number'] = index + 1
+            part_metadata(part, mesh)
     bpy.context.view_layer.update()
     return roots
 
@@ -81,8 +111,8 @@ def write_models(roots, out):
 
 
 def export_parts(recipe, out, identity):
-    # Candidate volumes overlap their parent. Export separately, keeping both
-    # room scenes and the original assemblies unchanged.
+    # Every candidate remains inspectable on its own, including any
+    # independently movable parts that passed the contact checks.
     directory = out / 'parts'
     shop = Workshop()
     for row in recipe.get('diagnostics', []):
@@ -96,11 +126,7 @@ def export_parts(recipe, out, identity):
             root['recipe_hash'] = identity
             root['parent_track'] = row['track']
             root['room_position'] = center
-            root['held_frame'] = mesh['held_frame']
-            root['held_iou'] = mesh['held_iou']
-            root['depth_status'] = ('flat_patch_also_fits' if (mesh.get('flat') or {}).get('ambiguous')
-                                    else 'unverified')
-            root['mask_observations'] = json.dumps(mesh['observations'])
+            part_metadata(root, mesh)
             part = sampled(shop, mesh['vertices'], mesh['faces'], mesh['colors'], smooth=True)
             part.location = [-v for v in center]
             bpy.context.view_layer.update()
