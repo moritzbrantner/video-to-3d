@@ -6,6 +6,7 @@
 //! exactly one JSON document on stdout (results, or `{command, error,
 //! exit_code}` on failure); human-readable diagnostics go to stderr.
 
+mod accept;
 mod colmap_surface;
 mod generate_objects;
 
@@ -18,10 +19,12 @@ use video_to_3d_core::scene_artifacts::BuiltInExecutor;
 use video_to_3d_core::scene_export::{export_project_glb, ExportError, SceneMode};
 use video_to_3d_core::scene_model::AssembledScene;
 use video_to_3d_core::scene_project::{
-    ArtifactKind, ExportFormat, OperationExecution, SceneProjectError, SceneProjectManifest,
+    ArtifactKind, ArtifactRecord, ExportFormat, OperationExecution, SceneProjectError,
+    SceneProjectManifest,
 };
 use video_to_3d_core::scene_runner::{CancellationToken, OperationState, RunOptions, RunReport};
 use video_to_3d_core::scene_store::{Invalidation, ProjectStore, ReconcileReport, VerifyMode};
+use video_to_3d_core::web_bundle::export_project_web_bundle;
 
 /// Process exit codes. Scripts can rely on these values.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,12 +41,16 @@ enum Exit {
     OperationFailure = 4,
     /// The build is not complete (blocked, canceled, or not yet run).
     Incomplete = 5,
+    /// The build ran but a quality gate, artifact check or export validation
+    /// failed (`accept`).
+    AcceptanceFailure = 6,
     /// Bad command-line usage.
     Usage = 64,
 }
 
 const USAGE: &str = "usage:
   video-to-3d build <project.json> [--jobs <n>]
+  video-to-3d accept <project.json> [<project.json>...]
   video-to-3d detect <keyframes.json> [object labels...]
   video-to-3d learned-surface <keyframes.json> <predictions.json> <output.glb> [--registration registered.json] [inventory.json]
   video-to-3d object-library <object-directory> <output.glb>
@@ -55,7 +62,8 @@ const USAGE: &str = "usage:
   video-to-3d export <project.json> --target web|glb [--scene-mode completed|observed]
 
 exit codes: 0 success, 1 internal error, 2 invalid project, 3 unsupported capability,
-            4 operation/provider failure, 5 incomplete build, 64 usage error";
+            4 operation/provider failure, 5 incomplete build, 6 acceptance failure,
+            64 usage error";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -187,6 +195,9 @@ fn dispatch(args: &[String]) -> Outcome {
     let Some(command) = args.first() else {
         return usage("missing command");
     };
+    if command == "accept" {
+        return accept::run(&args[1..]);
+    }
     let Some(manifest) = args.get(1) else {
         return usage("missing project manifest path");
     };
@@ -273,7 +284,7 @@ fn dispatch(args: &[String]) -> Outcome {
                 }
             }
             match target {
-                Some("web") if scene_mode.is_none() => export(&manifest, ExportFormat::WebBundle),
+                Some("web") if scene_mode.is_none() => export_web(&manifest),
                 Some("glb") => export_glb(&manifest, scene_mode.unwrap_or(SceneMode::Completed)),
                 _ => usage("export requires --target web or --target glb"),
             }
@@ -625,16 +636,29 @@ fn scene_summary(
     json!({ "path": label, "unit": scene.frame.unit, "assets": assets })
 }
 
-fn export(manifest_path: &std::path::Path, format: ExportFormat) -> Outcome {
-    let (_, status) = compute_status(manifest_path)?;
-    let declared: Vec<&str> = status
-        .manifest
-        .exports
-        .iter()
-        .filter(|export| export.format == format)
-        .map(|export| export.id.as_str())
-        .collect();
-    if declared.is_empty() {
+fn export_error(error: ExportError) -> (String, Exit) {
+    let exit = match &error {
+        ExportError::Incomplete(_) => Exit::Incomplete,
+        ExportError::Unsupported(_) => Exit::Unsupported,
+        ExportError::Invalid(_) => Exit::InvalidProject,
+        ExportError::Io(_) => Exit::Internal,
+    };
+    (error.to_string(), exit)
+}
+
+/// Shared export precondition: a complete build with one current scene.
+fn current_scene(
+    manifest_path: &std::path::Path,
+    target: &str,
+) -> Result<(ProjectStore, Status, ArtifactRecord), (String, Exit)> {
+    let (store, status) = compute_status(manifest_path)?;
+    if target == "web"
+        && !status
+            .manifest
+            .exports
+            .iter()
+            .any(|export| export.format == ExportFormat::WebBundle)
+    {
         return Err((
             "the project declares no web_bundle export".into(),
             Exit::InvalidProject,
@@ -646,45 +670,38 @@ fn export(manifest_path: &std::path::Path, format: ExportFormat) -> Outcome {
             Exit::Incomplete,
         ));
     }
-    Err((
-        format!(
-            "web bundle export is not available in this build (declared exports: {})",
-            declared.join(", ")
-        ),
-        Exit::Unsupported,
-    ))
-}
-
-fn export_glb(manifest_path: &std::path::Path, mode: SceneMode) -> Outcome {
-    let (store, status) = compute_status(manifest_path)?;
-    if !status.complete {
-        return Err((
-            "the build is incomplete; run `video-to-3d build` first".into(),
-            Exit::Incomplete,
-        ));
-    }
     let artifacts = status
         .verified
         .artifacts
         .iter()
         .filter(|artifact| artifact.kind == ArtifactKind::AssembledScene)
+        .cloned()
         .collect::<Vec<_>>();
     let [artifact] = artifacts.as_slice() else {
         return Err((
-            "GLB export requires exactly one current assembled_scene artifact".into(),
+            format!("{target} export requires exactly one current assembled_scene artifact"),
             Exit::Incomplete,
         ));
     };
-    let receipt = export_project_glb(&store, &status.verified, manifest_path, artifact, mode)
-        .map_err(|error| {
-            let exit = match &error {
-                ExportError::Incomplete(_) => Exit::Incomplete,
-                ExportError::Unsupported(_) => Exit::Unsupported,
-                ExportError::Invalid(_) => Exit::InvalidProject,
-                ExportError::Io(_) => Exit::Internal,
-            };
-            (error.to_string(), exit)
-        })?;
+    let artifact = artifact.clone();
+    Ok((store, status, artifact))
+}
+
+fn export_web(manifest_path: &std::path::Path) -> Outcome {
+    let (store, status, artifact) = current_scene(manifest_path, "web")?;
+    let receipt = export_project_web_bundle(&store, &status.verified, manifest_path, &artifact)
+        .map_err(export_error)?;
+    Ok((
+        json!({"command":"export", "project_id":status.manifest.project_id,
+        "export_receipt":receipt}),
+        Exit::Success,
+    ))
+}
+
+fn export_glb(manifest_path: &std::path::Path, mode: SceneMode) -> Outcome {
+    let (store, status, artifact) = current_scene(manifest_path, "GLB")?;
+    let receipt = export_project_glb(&store, &status.verified, manifest_path, &artifact, mode)
+        .map_err(export_error)?;
     Ok((
         json!({"command":"export", "project_id":status.manifest.project_id,
         "export_receipt":receipt}),
