@@ -36,6 +36,8 @@ pub mod scene_store;
 pub mod semantic_inventory;
 pub mod surface_materials;
 pub mod textured_glb;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod web_bundle;
 
 mod dense;
 mod keyframe_selection;

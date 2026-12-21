@@ -245,8 +245,24 @@ fn completed_project_status_build_inspect_and_export() {
     assert_eq!(chair["visual_provenance"], json!(["generative_completion"]));
 
     let export = cli(&["export", &path(&project), "--target", "web"]);
-    assert_eq!(export.code, 3);
-    assert!(export.stderr.contains("not available"));
+    assert_eq!(export.code, 0, "{}", export.stderr);
+    let receipt = &export.json["export_receipt"];
+    assert_eq!(receipt["target"], "web");
+    assert_eq!(receipt["representation"], "mesh");
+    assert_eq!(receipt["unchanged"], false);
+    let bundle = project.root.join("exports/web");
+    let verified = video_to_3d_core::web_bundle::verify_web_bundle(&bundle).unwrap();
+    assert_eq!(
+        verified.manifest.resources["chair-mesh"].content_hash,
+        ContentHash::of_bytes(&triangle_glb())
+    );
+    let again = cli(&["export", &path(&project), "--target", "web"]);
+    assert_eq!(again.code, 0, "{}", again.stderr);
+    assert_eq!(again.json["export_receipt"]["unchanged"], true);
+    assert_eq!(
+        again.json["export_receipt"]["manifest"],
+        receipt["manifest"]
+    );
 }
 
 #[test]

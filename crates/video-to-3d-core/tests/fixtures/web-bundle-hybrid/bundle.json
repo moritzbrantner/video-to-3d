@@ -1,0 +1,49 @@
+{
+  "schema_version": 1,
+  "project_id": "bundle",
+  "representation": "hybrid",
+  "scene": {
+    "path": "scene.json",
+    "content_hash": "sha256:b4aef6cbc6bfa31c60a9a6f413cd3dfdfb7c3d5e391e8cc3e862881cc56cb1d6",
+    "byte_length": 3157,
+    "record": {
+      "id": "assemble",
+      "kind": "assembled_scene",
+      "produced_by": "assemble",
+      "operation_identity": "sha256:63ebfab6ce4e84c4f84694d987d21ff31c55b6b9c6f5ca4d2914a62c2cc1721a",
+      "path": "artifacts/scene.json",
+      "content_hash": "sha256:4919169565911d0962f702e42d6b6690d79ea93b3406f210b1c362e7505b3830"
+    }
+  },
+  "viewer": {
+    "path": "viewer.json",
+    "content_hash": "sha256:2a75d4180df47791b6c65da90c882ca22a71738102e787f38ebf765200d4f6fc",
+    "byte_length": 466
+  },
+  "resources": {
+    "audio": {
+      "path": "payloads/sha256-499b262cbf449d2755a8a1ee80a8a7fe26ce65d6fc250f8b0e8899e2b5b950c2.ogg",
+      "content_hash": "sha256:499b262cbf449d2755a8a1ee80a8a7fe26ce65d6fc250f8b0e8899e2b5b950c2",
+      "byte_length": 20,
+      "source_path": "audio/room.ogg"
+    },
+    "chair-mesh": {
+      "path": "payloads/sha256-6d0e6e30b99df63399d2fc12a6451d112c23f3448199c08149f63d59bd680013.glb",
+      "content_hash": "sha256:6d0e6e30b99df63399d2fc12a6451d112c23f3448199c08149f63d59bd680013",
+      "byte_length": 23,
+      "source_path": "objects/chair.glb"
+    },
+    "env-mesh": {
+      "path": "payloads/sha256-ebc1de69553c94c1c10caa7706bc62ec358f66e8d7ec601907100265919f1b72.glb",
+      "content_hash": "sha256:ebc1de69553c94c1c10caa7706bc62ec358f66e8d7ec601907100265919f1b72",
+      "byte_length": 29,
+      "source_path": "meshes/env.glb"
+    },
+    "env-splat": {
+      "path": "payloads/sha256-e5bb9b8fa22d658643eb2ee6f1e61acfdfb28030106cbfc2df49f6934c975135.ply",
+      "content_hash": "sha256:e5bb9b8fa22d658643eb2ee6f1e61acfdfb28030106cbfc2df49f6934c975135",
+      "byte_length": 17,
+      "source_path": "splats/room.ply"
+    }
+  }
+}
