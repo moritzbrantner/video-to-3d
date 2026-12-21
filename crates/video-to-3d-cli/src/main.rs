@@ -52,6 +52,7 @@ const USAGE: &str = "usage:
   video-to-3d build <project.json> [--jobs <n>]
   video-to-3d accept <project.json> [<project.json>...]
   video-to-3d detect <keyframes.json> [object labels...]
+  video-to-3d provider-benchmark <runs.json>
   video-to-3d learned-surface <keyframes.json> <predictions.json> <output.glb> [--registration registered.json] [inventory.json]
   video-to-3d object-library <object-directory> <output.glb>
   video-to-3d complete-scene <observed.glb> <object-directory> <completed.glb>
@@ -93,6 +94,46 @@ fn main() -> ExitCode {
 }
 
 type Outcome = Result<(Value, Exit), (String, Exit)>;
+
+/// Compare built-in, learned and hybrid runs of the same fixtures (#81). A hybrid
+/// run that dropped the geometric registration fails the command.
+fn provider_benchmark(path: &std::path::Path) -> Outcome {
+    use video_to_3d_core::provider_benchmark::{evaluate, Tolerances};
+    let document = std::fs::read_to_string(path).map_err(|e| (e.to_string(), Exit::Usage))?;
+    let runs =
+        serde_json::from_str(&document).map_err(|e| (e.to_string(), Exit::InvalidProject))?;
+    let report = evaluate(runs, Tolerances::default()).map_err(|e| (e, Exit::InvalidProject))?;
+    for fixture in &report.fixtures {
+        for mode in &fixture.modes {
+            let verdict = mode.comparison.as_ref().map_or("baseline".into(), |c| {
+                format!(
+                    "{:?} on {:?}, {:.2}x wall time",
+                    c.verdict, c.basis, c.cost.wall_seconds_ratio
+                )
+            });
+            eprintln!(
+                "{} {:?} {}: {verdict}",
+                fixture.fixture, mode.mode, mode.provider
+            );
+        }
+    }
+    for violation in &report.violations {
+        eprintln!(
+            "{} {}: {}",
+            violation.fixture, violation.provider, violation.reason
+        );
+    }
+    let exit = if report.violations.is_empty() {
+        Exit::Success
+    } else {
+        Exit::AcceptanceFailure
+    };
+    let report = serde_json::to_value(report).map_err(|e| (e.to_string(), Exit::Internal))?;
+    Ok((
+        json!({ "command": "provider-benchmark", "report": report }),
+        exit,
+    ))
+}
 
 fn detect(path: &std::path::Path, terms: &[String]) -> Outcome {
     use video_to_3d_core::scene_artifacts::{
@@ -246,6 +287,7 @@ fn dispatch(args: &[String]) -> Outcome {
             }
             _ => usage("colmap-surface needs keyframes.json, registered.json, depth grids, a GLB destination and optionally an inventory"),
         },
+        "provider-benchmark" if options.is_empty() => provider_benchmark(&manifest),
         "detect" => detect(&manifest, options),
         "review" => match options {
             [corrections] => review(&manifest, corrections.as_ref()),

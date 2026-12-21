@@ -96,4 +96,4 @@ Heavy learned providers should initially run only through an opt-in native/Tauri
 4. Add hybrid mode: geometric camera/consistency constraints remain authoritative while learned depth contributes confidence-bearing evidence.
 5. Add optional generative completion only after observed/inferred geometry is finalized, retaining provenance in export and visualization.
 
-Provider quality should be compared using the same deterministic fixtures and reconstruction metrics rather than by changing validation thresholds per backend.
+Provider quality should be compared using the same deterministic fixtures and reconstruction metrics rather than by changing validation thresholds per backend. [The provider benchmark](../benchmarks/README.md#compare-built-in-learned-and-hybrid-providers-81) does this for the built-in, learned and hybrid modes.
