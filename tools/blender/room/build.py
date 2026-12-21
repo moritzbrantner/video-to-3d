@@ -31,6 +31,9 @@ def part_metadata(obj, mesh):
     obj['depth_evidence'] = json.dumps(evidence)
     if mesh.get('topology'):
         obj['surface_topology'] = mesh['topology']['status']
+    if (mesh.get('temporal') or {}).get('accepted'):
+        obj['video_mask_frames'] = mesh['temporal']['frames']
+        obj['video_mask_added_pixels'] = mesh['temporal']['added']
     if mesh.get('contrast_frames'):
         obj['contrast_frames'] = mesh['contrast_frames']
     obj['geometry_origin'] = mesh['origin']

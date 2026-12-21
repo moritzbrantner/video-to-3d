@@ -416,7 +416,7 @@ pub(crate) enum Carving {
     #[cfg(not(target_arch = "wasm32"))]
     ConnectedIntersection,
     #[cfg(not(target_arch = "wasm32"))]
-    SoftIntersection,
+    SoftIntersection(Option<DepthInterval>),
     Consensus,
     #[cfg(not(target_arch = "wasm32"))]
     Intersection {
@@ -447,13 +447,29 @@ pub(crate) fn reconstruct_one(
     frames: &[FramePixels<'_>],
     carving: Carving,
 ) -> Result<(), &'static str> {
+    reconstruct_on_grid(views, views, points, architecture, outcome, frames, carving)
+}
+
+// Preserve the lattice of the first fit. A changed mask centroid must
+// not move the camera-space grid or recompute stereo anchors for the
+// rest of an already supported surface.
+pub(crate) fn reconstruct_on_grid(
+    views: &[View<'_>],
+    grid_views: &[View<'_>],
+    points: &[[f64; 3]],
+    architecture: bool,
+    outcome: &mut HullOutcome,
+    frames: &[FramePixels<'_>],
+    carving: Carving,
+) -> Result<(), &'static str> {
+    debug_assert_eq!(views.len(), grid_views.len());
     // Reserve one view in temporal order, away from the endpoints used for baseline.
     // It constrains neither the volume bounds nor the carved shape.
     if views.len() < if architecture { 1 } else { 2 } {
         return Err("Too few registered masks to reconstruct this surface.");
     }
     let holdout = (views.len() >= 3).then_some(views.len() / 2);
-    let fit: Vec<_> = views
+    let fit: Vec<_> = grid_views
         .iter()
         .enumerate()
         .filter_map(|(i, v)| (Some(i) != holdout).then_some(v))
@@ -563,20 +579,30 @@ pub(crate) fn reconstruct_one(
                 .into()
         };
         #[cfg(not(target_arch = "wasm32"))]
-        let footprints = matches!(carving, Carving::SoftIntersection).then(|| {
-            fit.iter()
-                .map(|view| footprint::Footprint::new(view))
-                .collect::<Vec<_>>()
-        });
+        let footprints = if let Carving::SoftIntersection(interval) = carving {
+            Some((
+                interval,
+                views
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| Some(*i) != holdout)
+                    .map(|(_, view)| footprint::Footprint::new(view))
+                    .collect::<Vec<_>>(),
+            ))
+        } else {
+            None
+        };
         let mut occupied = vec![false; resolution * resolution * resolution];
         for z in 1..resolution - 1 {
             for y in 1..resolution - 1 {
                 for x in 1..resolution - 1 {
                     let point = world([x as f64, y as f64, z as f64]);
                     #[cfg(not(target_arch = "wasm32"))]
-                    if let Some(ref views) = footprints {
-                        occupied[x + resolution * (y + resolution * z)] =
-                            footprint::supported(views, point);
+                    if let Some((band, ref views)) = footprints {
+                        occupied[x + resolution * (y + resolution * z)] = band.is_none_or(|b| {
+                            (b.min..=b.max).contains(&b.normal.dot(&Vector3::from(point)))
+                        })
+                            && footprint::supported(views, point);
                         continue;
                     }
                     let mut available = 0;
@@ -592,7 +618,7 @@ pub(crate) fn reconstruct_one(
                         && match carving {
                             Carving::Consensus => inside * 5 >= available * 4,
                             #[cfg(not(target_arch = "wasm32"))]
-                            Carving::ConnectedIntersection | Carving::SoftIntersection => {
+                            Carving::ConnectedIntersection | Carving::SoftIntersection(_) => {
                                 inside == available
                             }
                             #[cfg(not(target_arch = "wasm32"))]
@@ -628,7 +654,7 @@ pub(crate) fn reconstruct_one(
         }
         let (vertices, triangles) = match carving {
             #[cfg(not(target_arch = "wasm32"))]
-            Carving::ConnectedIntersection | Carving::SoftIntersection => {
+            Carving::ConnectedIntersection | Carving::SoftIntersection(_) => {
                 component::repair(occupied, resolution, world)
             }
             _ => surface_nets(&occupied, resolution, world),
@@ -662,7 +688,7 @@ pub(crate) fn reconstruct_one(
         Carving::Consensus => validate_placement(&placed, &checked, points),
         #[cfg(not(target_arch = "wasm32"))]
         Carving::ConnectedIntersection
-        | Carving::SoftIntersection
+        | Carving::SoftIntersection(_)
         | Carving::Intersection { .. } => {
             validate_surface(&placed, &triangles, views, &checked, points, points)
         }

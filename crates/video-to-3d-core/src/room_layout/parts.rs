@@ -10,6 +10,7 @@ use crate::{
 mod correspondence;
 mod flat;
 mod parallax;
+mod temporal;
 
 #[derive(Deserialize)]
 struct Report {
@@ -17,6 +18,8 @@ struct Report {
     model: String,
     revision: String,
     records: Vec<Record>,
+    #[serde(default)]
+    propagated: BTreeMap<String, temporal::Prediction>,
 }
 #[derive(Deserialize)]
 struct Record {
@@ -50,6 +53,7 @@ pub(super) struct Evidence<'a> {
     model: String,
     revision: String,
     by_track: BTreeMap<String, BTreeMap<usize, Crop<'a>>>,
+    propagated: BTreeMap<String, temporal::Prediction>,
 }
 
 fn read_nodes(
@@ -129,6 +133,7 @@ impl<'a> Evidence<'a> {
             model: report.model,
             revision: report.revision,
             by_track: BTreeMap::new(),
+            propagated: report.propagated,
         };
         for record in report.records {
             let id = &record.observation;
@@ -188,7 +193,13 @@ impl<'a> Evidence<'a> {
         let mut matched = vec![];
         let mut failures = BTreeMap::new();
         for observations in &tracks {
-            match carve(observations, request, a.bounds(), parent.as_ref()) {
+            match carve(
+                observations,
+                request,
+                a.bounds(),
+                parent.as_ref(),
+                Some((&self.propagated, records)),
+            ) {
                 Ok(mut mesh) => {
                     if Some(observations[observations.len() / 2].view.frame) != middle {
                         mesh["local_window"] = json!(true);
@@ -282,6 +293,7 @@ fn carve(
     request: &ReconstructionRequest,
     bounds: (V, V),
     parent: Option<&parallax::Parent<'_>>,
+    tracking: Option<temporal::Input<'_>>,
 ) -> Result<Value, &'static str> {
     let cameras = samples.iter().map(|s| s.view.camera()).collect::<Vec<_>>();
     let masks = samples
@@ -339,6 +351,23 @@ fn carve(
             cleanup["boundary"] = json!({"accepted":false,"reason":"limited angles"});
         }
     }
+    let mut temporal = Value::Null;
+    if cleanup["boundary"].is_object() {
+        if let Some(input) = tracking {
+            let context = temporal::Context {
+                input,
+                samples,
+                masks: &masks,
+                frames: &frames,
+                request,
+                bounds,
+            };
+            temporal = context.retry(&mut mesh, parallax.as_ref());
+            if temporal["accepted"] == true {
+                cleanup = json!({"status":"closed"});
+            }
+        }
+    }
     let (check, outline) = mv::check_outline(&masks[samples.len() / 2], &mesh);
     if check < 0.55 {
         return Err("weak reserved silhouette");
@@ -373,7 +402,7 @@ fn carve(
     let colors = points.iter().map(|p| [p.r, p.g, p.b]).collect::<Vec<_>>();
     Ok(
         json!({"vertices":mesh.vertices,"faces":mesh.triangles,"colors":colors,"origin":origin,
-        "topology":cleanup,"parallax":parallax,"flat":flat::compare(samples,&masks,&mesh.vertices),
+        "topology":cleanup,"temporal":temporal,"parallax":parallax,"flat":flat::compare(samples,&masks,&mesh.vertices),
         "held_frame":outcome.holdout_frame,"held_iou":check,"check_outline":outline,"views":outcome.views,
         "observations":samples.iter().map(|s|&s.obs.id).collect::<Vec<_>>()}),
     )
@@ -401,7 +430,7 @@ fn refine_masks(
         false,
         &mut trial,
         frames,
-        mv::Carving::SoftIntersection,
+        mv::Carving::SoftIntersection(None),
     ) {
         return json!({"accepted":false,"reason":reason});
     }
@@ -601,6 +630,7 @@ mod tests {
                 &samples.iter().collect::<Vec<_>>(),
                 &request,
                 (V::new(-1., -1., 1.), V::new(1., 1., 5.)),
+                None,
                 None,
             )
         };

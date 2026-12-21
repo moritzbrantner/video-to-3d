@@ -20,9 +20,28 @@ class RecursiveParts(unittest.TestCase):
         base = Path(__file__).resolve().parents[1] / "semantic-sidecar"
         with patch.object(sys, "path", [str(base), *sys.path]):
             from semantic_sidecar import parts
-            from semantic_sidecar import score_parts
+            from semantic_sidecar import score_parts, track_parts
+            cls.tracking = track_parts
         cls.score_parts = score_parts
         cls.parts = parts
+
+    def test_video_seeds_belong_to_the_track_and_do_not_cross_the_check(self):
+        task = dict(reason="requested", target="c", seeds=["b", "a"], frames=[8, 6, 4])
+        mesh = dict(temporal=task, views=[2, 4, 6, 8], observations=["h", "a", "b", "c"], held_frame=2)
+        frames = [dict(frame=i, width=3, height=2, nodes=[dict(id=key, runs=[1, 2, 3])])
+                  for i, key in zip(mesh["views"], mesh["observations"], strict=True)]
+        layout = dict(diagnostics=[dict(parts=dict(frames=frames, meshes=[mesh]))])
+        [(job, seeds)] = self.tracking.jobs(layout)
+        self.assertEqual(job, task)
+        self.assertEqual([int(mask.sum()) for mask in seeds], [2, 2])
+        for held in [4, 5, 6, 8]:
+            mesh["held_frame"] = held
+            with self.assertRaises(ValueError):
+                list(self.tracking.jobs(layout))
+        mesh["held_frame"] = 2
+        task["seeds"].reverse()
+        with self.assertRaises(ValueError):
+            list(self.tracking.jobs(layout))
 
     def test_recursion_recrops_original_pixels_and_lifts_masks_to_frame(self):
         for transpose in (False, True):
