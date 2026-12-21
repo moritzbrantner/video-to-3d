@@ -663,6 +663,9 @@ fn annotate_nodes(
             .ok_or_else(|| unsupported("shared exporter emitted an unknown canonical node"))?;
         node["extras"] = json!({"video_to_3d_id":id,"role":asset.role,"labels":asset.labels,
             "provenance":scene.asset_provenance(&id).map(|provenance| json!({"visual":provenance.visual,"collision":provenance.collision}))});
+        if let Some(shadow) = &asset.contact_shadow {
+            node["extras"]["contact_shadow"] = json!(shadow);
+        }
         assets.insert(
             id.clone(),
             AssetReceipt {
@@ -706,6 +709,9 @@ fn annotate_material_identity(source: &Value, document: &mut Value) -> Result<()
             "video_to_3d_material_id":original["id"],
             "provenance":original["provenance"],
         });
+        if let Some(derivation) = original.get("derived_from") {
+            material["extras"]["derived_from"] = derivation.clone();
+        }
     }
     Ok(())
 }
