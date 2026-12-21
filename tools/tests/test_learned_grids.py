@@ -68,10 +68,11 @@ class LearnedGridTests(unittest.TestCase):
         depth[1, 1] = np.nan
         mask = np.ones_like(depth, dtype=bool)
         mask[5, 5] = False
-        prediction = (pose, np.eye(3) * 10, depth, mask)
+        prediction = (pose, np.eye(3) * 10, depth, mask, None)
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp) / "grids.json"
             window = grids.sampled_grids([record], [prediction], 2)
+            self.assertNotIn("confidence", window[0])
             grids.write_predictions(path, "model", "revision", 2, [window])
             self.assertEqual(json.loads(path.read_text())["version"], 1)
             result = json.loads(path.read_text())["views"][0]
@@ -82,6 +83,21 @@ class LearnedGridTests(unittest.TestCase):
             self.assertEqual(result["depth"], [0, 15, 19, 51, 0, 59])
             with self.assertRaises(ValueError):
                 grids.sampled_grids([record], [], 2)
+
+    def test_model_confidence_is_unit_scaled_and_bound_to_valid_depth(self):
+        try:
+            import numpy as np
+        except ImportError:
+            self.skipTest("numpy is available in the local inference environment")
+        np.testing.assert_allclose(grids.normalized_confidence([1., 2., 4., np.inf, np.nan, .5]),
+                                   [0., .5, .75, 1., 0., 0.])
+        record = {"width": 2, "height": 2, "content_hash": "source", "frame_index": 0}
+        depth = np.array([[1., 0.], [2., 3.]])
+        mask = np.array([[True, True], [False, True]])
+        confidence = np.array([[2., 5.], [4., 10.]])
+        view = grids.sampled_grids([record], [(np.eye(4), np.eye(3), depth, mask, confidence)], 1)[0]
+        self.assertEqual(view["depth"], [1., 0., 0., 3.])
+        np.testing.assert_allclose(view["confidence"], [.5, 0., 0., .9])
 
     def test_dvlt_uses_unit_rgb_and_the_same_source_checks(self):
         import hashlib

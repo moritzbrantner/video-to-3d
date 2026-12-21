@@ -34,21 +34,35 @@ def model_size(width, height):
     return tuple(14 * max(1, math.floor(side * scale + 1e-9)) for side in (width, height))
 
 
+def normalized_confidence(confidence):
+    """Map the 1 + exp(x) confidence heads of MapAnything and DA3 onto [0, 1)."""
+    import numpy as np
+    with np.errstate(divide="ignore", invalid="ignore"):
+        unit = 1 - 1 / np.asarray(confidence, dtype=float)
+    return np.clip(np.nan_to_num(unit, nan=0., posinf=0., neginf=0.), 0., 1.)
+
+
 def sampled_grids(records, predictions, stride):
     import numpy as np
     views = []
-    for record, (pose, intrinsic, depth, mask) in zip(records, predictions, strict=True):
+    for record, (pose, intrinsic, depth, mask, confidence) in zip(records, predictions, strict=True):
         w, h = record["width"], record["height"]
         rows, cols = depth.shape
         # Grid pixel centers address the original decoded image, including a
         # partial last cell. Never interpolate invalid depths across silhouettes.
         y = ((np.arange(0, h, stride) + .5) * rows / h).astype(int)
         x = ((np.arange(0, w, stride) + .5) * cols / w).astype(int)
-        samples = np.where(mask & np.isfinite(depth) & (depth > 0), depth, 0)[np.ix_(y, x)]
-        views.append(dict(frame=record["frame_index"], content_hash=record["content_hash"],
-                          width=w, height=h, focal_pixels=float(intrinsic[0, 0]) * w / cols,
-                          orientation=pose[:3, :3].reshape(-1).tolist(), center=pose[:3, 3].tolist(),
-                          depth=samples.reshape(-1).tolist()))
+        valid = mask & np.isfinite(depth) & (depth > 0)
+        samples = np.where(valid, depth, 0)[np.ix_(y, x)]
+        view = dict(frame=record["frame_index"], content_hash=record["content_hash"],
+                    width=w, height=h, focal_pixels=float(intrinsic[0, 0]) * w / cols,
+                    orientation=pose[:3, :3].reshape(-1).tolist(), center=pose[:3, 3].tolist(),
+                    depth=samples.reshape(-1).tolist())
+        if confidence is not None:
+            # The model's per-sample confidence travels with the depth it scores.
+            unit = np.where(valid, normalized_confidence(confidence), 0)[np.ix_(y, x)]
+            view["confidence"] = unit.reshape(-1).tolist()
+        views.append(view)
     return views
 
 
