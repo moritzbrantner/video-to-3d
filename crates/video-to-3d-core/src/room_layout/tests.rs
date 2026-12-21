@@ -250,6 +250,7 @@ fn cabinet_surround(t: &Track, count: usize) -> SemanticInventoryArtifact {
         tracks: vec![track],
         uncertainties: vec![],
         measurements: None,
+        review: None,
     }
 }
 

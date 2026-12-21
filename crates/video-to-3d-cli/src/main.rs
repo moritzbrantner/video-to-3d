@@ -49,6 +49,7 @@ const USAGE: &str = "usage:
   video-to-3d object-library <object-directory> <output.glb>
   video-to-3d complete-scene <observed.glb> <object-directory> <completed.glb>
   video-to-3d generate-objects <keyframes.json> <inventory.json> <geometry.json> <output-dir>
+  video-to-3d review <project.json> <corrections.json>
   video-to-3d status <project.json>
   video-to-3d inspect <project.json>
   video-to-3d export <project.json> --target web|glb [--scene-mode completed|observed]
@@ -125,6 +126,62 @@ fn detect(path: &std::path::Path, terms: &[String]) -> Outcome {
     ))
 }
 
+/// Records user corrections of the project's object detections (#72) in the
+/// manifest. Detection and every stage that does not read detections keep
+/// their identity, so the next `build` reuses them and recomputes only the
+/// review and its consumers, which are listed.
+fn review(manifest_path: &std::path::Path, corrections: &std::path::Path) -> Outcome {
+    use video_to_3d_core::scene_project::OperationKind;
+    use video_to_3d_core::semantic_inventory::SemanticInventoryArtifact;
+    use video_to_3d_core::semantic_review::{apply_corrections, SemanticCorrections};
+    let document =
+        std::fs::read_to_string(corrections).map_err(|e| (e.to_string(), Exit::Usage))?;
+    let corrections =
+        SemanticCorrections::from_json(&document).map_err(|e| (e, Exit::InvalidProject))?;
+    let (store, mut manifest) = open(manifest_path)?;
+    let before = manifest.operation_identities().map_err(project_error)?;
+    // Check the corrections against recorded detections now, when there are
+    // any, instead of failing at the next build.
+    let detections = manifest
+        .operations
+        .iter()
+        .filter(|operation| operation.kind == OperationKind::SemanticInventory)
+        .filter_map(|operation| {
+            manifest.artifacts.iter().find(|artifact| {
+                artifact.produced_by == operation.id
+                    && artifact.operation_identity == before[&operation.id]
+            })
+        })
+        .collect::<Vec<_>>();
+    if let [record] = detections.as_slice() {
+        let inventory = std::fs::read_to_string(store.resolve(&record.path))
+            .map_err(|e| e.to_string())
+            .and_then(|text| SemanticInventoryArtifact::from_json(&text))
+            .map_err(|e| (e, Exit::InvalidProject))?;
+        apply_corrections(&inventory, &corrections).map_err(|e| (e, Exit::InvalidProject))?;
+    }
+    let count = corrections.corrections.len();
+    let operation = manifest
+        .review_semantic_inventory(corrections)
+        .map_err(project_error)?;
+    let after = manifest.operation_identities().map_err(project_error)?;
+    store.save_manifest(&manifest).map_err(project_error)?;
+    let invalidated: Vec<&String> = after
+        .iter()
+        .filter(|(id, identity)| before.get(*id) != Some(*identity))
+        .map(|(id, _)| id)
+        .collect();
+    Ok((
+        json!({
+            "command": "review",
+            "review_operation": operation,
+            "corrections": count,
+            "invalidated_operations": invalidated,
+        }),
+        Exit::Success,
+    ))
+}
+
 fn dispatch(args: &[String]) -> Outcome {
     let usage = |message: &str| Err((message.to_owned(), Exit::Usage));
     let Some(command) = args.first() else {
@@ -179,6 +236,10 @@ fn dispatch(args: &[String]) -> Outcome {
             _ => usage("colmap-surface needs keyframes.json, registered.json, depth grids, a GLB destination and optionally an inventory"),
         },
         "detect" => detect(&manifest, options),
+        "review" => match options {
+            [corrections] => review(&manifest, corrections.as_ref()),
+            _ => usage("review needs one corrections.json"),
+        },
         "build" => {
             let jobs = match options {
                 [] => 1,

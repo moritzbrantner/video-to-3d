@@ -513,6 +513,21 @@ pub fn validate_semantic_inventory(value: JsValue) -> Result<(), JsValue> {
         .map_err(|error| JsValue::from_str(&error))
 }
 
+/// Apply user corrections (a JSON list of `SemanticCorrection`) to provider
+/// object detections with the core review semantics (#72). Returns JSON
+/// `[corrections, inventory]`: the versioned corrections document, bound to
+/// the detections it corrects, and the reviewed inventory document.
+#[wasm_bindgen]
+pub fn review_semantic_inventory(
+    inventory: &str,
+    corrections: &str,
+) -> Result<Vec<String>, JsValue> {
+    let (corrections, inventory) =
+        video_to_3d_core::semantic_review::review_documents(inventory, corrections)
+            .map_err(|error| JsValue::from_str(&error))?;
+    Ok(vec![corrections, inventory])
+}
+
 /// Measure reconstruction readiness of sampled frames (core-owned evidence).
 #[wasm_bindgen]
 pub fn assess_input_readiness(value: JsValue) -> Result<JsValue, JsValue> {
