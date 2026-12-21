@@ -162,6 +162,26 @@ bun tools/run_real_video_case.ts --case youtube-statue-of-liberty
 
 Field canaries are observational evidence, not merge gates. Their published third-party reconstruction demonstrates that the source footage is reconstructable, but it is not geometry authority for `video-to-3d`.
 
+`wikimedia-trevi-fountain` is the Commons *Fontaine de Trevi* clip (Benoit-caen, CC BY-SA 4.0) that the web app loads as its one-click demo. It is pinned by SHA-256 and not redistributed; download it from the manifest's `download_url` into `.benchmark-data/field-canaries/fontaine-de-trevi.webm`. The `trevi.webm` at the repository root is a different, unattributed recording and is not a corpus case.
+
+### Coverage, difficulty and subsets
+
+Every case lists the scene `coverage` categories it exercises and its expected `difficulty` characteristics. The checker owns the category list (`COVERAGE_CATEGORIES`) and rejects unknown categories, missing annotations, and `ground_truth` claims on field canaries, so only `quantitative` cases with exact provider truth count as ground truth. Print what the corpus covers; categories without a case are listed as `GAP`:
+
+```bash
+python3 tools/check_real_video_manifest.py --coverage-report
+```
+
+Named `subsets` select cases deterministically in manifest order. `first-release` is the owner-approved three-video gate (TUM controlled room, H1, H3); `quantitative` and `field-canaries` group the other tiers. Run a subset by feeding its ids to the runner:
+
+```bash
+for id in $(python3 tools/check_real_video_manifest.py --subset first-release); do
+  bun tools/run_real_video_case.ts --case "$id" --asset-root /path/to/originals --output-root target/real-video --prepare-only
+done
+```
+
+When a case pins `asset.sha256`, the runner verifies the local file against it before sampling, so a substituted recording fails instead of producing evidence under the wrong identity. New footage for a `GAP` category is proposed with source, license and SHA-256 on #74 and pinned only after owner approval.
+
 ## Gate policy
 
 - Pull requests must keep the deterministic golden matrix green.

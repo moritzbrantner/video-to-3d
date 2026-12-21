@@ -4,11 +4,34 @@
     "frames_per_second": 1.25,
     "max_frames": 18
   },
+  "subsets": {
+    "first-release": [
+      "approved-controlled-room-tum",
+      "approved-handheld-h1",
+      "approved-handheld-h3"
+    ],
+    "quantitative": [
+      "tanks-temples-ignatius",
+      "tanks-temples-church"
+    ],
+    "field-canaries": [
+      "youtube-statue-of-liberty",
+      "youtube-colosseum",
+      "wikimedia-trevi-fountain"
+    ]
+  },
   "cases": [
     {
       "id": "tanks-temples-ignatius",
       "title": "Tanks and Temples \u2014 Ignatius",
       "tier": "quantitative",
+      "coverage": [
+        "courtyard-building"
+      ],
+      "difficulty": [
+        "outdoor statue in front of a building facade",
+        "provider laser-scan truth; high-resolution source must be downsampled to the shared sampling plan"
+      ],
       "asset": {
         "mode": "provider",
         "provider": "tanks-and-temples",
@@ -47,6 +70,14 @@
       "id": "tanks-temples-church",
       "title": "Tanks and Temples \u2014 Church",
       "tier": "quantitative",
+      "coverage": [
+        "weak-texture"
+      ],
+      "difficulty": [
+        "large indoor church volume",
+        "plain painted wall and ceiling regions with weak texture",
+        "low interior light"
+      ],
       "asset": {
         "mode": "provider",
         "provider": "tanks-and-temples",
@@ -85,6 +116,14 @@
       "id": "youtube-statue-of-liberty",
       "title": "Statue of Liberty orbit footage",
       "tier": "field-canary",
+      "coverage": [
+        "courtyard-building"
+      ],
+      "difficulty": [
+        "aerial orbit of a large landmark",
+        "sky-dominated frames",
+        "distant subject relative to camera path"
+      ],
       "asset": {
         "mode": "manual",
         "expected_file": "field-canaries/statue-of-liberty.mp4",
@@ -106,6 +145,15 @@
       "id": "youtube-colosseum",
       "title": "Roman Colosseum orbit footage",
       "tier": "field-canary",
+      "coverage": [
+        "courtyard-building",
+        "loop-revisit"
+      ],
+      "difficulty": [
+        "aerial orbit around a large ruined building",
+        "repetitive arches",
+        "full orbit revisits earlier viewpoints"
+      ],
       "asset": {
         "mode": "manual",
         "expected_file": "field-canaries/colosseum.mp4",
@@ -127,6 +175,15 @@
       "id": "approved-handheld-h1",
       "title": "Porto Santo Maria hotel room tour in Funchal, Madeira",
       "tier": "field-canary",
+      "coverage": [
+        "ordinary-room"
+      ],
+      "difficulty": [
+        "low 640x480 resolution",
+        "fast handheld pans",
+        "camera operator visible in a mirror",
+        "indoor/outdoor exposure change outside the authorized indoor interval"
+      ],
       "asset": {
         "mode": "manual",
         "redistribute": true,
@@ -300,6 +357,16 @@
       "id": "approved-handheld-h3",
       "title": "Waiting room of Noi Bai International Airport",
       "tier": "field-canary",
+      "coverage": [
+        "moving-object-or-person",
+        "glossy-reflective"
+      ],
+      "difficulty": [
+        "many moving people",
+        "glossy reflective floor",
+        "backlit window section",
+        "low 640x480 resolution"
+      ],
       "asset": {
         "mode": "manual",
         "redistribute": true,
@@ -458,6 +525,19 @@
       "id": "approved-controlled-room-tum",
       "title": "TUM RGB-D freiburg3_long_office_household RGB movie",
       "tier": "field-canary",
+      "coverage": [
+        "ordinary-room",
+        "cluttered-room",
+        "loop-revisit",
+        "glossy-reflective"
+      ],
+      "difficulty": [
+        "deliberate loop around a static office desk scene",
+        "cluttered desks with several separable objects",
+        "black reflective monitors",
+        "motion blur around turns",
+        "incompletely seen object backsides"
+      ],
       "asset": {
         "mode": "manual",
         "redistribute": true,
@@ -1009,6 +1089,37 @@
             }
           ]
         }
+      }
+    },
+    {
+      "id": "wikimedia-trevi-fountain",
+      "title": "Fontaine de Trevi",
+      "tier": "field-canary",
+      "coverage": [
+        "difficult-canary"
+      ],
+      "difficulty": [
+        "pan-dominant handheld motion that rarely clears the rotation-only baseline gate",
+        "moving water and crowds",
+        "changing local appearance and specular wet stone"
+      ],
+      "asset": {
+        "mode": "manual",
+        "expected_file": "field-canaries/fontaine-de-trevi.webm",
+        "source_url": "https://commons.wikimedia.org/wiki/File:Fontaine_de_Trevi.webm",
+        "download_url": "https://upload.wikimedia.org/wikipedia/commons/a/a8/Fontaine_de_Trevi.webm",
+        "license_url": "https://creativecommons.org/licenses/by-sa/4.0/",
+        "creator": "Benoit-caen",
+        "sha256": "6f8f8542c17da6763460cc452f679f832c4dba0c730f3596b51f2917295547c8",
+        "byte_length": 15582763,
+        "redistribute": false
+      },
+      "evaluation": {
+        "mode": "observational",
+        "gate": "manual-field-canary"
+      },
+      "automation": {
+        "scheduled": false
       }
     }
   ]

@@ -35,6 +35,21 @@ APPROVED_SOURCES = {
     },
 }
 QUANTITATIVE_SCORING = "camera-aligned-uncropped-nearest-neighbor"
+# Scene coverage the corpus must eventually span (issue #74). Cases tag the
+# categories they exercise; uncovered categories are reported as gaps.
+COVERAGE_CATEGORIES = (
+    "tabletop-orbit",
+    "ordinary-room",
+    "cluttered-room",
+    "courtyard-building",
+    "vegetation-heavy",
+    "glossy-reflective",
+    "weak-texture",
+    "moving-object-or-person",
+    "loop-revisit",
+    "slow-lateral-facade-pan",
+    "difficult-canary",
+)
 
 
 def _https_url(value: Any) -> bool:
@@ -71,6 +86,38 @@ def scheduled_case_ids(manifest: dict[str, Any]) -> list[str]:
         and case["automation"].get("scheduled") is True
         and isinstance(case.get("id"), str)
     ]
+
+
+def subset_case_ids(manifest: dict[str, Any], name: str) -> list[str]:
+    subsets = manifest.get("subsets")
+    if not isinstance(subsets, dict) or name not in subsets:
+        raise KeyError(f"unknown subset {name!r}")
+    return list(subsets[name])
+
+
+def coverage_report(manifest: dict[str, Any]) -> dict[str, list[str]]:
+    report: dict[str, list[str]] = {category: [] for category in COVERAGE_CATEGORIES}
+    for case in manifest.get("cases", []):
+        for category in case.get("coverage", []):
+            report[category].append(case["id"])
+    return report
+
+
+def _validate_subsets(manifest: dict[str, Any], case_ids: set[str]) -> list[str]:
+    subsets = manifest.get("subsets", {})
+    if not isinstance(subsets, dict):
+        return ["subsets must be an object"]
+    errors: list[str] = []
+    for name, members in subsets.items():
+        if not isinstance(members, list) or not members:
+            errors.append(f"subsets.{name} must be a non-empty array")
+            continue
+        if len(set(map(str, members))) != len(members):
+            errors.append(f"subsets.{name} must not repeat case ids")
+        for member in members:
+            if member not in case_ids:
+                errors.append(f"subsets.{name} names unknown case {member!r}")
+    return errors
 
 
 def validate_manifest(manifest: dict[str, Any]) -> list[str]:
@@ -119,6 +166,17 @@ def validate_manifest(manifest: dict[str, Any]) -> list[str]:
         tier = case.get("tier")
         if tier not in VALID_TIERS:
             errors.append(f"{prefix}.tier must be one of {sorted(VALID_TIERS)}")
+
+        coverage = case.get("coverage")
+        if not isinstance(coverage, list) or not coverage or len(set(map(str, coverage))) != len(coverage):
+            errors.append(f"{prefix}.coverage must be a non-empty array of distinct categories")
+        else:
+            for category in coverage:
+                if category not in COVERAGE_CATEGORIES:
+                    errors.append(f"{prefix}.coverage has unknown category {category!r}")
+        difficulty = case.get("difficulty")
+        if not isinstance(difficulty, list) or not difficulty or not all(_nonempty_string(item) for item in difficulty):
+            errors.append(f"{prefix}.difficulty must list the expected difficulty characteristics")
 
         asset = case.get("asset")
         if not isinstance(asset, dict):
@@ -186,9 +244,13 @@ def validate_manifest(manifest: dict[str, Any]) -> list[str]:
                 errors.append(f"{prefix}.evaluation.scoring must be {QUANTITATIVE_SCORING!r}")
             if evaluation.get("gate") != "evidence-only-until-baseline":
                 errors.append(f"{prefix}.evaluation.gate must remain evidence-only until baselined")
-        elif evaluation.get("gate") != "manual-field-canary":
-            errors.append(f"{prefix}.evaluation.gate must be 'manual-field-canary'")
+        else:
+            if evaluation.get("gate") != "manual-field-canary":
+                errors.append(f"{prefix}.evaluation.gate must be 'manual-field-canary'")
+            if "ground_truth" in evaluation:
+                errors.append(f"{prefix}.evaluation.ground_truth is only allowed on quantitative cases")
 
+    errors.extend(_validate_subsets(manifest, seen_ids))
     return errors
 
 
@@ -512,6 +574,12 @@ def main() -> int:
         action="store_true",
         help="print validated scheduled case ids, one per line",
     )
+    parser.add_argument("--subset", help="print the validated case ids of a named subset, one per line")
+    parser.add_argument(
+        "--coverage-report",
+        action="store_true",
+        help="print each coverage category with its cases; uncovered categories are listed as GAP",
+    )
     parser.add_argument("--validate-case-approval", help="validate a selected pinned identity before runner dispatch")
     parser.add_argument("--prepare-case")
     parser.add_argument("--asset-root", type=Path)
@@ -549,6 +617,21 @@ def main() -> int:
             print(f"real-video-preparation: {error}")
             return 1
         print(f"real-video-preparation=ok case={args.prepare_case}")
+        return 0
+
+    if args.subset is not None:
+        try:
+            case_ids = subset_case_ids(manifest, args.subset)
+        except KeyError as error:
+            print(f"real-video-manifest: {error.args[0]}")
+            return 1
+        for case_id in case_ids:
+            print(case_id)
+        return 0
+
+    if args.coverage_report:
+        for category, case_ids in coverage_report(manifest).items():
+            print(f"{category}: {', '.join(case_ids) if case_ids else 'GAP'}")
         return 0
 
     if args.scheduled_cases:
