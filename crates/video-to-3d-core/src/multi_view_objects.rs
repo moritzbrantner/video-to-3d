@@ -16,6 +16,8 @@ type TriangleSurface = (Vec<[f64; 3]>, Vec<[u32; 3]>);
 pub(crate) mod component;
 mod export;
 #[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod footprint;
+#[cfg(not(target_arch = "wasm32"))]
 mod surround;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use surround::unbounded_surround;
@@ -413,6 +415,8 @@ fn triangulated_depth(views: &[&View<'_>], reference: &FrameCamera) -> Option<f6
 pub(crate) enum Carving {
     #[cfg(not(target_arch = "wasm32"))]
     ConnectedIntersection,
+    #[cfg(not(target_arch = "wasm32"))]
+    SoftIntersection,
     Consensus,
     #[cfg(not(target_arch = "wasm32"))]
     Intersection {
@@ -558,11 +562,23 @@ pub(crate) fn reconstruct_one(
                         + forward * (p[2] - offset) * (thickness / (span * 1.5))))
                 .into()
         };
+        #[cfg(not(target_arch = "wasm32"))]
+        let footprints = matches!(carving, Carving::SoftIntersection).then(|| {
+            fit.iter()
+                .map(|view| footprint::Footprint::new(view))
+                .collect::<Vec<_>>()
+        });
         let mut occupied = vec![false; resolution * resolution * resolution];
         for z in 1..resolution - 1 {
             for y in 1..resolution - 1 {
                 for x in 1..resolution - 1 {
                     let point = world([x as f64, y as f64, z as f64]);
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if let Some(ref views) = footprints {
+                        occupied[x + resolution * (y + resolution * z)] =
+                            footprint::supported(views, point);
+                        continue;
+                    }
                     let mut available = 0;
                     let mut inside = 0;
                     for view in &fit {
@@ -576,7 +592,9 @@ pub(crate) fn reconstruct_one(
                         && match carving {
                             Carving::Consensus => inside * 5 >= available * 4,
                             #[cfg(not(target_arch = "wasm32"))]
-                            Carving::ConnectedIntersection => inside == available,
+                            Carving::ConnectedIntersection | Carving::SoftIntersection => {
+                                inside == available
+                            }
                             #[cfg(not(target_arch = "wasm32"))]
                             Carving::Intersection { clip } => {
                                 clip.map_or(inside == available, |band| {
@@ -610,7 +628,9 @@ pub(crate) fn reconstruct_one(
         }
         let (vertices, triangles) = match carving {
             #[cfg(not(target_arch = "wasm32"))]
-            Carving::ConnectedIntersection => component::repair(occupied, resolution, world),
+            Carving::ConnectedIntersection | Carving::SoftIntersection => {
+                component::repair(occupied, resolution, world)
+            }
             _ => surface_nets(&occupied, resolution, world),
         };
         #[cfg(not(target_arch = "wasm32"))]
@@ -641,7 +661,9 @@ pub(crate) fn reconstruct_one(
     let mut validation = match carving {
         Carving::Consensus => validate_placement(&placed, &checked, points),
         #[cfg(not(target_arch = "wasm32"))]
-        Carving::ConnectedIntersection | Carving::Intersection { .. } => {
+        Carving::ConnectedIntersection
+        | Carving::SoftIntersection
+        | Carving::Intersection { .. } => {
             validate_surface(&placed, &triangles, views, &checked, points, points)
         }
     };
@@ -793,6 +815,29 @@ fn raster_iou(
     vertices: impl Iterator<Item = [f64; 3]>,
     faces: impl Iterator<Item = [u32; 3]>,
 ) -> f64 {
+    silhouette(view, vertices, faces).0
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn check_outline(view: &View<'_>, mesh: &HullMesh) -> (f64, Vec<usize>) {
+    let (iou, raster) = silhouette(
+        view,
+        mesh.vertices.iter().copied(),
+        mesh.triangles.iter().copied(),
+    );
+    let mut runs = Vec::new();
+    if raster.first() == Some(&true) {
+        runs.push(0);
+    }
+    runs.extend(raster.chunk_by(|a, b| a == b).map(<[bool]>::len));
+    (iou, runs)
+}
+
+fn silhouette(
+    view: &View<'_>,
+    vertices: impl Iterator<Item = [f64; 3]>,
+    faces: impl Iterator<Item = [u32; 3]>,
+) -> (f64, Vec<bool>) {
     let mut raster = vec![false; view.mask.len()];
     let mut intersection = 0;
     let mut union = view.area;
@@ -803,7 +848,7 @@ fn raster_iou(
             union += usize::from(!view.mask[index]);
         }
     });
-    intersection as f64 / union.max(1) as f64
+    (intersection as f64 / union.max(1) as f64, raster)
 }
 
 // Use the same triangle coverage for mask overlap and color visibility.

@@ -13,9 +13,11 @@ type Parallax = {
 };
 type Part = { frame: number; file: string; observations: string[]; overlap: number; blob: string;
   direction?: [number, number, number];
+  outline?: number[];
   local?: boolean;
   contrastFrames?: number[];
-  topology?: { status: "closed" | "repaired" | "unresolved" };
+  topology?: { status: "closed" | "repaired" | "unresolved";
+    boundary?: { accepted: boolean; reason: string; previous_outline?: number[]; before?: [number, number]; after?: [number, number] } };
   attachment?: { tiles?: number[]; matched_texels: number; inferred_texels: number };
   parallax?: Parallax; flat?: { fit_iou: number; held_iou: number; ambiguous: boolean } };
 type Neighbor = { id: string; offset: [number, number, number]; blob: string };
@@ -87,7 +89,25 @@ function button(container: string, text: string, active: boolean, action: () => 
   el(container).append(b);
 }
 
-async function showMask(index: number) {
+// Both runs are in source coordinates. Keep the same crop in every mode.
+function comparePixels(image: ImageData, mask: Region, projected: number[]) {
+  const labels = new Uint8Array(image.width * image.height);
+  for (const [bit, runs] of [mask.runs, projected].entries()) {
+    let at = 0;
+    for (const [i, count] of runs.entries()) {
+      if (i % 2) for (let j = at; j < at + count; j++) labels[j] |= 1 << bit;
+      at += count;
+    }
+  }
+  const colors = [[], [255, 164, 64], [197, 138, 255], [65, 238, 193]];
+  for (let i = 0; i < labels.length; i++) {
+    if (!labels[i]) continue;
+    const color = colors[labels[i]];
+    for (let c = 0; c < 3; c++) image.data[4*i+c] = image.data[4*i+c] * .18 + color[c] * .82;
+  }
+}
+
+async function showMask(index: number, mode = "SAM mask") {
   const token = ++version;
   const node = frame.nodes[index];
   const parent = node?.parent;
@@ -95,6 +115,22 @@ async function showMask(index: number) {
   el("description").textContent = node ? lineage + " · Level " + node.level + " · Mask " + (index + 1) +
     (node.contrast ? " · Contrast-adjusted segmentation" : "") :
     "All proposals in this view. Select a mask to inspect its parent.";
+  el("comparison").replaceChildren();
+  const part = node && selected?.frame === frame.frame && selected.observations.includes(node.id) ? selected : undefined;
+  const previous = part?.topology?.boundary?.previous_outline;
+  const outline = mode === "Earlier mesh" ? previous : mode === "Current mesh" ? part?.outline : undefined;
+  if (part?.outline) {
+    for (const label of ["Source", "SAM mask", ...(previous ? ["Earlier mesh"] : []), "Current mesh"]) {
+      button("comparison", label, label === mode, () => showMask(index, label));
+    }
+    if (outline) {
+      const overlap = mode === "Earlier mesh" ? part.topology?.boundary?.before?.[1] : part.overlap;
+      el("description").textContent = mode + " · " + ((overlap ?? 0) * 100).toFixed(1) +
+        "% overlap. Green is shared, orange is missing from the mesh and purple extends beyond the mask.";
+    } else if (mode === "Source") {
+      el("description").textContent = "Check frame " + frame.frame + " without overlays.";
+    }
+  }
   el("nodes").replaceChildren();
   button("nodes", "All", !node, () => showMask(-1));
   frame.nodes.forEach((n, i) => button("nodes", (n.parent == null ? "" : (n.parent + 1) + " → ") + (i + 1),
@@ -119,10 +155,12 @@ async function showMask(index: number) {
       at += count;
     }
   };
-  if (node) {
+  if (node && outline) {
+    comparePixels(rgba, node, outline);
+  } else if (node && mode !== "Source") {
     if (parent != null) tint(nodes[parent], [243, 163, 64], .3);
     tint(node, [58, 252, 205], .68);
-  } else {
+  } else if (!node) {
     nodes.forEach((n, i) => tint(n, [[87, 206, 250], [245, 163, 67], [174, 145, 246], [69, 236, 177]][i % 4], .45));
   }
   context.putImageData(rgba, 0, 0);
@@ -191,6 +229,16 @@ function showDepth(part?: Part) {
     depth.textContent += " Mesh warning. The candidate may contain disconnected pieces or invalid seams.";
   }
   const lines = [];
+  const edge = part.topology?.boundary;
+  if (edge?.accepted && edge.before && edge.after) {
+    const percent = (value: number) => (value * 100).toFixed(1) + "%";
+    lines.push("Allowing for uncertainty at mask edges changed overlap on the check image from " +
+      percent(edge.before[1]) + " to " + percent(edge.after[1]) + ". The volume is inferred.");
+  } else if (edge?.reason === "limited angles") {
+    lines.push("The camera angles were too similar to refine the mask edges safely.");
+  } else if (edge) {
+    lines.push("The proposed edge adjustment failed the geometry or image checks. The earlier outline is shown.");
+  }
   if (part.topology?.status === "repaired") {
     lines.push("The reconstructed outline was rechecked after repairing its mesh connections." +
       " It now forms a single closed surface. This does not establish depth.");

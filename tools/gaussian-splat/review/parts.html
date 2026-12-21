@@ -12,7 +12,7 @@ select{display:block;width:100%;margin-top:5px;font:15px system-ui;color:#fff}
 button[aria-pressed=true]{color:#102a20;background:#abe8ce}button{min-height:44px}
 .grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px}
 canvas{display:block;width:100%;aspect-ratio:4/3;background:#252b30;border-radius:10px}
-#mesh{touch-action:none}#placement:empty{display:none}p{color:#c3cfca;max-width:88ch}#nodes,#placement{gap:6px;margin-top:12px}
+#mesh{touch-action:none}#placement:empty,#comparison:empty{display:none}p{color:#c3cfca;max-width:88ch}#nodes,#placement,#comparison{gap:6px;margin-top:12px}
 #result{color:#abe8ce}#depth{color:#ffce85}#depth[data-refined=true]{color:#abe8ce}summary{cursor:pointer}section{min-width:0}
 @media(max-width:720px){.grid{grid-template-columns:1fr}main{padding:14px}.row label{min-width:140px}}
 </style>
@@ -22,6 +22,7 @@ canvas{display:block;width:100%;aspect-ratio:4/3;background:#252b30;border-radiu
 <p id="summary"></p>
 <div class="grid">
 <section><header><h2>Source and SAM masks</h2></header><canvas id="photo"></canvas>
+<div class="row" id="comparison" aria-label="Check image comparison"></div>
 <p id="description"></p><div id="nodes" class="row"></div></section>
 <section><header><h2>Part mesh</h2><button id="shape" aria-pressed="false">Shape only</button></header>
 <canvas id="mesh"></canvas>

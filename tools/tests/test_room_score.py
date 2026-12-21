@@ -48,3 +48,37 @@ class SharedFrameTests(unittest.TestCase):
             changed["transform"][field] = value
             with self.subTest(field=field), self.assertRaises(ValueError):
                 self.scorer.shared_frame(self.before, changed)
+
+    def test_part_identity_survives_reordering_and_repeated_masks_fail(self):
+        track = dict(track="track-1", parts=dict(
+            frames=[dict(frame=5, width=2, height=2, nodes=[
+                dict(id="a", runs=[0, 1, 3]), dict(id="b", runs=[3, 1])])],
+            meshes=[dict(held_frame=5, views=[2, 5, 6], observations=["x", label, "z"])
+                    for label in ["a", "b"]]))
+        recipe = {"diagnostics": [track]}
+        old = self.scorer.part_masks(recipe)
+        track["parts"]["meshes"].reverse()
+        new = self.scorer.part_masks(recipe)
+        key = ("track-1", 5, "a")
+        self.assertEqual(old[key][0], "part-track-1-1")
+        self.assertEqual(new[key][0], "part-track-1-2")
+        self.assertEqual(old[key][2], new[key][2])
+        track["parts"]["meshes"].append(track["parts"]["meshes"][0])
+        with self.assertRaises(ValueError):
+            self.scorer.part_masks(recipe)
+
+    def test_only_shared_sensor_hits_enter_paired_depth_errors(self):
+        actual = self.scorer.compare_errors(np.array([.3, np.nan, -.2, .5]), np.array([.1, .2, np.nan, .8]),
+                                            np.array([True, True, True, False]))
+        self.assertEqual(actual["valid_rays"], 3)
+        self.assertEqual(actual["before"]["misses"], 1)
+        self.assertEqual(actual["after"]["misses"], 1)
+        self.assertEqual(actual["common_before"]["hits"], 1)
+        self.assertEqual(actual["common_after"]["median_absolute_error_m"], .1)
+
+    def test_part_rays_use_native_sensor_pixels_inside_resized_mask(self):
+        y, x = self.scorer.mask_pixels(2, 2, [1, 1, 2])
+        self.assertEqual(len(y), 240 * 320)
+        self.assertEqual((y.min(), y.max(), x.min(), x.max()), (0, 239, 320, 639))
+        with self.assertRaises(ValueError):
+            self.scorer.mask_pixels(2, 2, [1, 1])
