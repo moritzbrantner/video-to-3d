@@ -34,6 +34,9 @@ struct Prediction {
     orientation: [f64; 9],
     center: [f64; 3],
     depth: Vec<f32>,
+    /// The model's own score for each depth sample, mapped to [0, 1]. Absent when the
+    /// provider reports none. It never admits a sample; it only weakens accepted ones.
+    confidence: Option<Vec<f32>>,
 }
 
 /// A repeated prediction is context, never a second observation. At overlaps
@@ -126,6 +129,9 @@ pub fn export_learned(
         if view.depth.len()
             != (image.width as usize).div_ceil(stride) * (image.height as usize).div_ceil(stride)
             || view.depth.iter().any(|z| !z.is_finite() || *z < 0.)
+            || view.confidence.as_ref().is_some_and(|c| {
+                c.len() != view.depth.len() || c.iter().any(|v| !(0.0..=1.0).contains(v))
+            })
             || (view.width, view.height) != (image.width, image.height)
             || view.content_hash != ContentHash::of_bytes(&image.rgba)
         {
@@ -206,6 +212,7 @@ pub fn export_learned(
                     .collect(),
                 depth: view.depth,
                 photometric: None,
+                confidence: view.confidence,
             }
         })
         .collect();
@@ -335,6 +342,7 @@ mod tests {
                 center: [frame as f64 * 0.4, 0., 0.],
                 focal_pixels: 40.,
                 depth: vec![4.; 12 * 9],
+                confidence: None,
             })
             .collect();
         (
@@ -503,6 +511,35 @@ mod tests {
             serde_json::json!(["learned_multi_view"])
         );
         assert_eq!(material["camera_authority"], "provider_estimated");
+    }
+
+    #[test]
+    fn provider_confidence_is_validated_and_reported() {
+        let (request, input) = plane();
+        let (_, baseline) = export_learned(&request, input, None, None).unwrap();
+        assert!(!baseline.diagnostics.model_confidence);
+        let with = |values: [f32; 3]| {
+            let (_, mut input) = plane();
+            for (view, value) in input.views.iter_mut().zip(values) {
+                view.confidence = Some(vec![value; view.depth.len()]);
+            }
+            input
+        };
+        let (_, report) = export_learned(&request, with([0.9, 0.3, 0.9]), None, None).unwrap();
+        assert!(report.diagnostics.model_confidence);
+        assert_eq!(report.triangles, baseline.triangles);
+        let verification = &report.diagnostics.verification;
+        assert!(verification.accepted_low_model_confidence > 0);
+        assert!(verification.accepted_low_model_confidence < verification.accepted);
+        for values in [[0.9, 1.5, 0.9], [0.9, f32::NAN, 0.9]] {
+            assert!(export_learned(&request, with(values), None, None).is_err());
+        }
+        let mut mixed = with([0.9; 3]);
+        mixed.views[2].confidence = None;
+        assert!(export_learned(&request, mixed, None, None).is_err());
+        let mut short = with([0.9; 3]);
+        short.views[0].confidence.as_mut().unwrap().pop();
+        assert!(export_learned(&request, short, None, None).is_err());
     }
 
     #[test]

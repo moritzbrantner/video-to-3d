@@ -30,9 +30,16 @@ struct Grid {
     depth: Vec<f32>,
     // Unfiltered hypotheses from the first stereo pass. Never override geometric depth.
     photometric: Option<Vec<f32>>,
+    /// Per-sample confidence in [0, 1] reported by a learned provider. It can only lower
+    /// the confidence of a sample that already passed the shared cross-view checks.
+    confidence: Option<Vec<f32>>,
 }
 
 impl Grid {
+    fn model_confidence(&self, index: usize) -> f32 {
+        self.confidence.as_ref().map_or(1., |c| c[index])
+    }
+
     fn sample(&self, index: usize) -> f32 {
         if self.depth[index] > 0. {
             self.depth[index]
@@ -84,6 +91,8 @@ pub struct Preview {
 pub struct SurfaceDiagnostics {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub learned_windows: Option<WindowDiagnostics>,
+    /// Whether every depth map carried per-sample provider confidence.
+    pub model_confidence: bool,
     /// Reference-grid depth samples checked against each supporting source view.
     pub verification: VerificationFunnel,
     pub meshing: MeshingFunnel,
@@ -112,10 +121,14 @@ pub struct VerificationFunnel {
     pub depth_disagreement: usize,
     pub color_disagreement: usize,
     pub accepted: usize,
+    /// Accepted samples that the learned provider itself scored below one half.
+    /// Always zero when the provider reports no per-sample confidence.
+    pub accepted_low_model_confidence: usize,
 }
 
 impl VerificationFunnel {
     fn add(&mut self, other: &Self) {
+        self.accepted_low_model_confidence += other.accepted_low_model_confidence;
         self.reference_samples += other.reference_samples;
         self.missing_reference_depth += other.missing_reference_depth;
         self.insufficient_parallax += other.insufficient_parallax;
@@ -338,6 +351,14 @@ fn verify_patch(
             continue;
         }
         funnel.accepted += 1;
+        // Both depths are model claims, so the weaker one bounds the sample.
+        let model = reference
+            .grid
+            .model_confidence(i)
+            .min(source.grid.model_confidence(row * cols + col));
+        if model < 0.5 {
+            funnel.accepted_low_model_confidence += 1;
+        }
         points.push((
             Point3 {
                 x: world.x as f32,
@@ -347,7 +368,7 @@ fn verify_patch(
                 g,
                 b,
                 confidence: if learned {
-                    (0.5 * (1. - disagreement / 0.08)) as f32
+                    (0.5 * (1. - disagreement / 0.08)) as f32 * model
                 } else {
                     (1. - disagreement) as f32
                 },
@@ -521,6 +542,12 @@ fn export_grids(
                 .photometric
                 .as_ref()
                 .is_some_and(|p| p.len() != length || p.iter().any(|z| !z.is_finite() || *z < 0.))
+            || grid.confidence.as_ref().is_some_and(|c| {
+                origin != EvidenceOrigin::LearnedMultiView
+                    || c.len() != length
+                    || c.iter().any(|v| !(0.0..=1.0).contains(v))
+            })
+            || grid.confidence.is_some() != grids.maps[0].confidence.is_some()
             || grid.sources.len() > 4
             || grid.sources.contains(&grid.frame)
             || views
@@ -546,6 +573,7 @@ fn export_grids(
     let mut control = ReconstructionControl::new(&mut cancel);
     let mut diagnostics = SurfaceDiagnostics::default();
     diagnostics.meshing.depth_views = views.len();
+    diagnostics.model_confidence = grids.maps.iter().all(|g| g.confidence.is_some());
     // Keep the export bounded while covering the camera path. The adjacent views still
     // supply depth validation even when their own reference grid is not meshed.
     let references_by_index: Vec<_> = views.values().collect();
@@ -935,6 +963,7 @@ mod tests {
             sources: vec![1],
             depth: vec![5.; 24],
             photometric: None,
+            confidence: None,
         };
         let wrong = Grid {
             frame: 1,
@@ -942,6 +971,7 @@ mod tests {
             depth: vec![8.; 24],
             // A matching hypothesis cannot overrule contradictory geometric measurements.
             photometric: Some(vec![5.; 24]),
+            confidence: None,
         };
         let reference = View {
             camera: &first,
@@ -1027,6 +1057,67 @@ mod tests {
             assert_eq!(funnel.accepted, 0);
             assert_eq!(funnel.dominant_rejection(), Some(expected));
         }
+    }
+
+    #[test]
+    fn model_confidence_weakens_but_never_admits_learned_samples() {
+        let frame = FrameInput {
+            width: 24,
+            height: 16,
+            rgba: vec![100; 24 * 16 * 4],
+        };
+        let first = RegisteredCamera {
+            frame_index: 0,
+            rotation: Matrix3::identity(),
+            translation: Vector3::zeros(),
+        };
+        let second = RegisteredCamera {
+            frame_index: 1,
+            rotation: Matrix3::identity(),
+            translation: Vector3::new(-1., 0., 0.),
+        };
+        let grid = |frame, depth: f32, confidence: f32| Grid {
+            frame,
+            sources: vec![1 - frame],
+            depth: vec![depth; 24],
+            photometric: None,
+            confidence: Some(vec![confidence; 24]),
+        };
+        let verify = |reference: &Grid, source: &Grid| {
+            let mut funnel = VerificationFunnel::default();
+            let points = verify_patch(
+                &View {
+                    camera: &first,
+                    grid: reference,
+                    image: &frame,
+                },
+                &View {
+                    camera: &second,
+                    grid: source,
+                    image: &frame,
+                },
+                4,
+                4,
+                20.,
+                EvidenceOrigin::LearnedMultiView,
+                &mut funnel,
+            );
+            (points, funnel)
+        };
+        let (trusted, funnel) = verify(&grid(0, 5., 1.), &grid(1, 5., 1.));
+        assert_eq!(funnel.accepted_low_model_confidence, 0);
+        // The weaker of the two depth claims bounds every accepted sample.
+        let (doubted, low) = verify(&grid(0, 5., 1.), &grid(1, 5., 0.25));
+        assert_eq!((low.accepted, low.accepted_low_model_confidence), (20, 20));
+        assert_eq!(trusted.len(), doubted.len());
+        for ((a, _), (b, _)) in trusted.iter().zip(&doubted) {
+            assert_eq!((a.x, a.y, a.z), (b.x, b.y, b.z));
+            assert_eq!(b.confidence, 0.25 * a.confidence);
+        }
+        // Full confidence cannot rescue contradictory depth.
+        let (rejected, funnel) = verify(&grid(0, 5., 1.), &grid(1, 8., 1.));
+        assert!(rejected.is_empty());
+        assert_eq!(funnel.dominant_rejection(), Some("depth_disagreement"));
     }
 
     #[test]

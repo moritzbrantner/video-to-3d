@@ -61,7 +61,7 @@ def map_anything(snapshot, precision):
                                 use_amp=True, amp_dtype="bf16", apply_mask=True, mask_edges=True)
         for result in results:
             yield tuple(result[key][0].squeeze().cpu().numpy()
-                        for key in ("camera_poses", "intrinsics", "depth_z", "mask"))
+                        for key in ("camera_poses", "intrinsics", "depth_z", "mask", "conf"))
     return predict
 
 
@@ -80,11 +80,12 @@ def depth_anything(snapshot):
     def predict(images):
         with torch.autocast("cuda", dtype=torch.bfloat16):
             output = wrapper.model(images[None].cuda())
-        for pose, intrinsic, depth in zip(*(output[key][0].float().cpu().numpy()
-                                            for key in ("extrinsics", "intrinsics", "depth")), strict=True):
+        keys = ("extrinsics", "intrinsics", "depth", "depth_conf")
+        for pose, intrinsic, depth, confidence in zip(*(output[key][0].float().cpu().numpy() for key in keys),
+                                                      strict=True):
             transform = np.eye(4)
             transform[:3] = pose[:3]
-            yield np.linalg.inv(transform), intrinsic, depth, np.ones_like(depth, dtype=bool)
+            yield np.linalg.inv(transform), intrinsic, depth, np.ones_like(depth, dtype=bool), confidence
     return predict
 
 
@@ -108,7 +109,8 @@ def deja_view(snapshot):
         intrinsics = cameras.get_intrinsics_matrices().float().cpu().numpy()
         depths = output["depths"][0].float().cpu().numpy()
         for pose, intrinsic, depth in zip(poses, intrinsics, depths, strict=True):
-            yield pose, intrinsic, depth, np.isfinite(depth) & (depth > 0)
+            # DVLT reports no per-pixel confidence. Rust then scores samples by agreement alone.
+            yield pose, intrinsic, depth, np.isfinite(depth) & (depth > 0), None
     return predict
 
 
@@ -131,6 +133,15 @@ def load_images(manifest, records, size, *, normalize=True):
     if normalize:
         rgb = (rgb - torch.tensor([.485, .456, .406])) / torch.tensor([.229, .224, .225])
     return rgb.permute(0, 3, 1, 2).contiguous()
+
+
+def driver_version():
+    import subprocess
+    try:
+        query = ["nvidia-smi", "--query-gpu=driver_version", "--format=csv,noheader", "--id=0"]
+        return subprocess.run(query, capture_output=True, text=True, check=True, timeout=10).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return None
 
 
 def main():
@@ -191,7 +202,9 @@ def main():
     print(json.dumps(dict(model=model, revision=revision, profile=args.profile,
                           views=len(frames) if len(windows) > 1 else len(records),
                           windows=len(windows), predictions=sum(map(len, grids)),
-                          input_size=size, device=torch.cuda.get_device_name(), torch=torch.__version__,
+                          input_size=size, device=torch.cuda.get_device_name(), driver=driver_version(),
+                          cuda=torch.version.cuda, torch=torch.__version__,
+                          free_bytes_before_load=free, total_bytes=total, allocator_budget_bytes=budget,
                           load_seconds=round(loaded-started, 3), inference_seconds=round(elapsed, 3),
                           peak_allocated_bytes=torch.cuda.max_memory_allocated(),
                           peak_reserved_bytes=torch.cuda.max_memory_reserved())), file=sys.stderr)

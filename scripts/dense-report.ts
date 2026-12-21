@@ -23,6 +23,18 @@ export function verifiedTriangleCount(report: unknown): number | null {
   return count(input) && input > 0 ? input : exported;
 }
 
+/** How many accepted learned samples the provider itself doubted. Empty when it reports no confidence. */
+export function modelConfidenceSummary(diagnostics: unknown): string {
+  const d = diagnostics as {
+    model_confidence?: boolean;
+    verification?: { accepted?: number; accepted_low_model_confidence?: number };
+  } | null;
+  const accepted = d?.verification?.accepted;
+  const low = d?.verification?.accepted_low_model_confidence;
+  if (d?.model_confidence !== true || !count(accepted) || !count(low) || accepted === 0) return "";
+  return ` The model scored ${percent(low, accepted)} of accepted depth checks below one half confidence.`;
+}
+
 export function denseDiagnosticSummary(report: unknown): string | null {
   const diagnostics = (report as { diagnostics?: DenseSurfaceDiagnostics } | null)?.diagnostics;
   const v = diagnostics?.verification;
