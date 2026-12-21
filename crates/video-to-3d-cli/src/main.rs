@@ -7,6 +7,7 @@
 //! exit_code}` on failure); human-readable diagnostics go to stderr.
 
 mod accept;
+mod appearance;
 mod colmap_surface;
 mod generate_objects;
 
@@ -57,6 +58,7 @@ const USAGE: &str = "usage:
   video-to-3d object-library <object-directory> <output.glb>
   video-to-3d complete-scene <observed.glb> <object-directory> <completed.glb>
   video-to-3d generate-objects <keyframes.json> <inventory.json> <geometry.json> <output-dir>
+  video-to-3d appearance <scene.json> <keyframes.json> <output-scene.json> [adjustments.json]
   video-to-3d review <project.json> <corrections.json>
   video-to-3d status <project.json>
   video-to-3d inspect <project.json>
@@ -249,6 +251,17 @@ fn dispatch(args: &[String]) -> Outcome {
             [inventory, geometry, output] => generate_objects::run(&manifest, inventory.as_ref(), geometry.as_ref(), output.as_ref())
                 .map(|result| (result, Exit::Success)).map_err(|reason| (reason, Exit::OperationFailure)),
             _ => usage("generate-objects needs keyframes.json, inventory.json, geometry.json and an output directory")
+        },
+        "appearance" => match options {
+            [keyframes, output, adjustments @ ..] if adjustments.len() <= 1 => appearance::run(
+                &manifest,
+                keyframes.as_ref(),
+                output.as_ref(),
+                adjustments.first().map(|path| path.as_ref()),
+            )
+            .map(|report| (report, Exit::Success))
+            .map_err(|e| (e, Exit::OperationFailure)),
+            _ => usage("appearance needs scene.json, keyframes.json, an output scene path and optionally adjustments.json"),
         },
         "object-library" => match options{
             [destination] => complete_scene::run(None,&manifest,std::path::Path::new(destination))

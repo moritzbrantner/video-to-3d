@@ -1030,6 +1030,7 @@ impl SurfaceTexturesArtifact {
                 metallic: 0.0,
                 roughness: 1.0,
                 provenance: SceneProvenance::Estimated,
+                derived_from: None,
             });
         }
         Ok((resources, materials))

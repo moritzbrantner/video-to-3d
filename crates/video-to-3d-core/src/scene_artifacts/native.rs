@@ -608,6 +608,7 @@ impl BuiltInExecutor {
                 collision: None,
                 labels: Vec::new(),
                 collision_provenance: None,
+                contact_shadow: None,
             }],
             lights: Vec::new(),
             audio: Vec::new(),
