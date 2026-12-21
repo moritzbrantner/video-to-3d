@@ -6,6 +6,7 @@
 //! exactly one JSON document on stdout (results, or `{command, error,
 //! exit_code}` on failure); human-readable diagnostics go to stderr.
 
+mod accept;
 mod colmap_surface;
 mod generate_objects;
 
@@ -40,12 +41,16 @@ enum Exit {
     OperationFailure = 4,
     /// The build is not complete (blocked, canceled, or not yet run).
     Incomplete = 5,
+    /// The build ran but a quality gate, artifact check or export validation
+    /// failed (`accept`).
+    AcceptanceFailure = 6,
     /// Bad command-line usage.
     Usage = 64,
 }
 
 const USAGE: &str = "usage:
   video-to-3d build <project.json> [--jobs <n>]
+  video-to-3d accept <project.json> [<project.json>...]
   video-to-3d detect <keyframes.json> [object labels...]
   video-to-3d learned-surface <keyframes.json> <predictions.json> <output.glb> [--registration registered.json] [inventory.json]
   video-to-3d object-library <object-directory> <output.glb>
@@ -57,7 +62,8 @@ const USAGE: &str = "usage:
   video-to-3d export <project.json> --target web|glb [--scene-mode completed|observed]
 
 exit codes: 0 success, 1 internal error, 2 invalid project, 3 unsupported capability,
-            4 operation/provider failure, 5 incomplete build, 64 usage error";
+            4 operation/provider failure, 5 incomplete build, 6 acceptance failure,
+            64 usage error";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -189,6 +195,9 @@ fn dispatch(args: &[String]) -> Outcome {
     let Some(command) = args.first() else {
         return usage("missing command");
     };
+    if command == "accept" {
+        return accept::run(&args[1..]);
+    }
     let Some(manifest) = args.get(1) else {
         return usage("missing project manifest path");
     };
