@@ -118,6 +118,13 @@ def capture(args, root):
     return frames, registration, inventory, scene, exports / 'export_4800.ply'
 
 
+def tracking_requested(recipe):
+    layout = json.loads(recipe.read_bytes())
+    return any((mesh.get('temporal') or {}).get('reason') == 'requested'
+               for row in layout['diagnostics']
+               for mesh in (row.get('parts') or {}).get('meshes', []))
+
+
 def deliver(args, root, inputs):
     frames, registration, inventory, scene, ply = inputs
     cameras = root / 'cameras.json'
@@ -136,8 +143,20 @@ def deliver(args, root, inputs):
         run('uv', 'run', '--no-sync', '--directory', sidecar, 'python', '-m', 'semantic_sidecar.parts',
             frames, inventory, masks, '--depth', args.part_depth, gpu=True)
         extra.append(masks)
-    run(EXAMPLES / 'room_layout', frames, registration, inventory, cameras, out / 'source', root / 'catalog.json',
-        *extra, output=recipe)
+    solve = (EXAMPLES / 'room_layout', frames, registration, inventory, cameras,
+             out / 'source', root / 'catalog.json', *extra)
+    run(*solve, output=recipe)
+    if not args.part_masks and args.part_depth and tracking_requested(recipe):
+        # Keep the first evidence and recipe for reproducibility. A cached
+        # --part-masks run always replays its exact inputs without inference.
+        initial = root / 'seed-layout.json'
+        native = root / 'seed-masks.json'
+        recipe.rename(initial)
+        (out / 'source').rename(root / 'seed-source')
+        masks.rename(native)
+        run('uv', 'run', '--no-sync', '--directory', sidecar, 'python', '-m',
+            'semantic_sidecar.track_parts', frames, initial, native, masks, gpu=True)
+        run(*solve, output=recipe)
     run(EXAMPLES / 'splat_layers', recipe, ply, out / 'layers')
     blender = [args.blender, '--background', '--factory-startup', '--python-exit-code', 1, '--python']
     build = [*blender, ROOM / 'build.py', '--', recipe, out]
