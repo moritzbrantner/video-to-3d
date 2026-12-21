@@ -488,6 +488,7 @@ class ApprovedIdentityWithoutPreparationAcceptance(unittest.TestCase):
         self.assertEqual(checker.validate_manifest(json.loads(ORACLE.read_text())), [])
         legacy = json.loads((ROOT / 'benchmarks/real-video-corpus.json').read_text())
         legacy['cases'] = [case for case in legacy['cases'] if not case.get('preparation')]
+        legacy.pop('subsets')
         self.assertTrue(legacy['cases'], 'existing legacy corpus positive must be populated')
         self.assertEqual(checker.validate_manifest(legacy), [])
         for index in [0, 1]:

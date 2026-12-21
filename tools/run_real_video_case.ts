@@ -1,4 +1,5 @@
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { buildVideoSamplingPlan } from "../apps/web/src/videoSampling";
@@ -7,6 +8,7 @@ type CorpusCase = {
   id: string;
   asset: {
     expected_file: string;
+    sha256?: string;
   };
   preparation?: {
     trim: {start_seconds: number; end_seconds: number};
@@ -110,6 +112,12 @@ if (!existsSync(videoPath)) {
   throw new Error(
     `missing benchmark asset ${videoPath}; acquire it according to benchmarks/README.md`,
   );
+}
+if (benchmarkCase.asset.sha256) {
+  const actual = createHash("sha256").update(readFileSync(videoPath)).digest("hex");
+  if (actual !== benchmarkCase.asset.sha256) {
+    throw new Error(`benchmark asset ${videoPath} has sha256 ${actual}, manifest pins ${benchmarkCase.asset.sha256}`);
+  }
 }
 
 const probe = JSON.parse(
