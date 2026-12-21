@@ -122,6 +122,7 @@ fn minimal_scene_round_trips_without_renderer_state() {
         collision: Some(CollisionShape::Sphere { radius: 0.5 }),
         labels: Vec::new(),
         collision_provenance: Some(SceneProvenance::Authored),
+        contact_shadow: None,
     });
     let document = scene.to_canonical_json().unwrap();
     assert_eq!(AssembledScene::from_json(&document).unwrap(), scene);

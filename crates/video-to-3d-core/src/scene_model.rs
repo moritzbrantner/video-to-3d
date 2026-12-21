@@ -236,6 +236,49 @@ pub struct Material {
     /// Origin of the material factors themselves (texture provenance lives on
     /// the texture resource).
     pub provenance: SceneProvenance,
+    /// Appearance lineage: the material this one was derived from. A derived
+    /// material keeps its source's provenance and texture evidence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub derived_from: Option<MaterialDerivation>,
+}
+
+/// Largest exposure change an appearance adjustment may apply, in stops.
+pub const MAX_ADJUSTMENT_EXPOSURE_EV: f32 = 2.0;
+/// Per-channel color gain bounds of an appearance adjustment.
+pub const ADJUSTMENT_COLOR_GAIN_RANGE: (f32, f32) = (0.5, 2.0);
+/// Darkest a contact shadow may get; it never fully blacks out the support.
+pub const MAX_CONTACT_SHADOW_OPACITY: f32 = 0.8;
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MaterialDerivation {
+    pub source: String,
+    pub operation: MaterialOperation,
+}
+
+/// Appearance-only operation that produced a derived material.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum MaterialOperation {
+    /// Factors normalized into the production PBR range.
+    Normalized,
+    /// Bounded color/exposure/roughness adjustment of an inserted object.
+    Adjusted {
+        exposure_ev: f32,
+        color_gain: [f32; 3],
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        roughness: Option<f32>,
+    },
+}
+
+/// Bounded contact-shadow approximation under an inserted object, centred on
+/// the object's origin and lying on its local support plane.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContactShadow {
+    pub radius: f32,
+    pub opacity: f32,
+    pub provenance: SceneProvenance,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -301,6 +344,9 @@ pub struct SceneAsset {
     /// resource of its own. Required exactly when such a primitive is used.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub collision_provenance: Option<SceneProvenance>,
+    /// Appearance-only; never part of the asset's geometry or collision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contact_shadow: Option<ContactShadow>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -599,7 +645,72 @@ impl AssembledScene {
             if let Some(texture) = &material.base_color_texture {
                 resource_of(&material.id, texture, ResourceKind::Texture)?;
             }
+            if let Some(MaterialDerivation {
+                operation:
+                    MaterialOperation::Adjusted {
+                        exposure_ev,
+                        color_gain,
+                        roughness,
+                    },
+                ..
+            }) = &material.derived_from
+            {
+                let (low, high) = ADJUSTMENT_COLOR_GAIN_RANGE;
+                if !(exposure_ev.is_finite() && exposure_ev.abs() <= MAX_ADJUSTMENT_EXPOSURE_EV)
+                    || color_gain
+                        .iter()
+                        .any(|gain| !gain.is_finite() || !(low..=high).contains(gain))
+                    || roughness.is_some_and(|value| !(0.0..=1.0).contains(&value))
+                {
+                    return invalid(format!(
+                        "material `{}` adjustment exceeds its bounds (|exposure| <= {MAX_ADJUSTMENT_EXPOSURE_EV} EV, gain in [{low}, {high}], roughness in [0, 1])",
+                        material.id
+                    ));
+                }
+            }
             materials.insert(material.id.as_str());
+        }
+        let material_by_id: BTreeMap<&str, &Material> = self
+            .materials
+            .iter()
+            .map(|material| (material.id.as_str(), material))
+            .collect();
+        for material in &self.materials {
+            poll().map_err(SceneProjectError::Malformed)?;
+            let Some(derivation) = &material.derived_from else {
+                continue;
+            };
+            let Some(source) = material_by_id.get(derivation.source.as_str()) else {
+                return invalid(format!(
+                    "material `{}` derives from unknown material `{}`",
+                    material.id, derivation.source
+                ));
+            };
+            // Lineage is appearance-only: no relabeled origin and no swapped
+            // texture evidence.
+            if source.provenance != material.provenance
+                || source.base_color_texture != material.base_color_texture
+            {
+                return invalid(format!(
+                    "derived material `{}` must keep the provenance and texture of `{}`",
+                    material.id, source.id
+                ));
+            }
+            let mut visited = BTreeSet::from([material.id.as_str()]);
+            let mut current = Some(derivation.source.as_str());
+            while let Some(id) = current {
+                poll().map_err(SceneProjectError::Malformed)?;
+                if !visited.insert(id) {
+                    return invalid(format!(
+                        "material `{}` has a cyclic derivation chain",
+                        material.id
+                    ));
+                }
+                current = material_by_id
+                    .get(id)
+                    .and_then(|material| material.derived_from.as_ref())
+                    .map(|derivation| derivation.source.as_str());
+            }
         }
 
         let mut assets = BTreeMap::new();
@@ -688,6 +799,28 @@ impl AssembledScene {
                     ))
                 }
                 None => {}
+            }
+            if let Some(shadow) = &asset.contact_shadow {
+                if asset.role != AssetRole::EditableObject {
+                    return invalid(format!(
+                        "asset `{}` contact shadow is only defined for editable objects",
+                        asset.id
+                    ));
+                }
+                if !(shadow.radius.is_finite() && shadow.radius > 0.0)
+                    || !(0.0..=MAX_CONTACT_SHADOW_OPACITY).contains(&shadow.opacity)
+                {
+                    return invalid(format!(
+                        "asset `{}` contact shadow needs a positive radius and opacity within [0, {MAX_CONTACT_SHADOW_OPACITY}]",
+                        asset.id
+                    ));
+                }
+                if shadow.provenance.requires_camera_evidence() {
+                    return invalid(format!(
+                        "asset `{}` contact shadow cannot claim camera-backed provenance",
+                        asset.id
+                    ));
+                }
             }
             let mut labels = BTreeSet::new();
             for label in &asset.labels {
