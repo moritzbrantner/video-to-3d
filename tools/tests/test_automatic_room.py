@@ -33,7 +33,7 @@ class AutomaticRoom(unittest.TestCase):
                 root.mkdir()
                 args = app.argparse.Namespace(part_depth=depth, part_masks=cache, blender="blender",
                                               samples=1, runtime=folder)
-                with patch.object(app, "run") as call, patch("builtins.print"):
+                with patch.object(app, "run") as call, patch("builtins.print"), patch.object(app, "tracking_requested", return_value=False):
                     app.deliver(args, root, inputs)
                 passes = [c for c in call.call_args_list if 'semantic_sidecar.parts' in c.args]
                 self.assertEqual(len(passes), int(depth > 0))
@@ -43,6 +43,37 @@ class AutomaticRoom(unittest.TestCase):
                 solve, = [c for c in call.call_args_list if c.args[0] == app.EXAMPLES / 'room_layout']
                 self.assertEqual(solve.args[1:4], inputs[:3])
                 self.assertEqual(solve.args[7:], (cache or root / 'part-masks.json',) if cache or depth else ())
+
+    def test_video_retry_uses_the_same_solver_and_preserves_seed_evidence(self):
+        with tempfile.TemporaryDirectory() as tmp, runner() as app:
+            root = Path(tmp)
+            inputs = tuple(root / item for item in ('frames', 'registration', 'inventory', 'scene', 'ply'))
+            args = app.argparse.Namespace(part_depth=2, part_masks=None, blender="blender", samples=1, runtime=root)
+            calls = []
+
+            def run(*cmd, output=None, gpu=False):
+                if 'semantic_sidecar.parts' in cmd:
+                    cmd[-3].write_text("initial masks")
+                if 'semantic_sidecar.track_parts' in cmd:
+                    self.assertTrue(gpu)
+                    self.assertEqual(cmd[-2].read_text(), "initial masks")
+                    self.assertTrue(app.tracking_requested(cmd[-3]))
+                    cmd[-1].write_text("tracked masks")
+                if cmd[0] == app.EXAMPLES / 'room_layout':
+                    calls.append(cmd)
+                    cmd[-3].mkdir()
+                    (cmd[-3] / 'crop.png').write_text(str(len(calls)))
+                    self.assertEqual(cmd[-1].read_text(), "initial masks" if len(calls) == 1 else "tracked masks")
+                    task = {"temporal": {"reason": "requested"}}
+                    output.write_text(json.dumps({"diagnostics": [{"parts": {"meshes": [task]}}]}))
+
+            with patch.object(app, 'run', run), patch('builtins.print'):
+                app.deliver(args, root, inputs)
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(calls[0], calls[1])
+            self.assertEqual((root / 'seed-masks.json').read_text(), "initial masks")
+            self.assertEqual((root / 'seed-source/crop.png').read_text(), "1")
+            self.assertEqual((root / 'library/source/crop.png').read_text(), "2")
 
     def test_subset_preserves_indices_and_pixel_receipts(self):
         with tempfile.TemporaryDirectory() as tmp, runner() as app:

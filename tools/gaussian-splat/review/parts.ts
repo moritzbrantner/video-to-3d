@@ -14,6 +14,8 @@ type Parallax = {
 type Part = { frame: number; file: string; observations: string[]; overlap: number; blob: string;
   direction?: [number, number, number];
   outline?: number[];
+  temporal?: { target: string; frames: [number, number, number]; accepted: boolean; reason?: string;
+    runs?: number[]; added?: number; previous_outline?: number[]; before?: [number, number] };
   local?: boolean;
   contrastFrames?: number[];
   topology?: { status: "closed" | "repaired" | "unresolved";
@@ -117,18 +119,40 @@ async function showMask(index: number, mode = "SAM mask") {
     "All proposals in this view. Select a mask to inspect its parent.";
   el("comparison").replaceChildren();
   const part = node && selected?.frame === frame.frame && selected.observations.includes(node.id) ? selected : undefined;
-  const previous = part?.topology?.boundary?.previous_outline;
+  const track = selected?.temporal?.accepted ? selected.temporal : undefined;
+  const adjustment = part?.temporal?.accepted ? part.temporal : part?.topology?.boundary;
+  const previous = adjustment?.previous_outline;
+  const tracked = track && node?.id === track.target ? track : undefined;
   const outline = mode === "Earlier mesh" ? previous : mode === "Current mesh" ? part?.outline : undefined;
   if (part?.outline) {
     for (const label of ["Source", "SAM mask", ...(previous ? ["Earlier mesh"] : []), "Current mesh"]) {
       button("comparison", label, label === mode, () => showMask(index, label));
     }
+    if (track) button("comparison", "Tracked frame " + track.frames[0], false, () => {
+      frameSelect.value = String(track.frames[0]);
+      showFrame();
+    });
     if (outline) {
-      const overlap = mode === "Earlier mesh" ? part.topology?.boundary?.before?.[1] : part.overlap;
+      const overlap = mode === "Earlier mesh" ? adjustment?.before?.[1] : part.overlap;
       el("description").textContent = mode + " · " + ((overlap ?? 0) * 100).toFixed(1) +
         "% overlap. Green is shared, orange is missing from the mesh and purple extends beyond the mask.";
     } else if (mode === "Source") {
       el("description").textContent = "Check frame " + frame.frame + " without overlays.";
+    }
+  } else if (tracked) {
+    for (const label of ["Source", "SAM mask", "Video mask"]) {
+      button("comparison", label, label === mode, () => showMask(index, label));
+    }
+    button("comparison", "Check frame " + selected!.frame, false, () => {
+      frameSelect.value = String(selected!.frame);
+      showFrame();
+    });
+    if (mode === "Video mask") {
+      const original = node.runs.reduce((sum, n, i) => sum + (i % 2 ? n : 0), 0);
+      el("description").textContent = "Green marks " + original + " original pixels. Purple marks " + tracked.added +
+        " additional pixels supported by tracking from frames " + tracked.frames.slice(1).join(" and ") + ".";
+    } else if (mode === "Source") {
+      el("description").textContent = "Fitting frame " + frame.frame + " without overlays.";
     }
   }
   el("nodes").replaceChildren();
@@ -155,7 +179,9 @@ async function showMask(index: number, mode = "SAM mask") {
       at += count;
     }
   };
-  if (node && outline) {
+  if (node && tracked?.runs && mode === "Video mask") {
+    comparePixels(rgba, node, tracked.runs);
+  } else if (node && outline) {
     comparePixels(rgba, node, outline);
   } else if (node && mode !== "Source") {
     if (parent != null) tint(nodes[parent], [243, 163, 64], .3);
@@ -191,7 +217,8 @@ async function showMask(index: number, mode = "SAM mask") {
 function showFrame() {
   frame = group.frames[frameSelect.selectedIndex];
   const mask = frame.nodes.findIndex(n => selected?.observations.includes(n.id));
-  void showMask(mask);
+  const tracked = selected?.temporal;
+  void showMask(mask, tracked?.accepted && tracked.frames[0] === frame.frame ? "Video mask" : "SAM mask");
 }
 
 function depthLabel(part: Part) {
@@ -229,6 +256,16 @@ function showDepth(part?: Part) {
     depth.textContent += " Mesh warning. The candidate may contain disconnected pieces or invalid seams.";
   }
   const lines = [];
+  const track = part.temporal;
+  if (track?.accepted) {
+    depth.textContent += " Tracking may have filled an opening. Compare the video mask with the source on frame " +
+      track.frames[0] + ".";
+    lines.push("Two SAM video tracks expanded the mask on frame " + track.frames[0] +
+      ". The check frame was excluded from both tracks. This only refines the inferred outline.");
+  } else if (track) {
+    lines.push(track.reason === "requested" ? "This mask may be partial. No video retry was supplied." :
+      "Video adjustment skipped on frame " + track.frames[0] + " (" + track.reason + ").");
+  }
   const edge = part.topology?.boundary;
   if (edge?.accepted && edge.before && edge.after) {
     const percent = (value: number) => (value * 100).toFixed(1) + "%";

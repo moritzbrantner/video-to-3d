@@ -291,6 +291,22 @@ On the Freiburg 3 cabinet development run compared with f96465c, the check image
 
 Camera-center RMSE was 12.3 mm. The small differences do not establish absolute accuracy. The fifth candidate stayed unchanged. None of the five has verified clearance. A trial without the three-direction requirement worsened median depth on two office candidates despite better silhouettes. The final replay preserved all seven earlier office meshes and recovered a separate eighth proposal at 55.9% overlap. The original teddy, kitchen and hotel meshes and the two kitchen attachments were unchanged. One office and one hotel candidate still had unresolved topology. These were development inputs. Shared policy sourceRevision was `d3f519264c4de4f086d19a1c704de47fba37c5a4-dirty`.
 
+### Retrying a partial part mask
+
+The normal video path and fresh searches with `--part-depth 2` can retry one unusually small fitting mask per matched part. Rust compares its area with those of its two nearest neighbors within 16 frames. All three must lie on the same side of the reserved image. If several masks fall below half of both neighboring areas, only the strongest contraction qualifies. The solver requires three separated viewing directions and skips parts with accepted relief geometry. It uses no object names or shape templates.
+
+The local SAM 2.1 video provider starts once from each neighbor with fresh tracking memory. The reserved image cannot be a seed, target or intermediate image. Rust checks the seed IDs and every frame fingerprint. The predictions must overlap by at least 75% IoU and agree on at least 80% of the original foreground. Only pixels in both predictions, inside the parent and connected to the exterior of the original mask can be added. The added area cannot exceed twice the original. This protects enclosed holes in the input mask. An open contour can still close over background.
+
+The second fit keeps the original sampling grid and limits occupied cell centers to the earlier depth range. It must form one closed surface within the parent bounds, pass placement validation, improve mean overlap with the original fitting masks and preserve or improve the reserved score. Each score must reach 55%. The result is a silhouette candidate. Tracking supplies no new depth evidence or permission to attach it.
+
+For any clip, replay `seed-masks.json` and `part-masks.json` separately with `--part-masks` to compare the two fits without running inference. The initial recipe and crops are saved as `seed-layout.json` and `seed-source/` when a retry runs. Inspect `temporal` in the part records for the outcome. In `parts.html`, use **Tracked frame** to compare the original image, SAM mask and video mask. **Check frame** returns to the two projections scored against the original segmentation.
+
+On the Freiburg 3 pedestal, frames 56 and 52 added 241 pixels to a 157-pixel mask on frame 61. Part 2 improved from 66.2% to 78.5% fitting overlap and from 74.8% to 89.5% on reserved frame 40. The two meshes hit 573 and 675 of the same 1,014 valid mask rays. On the 573 shared hits, median absolute axial error changed from 5.93 to 5.70 mm. Camera alignment RMSE was 12.3 mm.
+
+A separate check traced sensor rays from 70 intermediate views, excluding part hits behind the furnished mesh. Median error on the 24,751 shared visible hits changed from 21.4 to 21.0 mm. The 6,389 additional visible hits had 34.6 mm median error, raising the overall median to 23.2 mm. These rays lack independent part masks. The center may include the surface behind the rim. Filtering by color alone produced unsupported tunnels in two trials. The part stays separate.
+
+Fresh inference reproduced the cached layout. A changed intermediate image fingerprint reverted the fit. All 36 other part meshes across the pedestal, teddy, kitchen, office and hotel were unchanged. The office contraction lacked sufficient camera separation. Only one real example exercised a successful retry. These are development results. Shared policy sourceRevision was `d3f519264c4de4f086d19a1c704de47fba37c5a4-dirty`.
+
 ### Local depth replay
 
 On the same two-level mask inputs, one of 23 candidate volumes passed the relative depth, topology, contact and texture checks. The kitchen had 15 candidates, the office six and the hotel two. One hotel region and two kitchen regions moved with their surrounding surface at the available resolution. All office and hotel proposals stayed separate. No scene supplied independent ground truth for these small parts.
