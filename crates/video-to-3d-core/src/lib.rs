@@ -37,6 +37,8 @@ pub mod semantic_inventory;
 pub mod semantic_review;
 pub mod surface_materials;
 pub mod textured_glb;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod web_bundle;
 
 mod dense;
 mod keyframe_selection;

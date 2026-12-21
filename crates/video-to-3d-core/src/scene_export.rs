@@ -715,17 +715,17 @@ fn folded(path: &Path) -> PathBuf {
         .map(|component| component.as_os_str().to_ascii_lowercase())
         .collect()
 }
-fn aliases(a: &Path, b: &Path) -> bool {
+pub(crate) fn aliases(a: &Path, b: &Path) -> bool {
     let a = folded(a);
     let b = folded(b);
     a.starts_with(&b) || b.starts_with(&a)
 }
-fn temporary_path(path: &Path) -> PathBuf {
+pub(crate) fn temporary_path(path: &Path) -> PathBuf {
     let mut temporary = path.as_os_str().to_owned();
     temporary.push(".tmp");
     PathBuf::from(temporary)
 }
-fn physical_export_path(path: &Path) -> Result<PathBuf, ExportError> {
+pub(crate) fn physical_export_path(path: &Path) -> Result<PathBuf, ExportError> {
     let mut existing = path;
     let mut suffix = Vec::new();
     loop {
