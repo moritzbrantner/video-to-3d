@@ -31,6 +31,7 @@ pub mod scene_artifacts;
 pub mod scene_export;
 pub mod scene_model;
 pub mod scene_project;
+pub mod scene_quality;
 pub mod scene_runner;
 pub mod scene_store;
 pub mod semantic_inventory;

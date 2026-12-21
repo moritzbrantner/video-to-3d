@@ -419,6 +419,30 @@ stage_artifact_document!(
     MESH_STAGE_ARTIFACT_SCHEMA_VERSION
 );
 
+impl CameraStageArtifact {
+    /// Frames with an accepted (bundle-adjusted) camera pose.
+    pub fn registered_frames(&self) -> Vec<usize> {
+        self.sparse
+            .final_cameras
+            .iter()
+            .map(|camera| camera.frame_index)
+            .collect()
+    }
+
+    /// Bundle-adjustment diagnostics of the selected solve, including the
+    /// median/RMSE reprojection error before and after adjustment.
+    pub fn bundle_adjustment(&self) -> &crate::BundleAdjustmentStats {
+        &self.sparse.multi_view.bundle_adjustment
+    }
+}
+
+impl DenseStageArtifact {
+    /// Dense diagnostics: accepted points and reciprocal depth checks.
+    pub fn stats(&self) -> &DenseStats {
+        &self.dense.stats
+    }
+}
+
 fn check_schema_version(
     artifact: ReconstructionStage,
     found: u32,
