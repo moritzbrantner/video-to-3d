@@ -458,6 +458,45 @@ the Rust `ReconstructionEvidenceView` validation/fusion contract before it may
 affect product scene export. Object segmentation, object-specific reconstruction
 and Blender independent editability remain separate gates in #77/#79.
 
+## Compare built-in, learned and hybrid providers (#81)
+
+One command runs three modes on the same keyframes, times each one as a whole
+and lets Rust compare them:
+
+- `built-in`: COLMAP PatchMatch depth on the sparse registration (`tools/colmap-dense/run.sh`).
+- `learned`: the learned profile's own cameras and depth, without registration.
+- `hybrid`: the same learned depth placed on the COLMAP registration and landmark scale.
+
+```sh
+cargo build --release -p video-to-3d-cli
+VIDEO_TO_3D_LEARNED_DEPTH=int8 heavy --gpu bun scripts/provider-benchmark.ts \
+  tum-office keyframes.json registered.json sparse-work fresh-output-dir --tum extracted-tum-rgbd
+```
+
+All three modes pass through the same Rust cross-view verifier in one binary,
+so no provider gets its own thresholds. `video-to-3d provider-benchmark runs.json`
+rejects a fixture whose modes used different keyframe manifests or lacks
+exactly one built-in run. It reports quality and cost separately:
+
+- **Quality** uses held-out TUM depth when every compared run has it: fraction of
+  valid rays within 10 cm and coverage (±0.02 is noise), and median error on hits
+  (±10% is noise). Without independent depth it compares only the Rust-accepted
+  textured triangle count (±10%) and the largest connected piece's share of the
+  surface (±0.02). That basis is reported as `accepted_surface` and says nothing
+  about accuracy.
+- **Cost** is the wall-clock ratio against the built-in run, plus the PyTorch
+  peak reservation for learned modes. COLMAP's memory is not measured.
+
+The verdict per learned or hybrid run is `improves`, `regresses`, `mixed`
+(better on some quality metrics, worse on others), `costs_more` (quality within
+noise but more than 10% slower or larger) or `equivalent`. Cost never turns a
+quality regression into anything else.
+
+A hybrid run whose landmark anchoring failed keeps the model's own cameras. The
+command lists it as a violation, gives it no verdict and exits 6. The observed
+built-in surface is never replaced by a learned one in any mode; each mode
+writes its own GLB.
+
 ## Compare a reconstruction with a Blender scene
 
 Use a static scene with a perspective camera, opaque visible geometry, and matching viewport and render geometry. Extract any linked assets alongside the blend file. The following example uses Christophe Seux’s [Classroom from Blender’s demo collection](https://www.blender.org/download/demo-files/). Run from the repository root with Blender and FFmpeg on the path and the [converter set up](../README.md#convert-a-local-video).
