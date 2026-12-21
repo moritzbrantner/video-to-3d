@@ -34,6 +34,7 @@ pub mod scene_project;
 pub mod scene_runner;
 pub mod scene_store;
 pub mod semantic_inventory;
+pub mod semantic_review;
 pub mod surface_materials;
 pub mod textured_glb;
 #[cfg(not(target_arch = "wasm32"))]

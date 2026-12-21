@@ -305,6 +305,7 @@ fn foreground_requires_another_track_with_repeated_observed_depth() {
         tracks,
         uncertainties: vec![],
         measurements: None,
+        review: None,
     };
     let checked: Vec<_> = inventory.observations.iter().zip(&cams).collect();
     let vertices = planar::Solid::box_vertices(V::new(0., 0., 4.5), V::new(3.2, 2., 1.));
