@@ -461,6 +461,7 @@ fn cycles_are_rejected() {
             provider: None,
             max_attempts: 1,
             vocabulary: None,
+            corrections: None,
         },
         OperationDeclaration {
             id: "b".into(),
@@ -469,6 +470,7 @@ fn cycles_are_rejected() {
             provider: None,
             max_attempts: 1,
             vocabulary: None,
+            corrections: None,
         },
     ];
     match topological_order(&operations) {
@@ -522,11 +524,154 @@ fn artifacts_must_match_their_producing_operation() {
 
 #[test]
 fn every_operation_kind_produces_a_distinct_artifact_kind() {
+    // A semantic review produces a (reviewed) semantic inventory, so its
+    // consumers read it exactly like provider evidence.
+    assert_eq!(
+        OperationKind::SemanticReview.output(),
+        ArtifactKind::SemanticInventory
+    );
     let outputs: BTreeSet<ArtifactKind> = OperationKind::ALL
         .iter()
+        .filter(|kind| **kind != OperationKind::SemanticReview)
         .map(|kind| kind.output())
         .collect();
-    assert_eq!(outputs.len(), OperationKind::ALL.len());
+    assert_eq!(outputs.len(), OperationKind::ALL.len() - 1);
+}
+
+fn semantic_document() -> Value {
+    json!({
+        "schema_version": 1, "project_id": "review", "quality_mode": "standard",
+        "inputs": [{ "id": "clip", "path": "media/clip.webm", "content_hash": CLIP_HASH, "byte_length": 4096 }],
+        "provider_policy": { "execution": "local_only", "providers": [
+            { "id": "local-sam", "location": "local", "capabilities": ["semantic_inventory"], "revision": "r1" }] },
+        "operations": [
+            { "id": "ingest", "kind": "ingest_video", "inputs": [{ "media": "clip" }] },
+            { "id": "sparse", "kind": "sparse_reconstruction", "inputs": [{ "operation": "ingest" }] },
+            { "id": "dense", "kind": "dense_reconstruction", "inputs": [{ "operation": "ingest" }, { "operation": "sparse" }] },
+            { "id": "mesh", "kind": "surface_mesh", "inputs": [{ "operation": "dense" }] },
+            { "id": "semantic", "kind": "semantic_inventory", "provider": "local-sam", "inputs": [{ "operation": "ingest" }] },
+            { "id": "objects", "kind": "object_identity",
+              "inputs": [{ "operation": "semantic" }, { "operation": "sparse" }, { "operation": "mesh" }] }
+        ],
+        "requested_outputs": ["object_identity"]
+    })
+}
+
+fn pushed(mut document: Value, operation: Value) -> Value {
+    document["operations"]
+        .as_array_mut()
+        .unwrap()
+        .push(operation);
+    document
+}
+
+fn review(
+    action: crate::semantic_review::SemanticCorrection,
+) -> crate::semantic_review::SemanticCorrections {
+    crate::semantic_review::SemanticCorrections {
+        schema_version: crate::semantic_review::SEMANTIC_CORRECTIONS_SCHEMA_VERSION,
+        source_inventory: ContentHash::new(OTHER_HASH).unwrap(),
+        corrections: vec![action],
+    }
+}
+
+#[test]
+fn recording_corrections_inserts_a_review_and_invalidates_only_its_consumers() {
+    use crate::semantic_review::SemanticCorrection;
+    let mut manifest = parse(&semantic_document()).unwrap();
+    let before = manifest.operation_identities().unwrap();
+    let id = manifest
+        .review_semantic_inventory(review(SemanticCorrection::Reject {
+            observation: "obs-1".into(),
+        }))
+        .unwrap();
+    assert_eq!(id, "semantic-review");
+    let objects = manifest
+        .operations
+        .iter()
+        .find(|o| o.id == "objects")
+        .unwrap();
+    assert!(objects
+        .inputs
+        .contains(&OperationInput::Operation("semantic-review".into())));
+    assert!(!objects
+        .inputs
+        .contains(&OperationInput::Operation("semantic".into())));
+    let after = manifest.operation_identities().unwrap();
+    for unchanged in ["ingest", "sparse", "dense", "mesh", "semantic"] {
+        assert_eq!(before[unchanged], after[unchanged], "{unchanged}");
+    }
+    assert_ne!(before["objects"], after["objects"]);
+
+    // Save/reopen keeps the corrections and identities.
+    let reopened = SceneProjectManifest::from_json(&manifest.to_canonical_json().unwrap()).unwrap();
+    assert_eq!(reopened.operation_identities().unwrap(), after);
+
+    // Editing corrections reuses the declared review and changes only it and
+    // its consumers.
+    let edited_id = manifest
+        .review_semantic_inventory(review(SemanticCorrection::Detach {
+            observation: "obs-1".into(),
+        }))
+        .unwrap();
+    assert_eq!(edited_id, id);
+    assert_eq!(
+        manifest
+            .operations
+            .iter()
+            .filter(|o| o.kind == OperationKind::SemanticReview)
+            .count(),
+        1
+    );
+    let edited = manifest.operation_identities().unwrap();
+    assert_eq!(edited["semantic"], after["semantic"]);
+    assert_ne!(edited["semantic-review"], after["semantic-review"]);
+    assert_ne!(edited["objects"], after["objects"]);
+}
+
+#[test]
+fn semantic_review_declarations_fail_closed() {
+    let document = semantic_document();
+    // Only a review declares corrections.
+    expect_invalid(
+        &with(
+            document.clone(),
+            "/operations/4/corrections",
+            serde_json::to_value(review(crate::semantic_review::SemanticCorrection::Detach {
+                observation: "obs-1".into(),
+            }))
+            .unwrap(),
+        ),
+        "only semantic_review can",
+    );
+    // A review consumes exactly one semantic inventory.
+    let reviewed = pushed(
+        document.clone(),
+        json!({ "id": "review", "kind": "semantic_review", "inputs": [{ "operation": "ingest" }] }),
+    );
+    expect_invalid(&reviewed, "cannot consume `ingest`");
+    // A consumer cannot read both the provider and the reviewed inventory.
+    let both = with(
+        pushed(
+            document,
+            json!({ "id": "review", "kind": "semantic_review", "inputs": [{ "operation": "semantic" }] }),
+        ),
+        "/operations/5/inputs",
+        json!([{ "operation": "semantic" }, { "operation": "review" }, { "operation": "sparse" }, { "operation": "mesh" }]),
+    );
+    expect_invalid(&both, "must consume exactly one semantic_inventory");
+    // Corrections need one semantic inventory to review.
+    let mut plain = parse(&standard_document()).unwrap();
+    let error = plain
+        .review_semantic_inventory(review(crate::semantic_review::SemanticCorrection::Detach {
+            observation: "obs-1".into(),
+        }))
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("exactly one semantic_inventory"),
+        "{error}"
+    );
+    assert_eq!(plain, parse(&standard_document()).unwrap());
 }
 
 #[test]
@@ -647,6 +792,7 @@ fn built_in_operations_carry_an_implementation_revision() {
         max_attempts: 1,
         inputs: Vec::new(),
         vocabulary: None,
+        corrections: None,
     };
     let encoded = serde_json::to_vec(&identity).unwrap();
     let bumped = OperationIdentityInput {

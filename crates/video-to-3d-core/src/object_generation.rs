@@ -273,6 +273,7 @@ mod tests {
             tracks: Vec::new(),
             uncertainties: Vec::new(),
             measurements: None,
+            review: None,
         };
         let view = ReferenceView {
             observation: "o".into(),

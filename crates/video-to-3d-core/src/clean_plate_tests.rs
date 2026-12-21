@@ -96,6 +96,7 @@ fn inputs() -> (SemanticInventoryArtifact, ObjectReferencesArtifact) {
         tracks: Vec::new(),
         uncertainties: Vec::new(),
         measurements: None,
+        review: None,
     };
     let references = ObjectReferencesArtifact {
         schema_version: OBJECT_REFERENCES_SCHEMA_VERSION,
