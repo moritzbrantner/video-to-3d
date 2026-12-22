@@ -152,6 +152,19 @@ footer { padding: 30px 0 8px; color: #6f8995; font-size: 0.8rem; text-align: cen
 .object-list p { width: 100%; margin: .4rem 0; color: var(--muted); }
 .object-list button { cursor: pointer; }
 .object-list button[aria-pressed="true"] { border-color: #ffc248; }
+.track-frames { display: flex; flex-wrap: wrap; gap: .25rem; }
+.object-list .track-frames button { min-width: 2.1rem; padding: .2rem .35rem; font-size: .8rem; }
+.track-frames button[data-state="detected"] { background: #2d5a3d; }
+.track-frames button[data-state="weak"] { background: #5a4d22; }
+.track-frames button[data-state="ambiguous"] { background: #5a3a22; }
+.track-frames button[data-state="missing"] { background: #5a2626; }
+.track-frames button[data-state="absent"] { opacity: .55; }
+.track-frames button[aria-current="true"] { border-color: #ffc248; outline: 1px solid #ffc248; }
+.frame-uncertainties { margin: .5rem 0; padding-left: 1.1rem; color: var(--muted); }
+.frame-uncertainties li.selected { color: var(--text); }
+.frame-uncertainties li[data-kind="missing"] strong { color: #ff8a80; }
+.frame-uncertainties li[data-kind="weak"] strong { color: #ffd166; }
+.frame-uncertainties li[data-kind="ambiguous"] strong { color: #ffab66; }
 .upload-button:focus-within { outline: 2px solid var(--accent); outline-offset: 2px; }
 .detection-corrections { display: grid; gap: .5rem; margin-top: .75rem; padding-top: .75rem; border-top: 1px solid var(--line); }
 .detection-corrections h3 { margin: 0; font-size: .9rem; }

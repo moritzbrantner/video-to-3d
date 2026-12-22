@@ -2,6 +2,10 @@ import { useEffect, useRef, useState } from "react";
 import { loadReconstructionWasm, type SampledFrame } from "../src/reconstruction";
 import { reviewDetections, type DetectionCorrection } from "../src/detectionCorrections";
 import { DetectionCorrections, MaskPainter, type MaskEdit } from "./DetectionCorrections";
+import {
+  frameUncertainties, trackFrameState, trackTimeline, uncertaintyCounts, UNCERTAINTY_KINDS,
+  type Inventory, type Mask, type Track,
+} from "../src/semanticInventory";
 
 export type PreviewFrame = Pick<SampledFrame, "height" | "thumbnail" | "time" | "width"> & {
   contentHash: string | null;
@@ -17,28 +21,6 @@ export async function previewFrames(frames: SampledFrame[]): Promise<PreviewFram
     return { width, height, time, thumbnail, contentHash };
   }));
 }
-
-// Only fields needed for display. Rust validates the full versioned native artifact.
-type Mask = { encoding?: "rle_row_major"; width: number; height: number; counts: number[] };
-type Observation = {
-  id: string;
-  frame_index: number;
-  label: string;
-  bbox: [number, number, number, number];
-  detection_confidence: number;
-  mask: Mask | null;
-  mask_confidence: number | null;
-};
-type Inventory = {
-  status: "available" | "unavailable";
-  unavailable_reason?: string;
-  vocabulary: { terms: string[] };
-  frames: { frame_index: number; width: number; height: number; content_hash: string }[];
-  observations: Observation[];
-  tracks: { id: string; label: string; observations: string[] }[];
-  uncertainties: { frame_index: number; observation: string | null; reason: string }[];
-  review?: { corrected_observations: string[]; rejected_observations: string[]; corrected_tracks: string[] };
-};
 
 /**
  * Detections shown in the app. After user corrections (#72), `json` is the
@@ -93,6 +75,59 @@ function SelectedMask({ mask }: { mask: Mask }) {
 }
 
 const percentage = (confidence: number) => `${Math.round(confidence * 100)}%`;
+
+const STATE_TEXT = {
+  detected: "detected",
+  weak: "weak detection",
+  ambiguous: "ambiguous detection",
+  missing: "missing",
+  absent: "no detection",
+} as const;
+
+/** Where one track was seen across the analyzed frames; each frame is a button that opens it. */
+function TrackTimeline({ inventory, track, frameIndex, onSelectFrame }: {
+  inventory: Inventory;
+  track: Track;
+  frameIndex: number;
+  onSelectFrame: (index: number) => void;
+}) {
+  const timeline = trackTimeline(inventory, track);
+  const seen = timeline.filter((entry) => entry.observation).length;
+  return <div className="track-timeline" data-testid="track-timeline" data-track={track.id}>
+    <p>Track {track.id} · {track.label} · seen in {seen} of {timeline.length} analyzed frames ·
+      association {percentage(track.association_confidence)}</p>
+    <div className="track-frames">
+      {timeline.map((entry) => {
+        const state = trackFrameState(entry);
+        const detail = entry.observation ? ` ${percentage(entry.observation.detection_confidence)}` : "";
+        const reasons = entry.uncertainties.map((item) => `${item.kind}: ${item.reason}`).join("\n");
+        return <button type="button" key={entry.frameIndex} data-state={state}
+          aria-current={entry.frameIndex === frameIndex ? "true" : undefined}
+          title={`Frame ${entry.frameIndex + 1}: ${STATE_TEXT[state]}${detail}${reasons ? "\n" + reasons : ""}`}
+          onClick={() => onSelectFrame(entry.frameIndex)}>
+          {entry.frameIndex + 1}
+        </button>;
+      })}
+    </div>
+  </div>;
+}
+
+/** Missing, weak and ambiguous cases the detector recorded for the shown frame. */
+function FrameUncertainties({ inventory, frameIndex, label, selectedId }: {
+  inventory: Inventory;
+  frameIndex: number;
+  label: string;
+  selectedId: string | null;
+}) {
+  const items = frameUncertainties(inventory, frameIndex, label);
+  if (items.length === 0) { return null; }
+  return <ul className="frame-uncertainties" data-testid="frame-uncertainties">
+    {items.map((item, i) => <li key={i} data-kind={item.kind}
+      className={item.observation && item.observation === selectedId ? "selected" : ""}>
+      <strong>{item.kind}</strong> {item.label}{item.observation ? ` (${item.observation})` : ""}: {item.reason}
+    </li>)}
+  </ul>;
+}
 
 export function ObjectDetections({
   frames, imported, onImport, frameIndex, onSelectFrame, busy, detecting, detectionError, onSave,
@@ -164,6 +199,8 @@ export function ObjectDetections({
     ? observations.find((o) => preferredTrack.observations.includes(o.id))
     : observations.find((o) => o.id === selectedId) ?? observations[0];
   const track = selected && inventory?.tracks.find((t) => t.observations.includes(selected.id));
+  // Stays on the chosen track while stepping through frames where it has no detection.
+  const activeTrack = preferredTrack || track || null;
   const canMatch = Boolean(frames[0]?.contentHash);
   const recorded = inventory?.frames.some((f) => f.frame_index === index);
   const editing = maskEdit && maskEdit.observation === selected?.id ? maskEdit : null;
@@ -211,6 +248,9 @@ export function ObjectDetections({
       {inventory && <p data-testid="object-inventory-loaded" data-status={inventory.status} role="status">
         {inventory.status === "unavailable" ? `Object detection unavailable. ${inventory.unavailable_reason}`
           : `${inventory.observations.length} detections across ${inventory.frames.length} analyzed frames · ${inventory.tracks.length} candidate tracks`}
+        {inventory.status === "available" && <span data-testid="uncertainty-counts">
+          {" · " + UNCERTAINTY_KINDS.map((kind) => `${uncertaintyCounts(inventory)[kind]} ${kind}`).join(", ")}
+        </span>}
       </p>}
       {inventory?.review && <p data-testid="detections-reviewed">
         You corrected {inventory.review.corrected_observations.length} detection(s) and rejected{" "}
@@ -284,8 +324,10 @@ export function ObjectDetections({
                 {track ? ` · Tracked in ${track.observations.length} sampled frame(s)` : " · Untracked detection"}
                 {inventory.review?.corrected_observations.includes(selected.id) && " · Corrected by you"}
               </p>}
-              {selected && inventory.uncertainties.filter((item) => item.observation === selected.id)
-                .map((item) => <p key={item.reason}>{item.reason}</p>)}
+              {activeTrack && <TrackTimeline inventory={inventory} track={activeTrack} frameIndex={index}
+                onSelectFrame={onSelectFrame} />}
+              {recorded && <FrameUncertainties inventory={inventory} frameIndex={index} label={labelFilter}
+                selectedId={selected?.id ?? null} />}
               {selected && (provider
                 ? <DetectionCorrections key={selected.id} selected={selected} observations={inventory.observations}
                   terms={inventory.vocabulary.terms} tracked={Boolean(track)} frameSize={frame}
