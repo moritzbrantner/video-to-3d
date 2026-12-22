@@ -96,6 +96,18 @@ export async function reconstructStudioFrames(
   onRegistered: (result: ReconstructionResult) => void,
 ) {
   if (!localStudio()) { return { result: await reconstructFrames(frames), nativeSurface: null }; }
+  let choice: { provider: string; reason: string };
+  try {
+    const response = await fetch("/local/native-provider", { redirect: "error" });
+    if (!response.ok) { throw new Error(await response.text() || `HTTP ${response.status}`); }
+    choice = await response.json();
+  } catch (cause) {
+    choice = { provider: "rust", reason: "Could not choose a native provider. " + (cause instanceof Error ? cause.message : String(cause)) };
+  }
+  if (choice.provider !== "colmap") {
+    onStatus(`Using Rust camera reconstruction. ${choice.reason}`);
+    return { result: await reconstructFrames(frames), nativeSurface: null };
+  }
   onStatus("Registering cameras with local COLMAP…");
   let result: ReconstructionResult;
   let registration: string | null;
