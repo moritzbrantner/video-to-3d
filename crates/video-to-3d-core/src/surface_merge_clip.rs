@@ -6,7 +6,9 @@
 //! owned only in part stays, so it still covers part of the owner's surface
 //! twice and is not connected to it: an *overlap seam*. This pass clips such
 //! a triangle against the owner and zippers what remains onto the owner's
-//! boundary, fail-closed:
+//! boundary, fail-closed. The same clip also takes the *hybrid* jobs (#213):
+//! trimmed seam triangles that image ownership removed but no stitch covered,
+//! whose unowned area would otherwise be left as a gap.
 //!
 //! - **Only observed, same-surface ownership is subtracted.** In the owner
 //!   camera's image the triangle loses the owner triangles of linked
@@ -63,6 +65,9 @@ const _: () = assert!(MAX_CLIP_DEPTH_DISAGREEMENT <= MAX_RELATIVE_DEPTH_DISAGREE
 /// for coincidence and point-on-segment decisions: above the single-precision
 /// noise of the stored points, far below any accepted triangle.
 const RELATIVE_TOLERANCE: f64 = 1.0e-5;
+/// Largest difference of edge parameters (0..1 along an owner edge) at which
+/// two crossings on the same owner edge are one point and share one vertex.
+const COINCIDENT_PARAMETER: f64 = 1.0e-9;
 /// Relative tolerance on the clip's area balance.
 const AREA_TOLERANCE: f64 = 1.0e-4;
 
@@ -659,6 +664,7 @@ pub(super) fn clip_overlap(
     let used_nodes: BTreeSet<usize> = kept.iter().flatten().copied().collect();
     let mut ids: HashMap<usize, usize> = HashMap::new();
     let mut fresh: Vec<(usize, DerivedPoint, (EdgeKey, EdgeKey))> = Vec::new();
+    let mut fresh_on_edge: HashMap<EdgeKey, Vec<(f64, usize)>> = HashMap::new();
     let mut next_index = state.base + state.derived.len();
     for &node in &used_nodes {
         let id = match nodes[node].kind {
@@ -671,14 +677,30 @@ pub(super) fn clip_overlap(
                 ..
             } => {
                 let crossing = (key(p, q), key(a, b));
+                let s = world_parameter(owner_t, [owner_depth[&a], owner_depth[&b]]);
+                let owner_edge = key(a, b);
+                let carrier_parameter = if owner_edge.0 == a { s } else { 1.0 - s };
+                // Different subject edges can cross the owner edge at exactly
+                // the same point (a subject vertex on the owner edge). They
+                // must share one vertex: two coincident vertices inside one
+                // edge cannot be zipped without a zero-length edge.
+                let coincident = state
+                    .carriers
+                    .get(&owner_edge)
+                    .into_iter()
+                    .flatten()
+                    .chain(fresh_on_edge.get(&owner_edge).into_iter().flatten())
+                    .find(|(t, _)| (t - carrier_parameter).abs() <= COINCIDENT_PARAMETER)
+                    .map(|&(_, id)| id);
                 if let Some(&existing) = state.crossings.get(&crossing) {
+                    existing
+                } else if let Some(existing) = coincident {
                     existing
                 } else {
                     let origin = inputs.point_origins.get(a).copied().flatten();
                     if origin != inputs.point_origins.get(b).copied().flatten() {
                         return Err(ClipFailure::MixedOrigins);
                     }
-                    let s = world_parameter(owner_t, [owner_depth[&a], owner_depth[&b]]);
                     let mesh_index = footprint.mesh_indices[owner_triangle];
                     let current = footprint.vertices[owner_triangle];
                     let barycentric = current.map(|corner| {
@@ -709,6 +731,10 @@ pub(super) fn clip_overlap(
                     };
                     let id = next_index;
                     next_index += 1;
+                    fresh_on_edge
+                        .entry(owner_edge)
+                        .or_default()
+                        .push((carrier_parameter, id));
                     fresh.push((
                         id,
                         DerivedPoint {
@@ -755,6 +781,8 @@ pub(super) fn clip_overlap(
                 corners
             }
         })
+        // Coincident crossings share a vertex, so a sliver between them collapses.
+        .filter(|[a, b, c]| a != b && b != c && a != c)
         .collect())
 }
 
