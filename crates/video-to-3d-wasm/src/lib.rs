@@ -6,6 +6,7 @@ use std::fmt;
 use video_to_3d_core::coarse_collision::{CoarseCollider, CoarseColliderOptions};
 use video_to_3d_core::geometry_confidence::{GeometryConfidenceField, GeometryConfidenceSummary};
 use video_to_3d_core::input_readiness::{assess_readiness, SamplingMetadata};
+use video_to_3d_core::navigation::NavigationReport;
 use video_to_3d_core::surface_materials::{
     bake_surface_materials_with_seams, AppearanceInvalidation, RecordedAppearance, ReferenceImage,
     SeamProjection, SurfaceMaterialBake,
@@ -138,6 +139,7 @@ struct WasmBrowserReconstructionResult<'a> {
     geometry_confidence: &'a GeometryConfidenceField,
     geometry_confidence_summary: &'a GeometryConfidenceSummary,
     collision: &'a CoarseCollider,
+    navigation: &'a NavigationReport,
 }
 
 #[cfg(feature = "boundary-benchmark")]
@@ -617,6 +619,7 @@ fn serialize_browser_result(
         geometry_confidence: &result.geometry_confidence,
         geometry_confidence_summary: &result.geometry_confidence_summary,
         collision: &result.collision,
+        navigation: &result.navigation,
     };
     let serializer = browser_serializer();
     payload
