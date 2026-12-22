@@ -61,6 +61,10 @@ pub struct MultiViewStats {
     /// for a single-segment clip, whose solve is the top-level result.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub segment_solves: Vec<super::SegmentSolveStats>,
+    /// Independently moving content kept out of the static solve (#88); empty (and
+    /// omitted) for a static-only clip.
+    #[serde(default, skip_serializing_if = "super::DynamicContentStats::is_empty")]
+    pub dynamic_content: super::DynamicContentStats,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -276,6 +280,7 @@ pub(super) fn analyze(
             new_landmarks: NewLandmarkStats::default(),
             bundle_adjustment: BundleAdjustmentStats::default(),
             segment_solves: Vec::new(),
+            dynamic_content: Default::default(),
         },
         registration_candidates,
         tracks,
