@@ -109,6 +109,10 @@ pub enum OperationKind {
     /// frames (#72): a reviewed semantic inventory derived from the provider
     /// inventory, which stays recorded unchanged.
     SemanticReview,
+    /// User edits of the assembled scene against object identities (#90):
+    /// an edited assembled scene derived from the upstream one, which stays
+    /// recorded unchanged.
+    SceneEdit,
 }
 
 /// Whether an operation runs the built-in Rust pipeline or a declared provider.
@@ -121,7 +125,7 @@ pub enum OperationExecution {
 }
 
 impl OperationKind {
-    pub const ALL: [OperationKind; 18] = [
+    pub const ALL: [OperationKind; 19] = [
         Self::IngestVideo,
         Self::SparseReconstruction,
         Self::DenseReconstruction,
@@ -140,6 +144,7 @@ impl OperationKind {
         Self::ObjectGeneration,
         Self::ObjectPlacement,
         Self::SemanticReview,
+        Self::SceneEdit,
     ];
 
     /// Lowest quality mode in which this operation may be declared.
@@ -149,7 +154,8 @@ impl OperationKind {
             | Self::SparseReconstruction
             | Self::DenseReconstruction
             | Self::SurfaceMesh
-            | Self::SceneAssembly => QualityMode::Preview,
+            | Self::SceneAssembly
+            | Self::SceneEdit => QualityMode::Preview,
             Self::LearnedReconstruction
             | Self::SceneDecomposition
             | Self::GenerativeCompletion
@@ -200,6 +206,7 @@ impl OperationKind {
             Self::ObjectGeneration => ArtifactKind::GeneratedObjects,
             Self::ObjectPlacement => ArtifactKind::ObjectPlacements,
             Self::SemanticReview => ArtifactKind::SemanticInventory,
+            Self::SceneEdit => ArtifactKind::AssembledScene,
         }
     }
 
@@ -223,6 +230,7 @@ impl OperationKind {
             TextureBake => &[IngestVideo, SurfaceMesh],
             SemanticInventory => &[IngestVideo, SparseReconstruction],
             SemanticReview => &[SemanticInventory],
+            SceneEdit => &[SceneAssembly],
             ObjectIdentity => &[
                 SemanticInventory,
                 SemanticReview,
@@ -323,6 +331,7 @@ impl OperationKind {
             Self::ObjectGeneration => "object_generation",
             Self::ObjectPlacement => "object_placement",
             Self::SemanticReview => "semantic_review",
+            Self::SceneEdit => "scene_edit",
         }
     }
 }
@@ -597,6 +606,11 @@ pub struct OperationDeclaration {
     /// identity only, so editing them reruns only its consumers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub corrections: Option<crate::semantic_review::SemanticCorrections>,
+    /// Scene edits of a `scene_edit` operation (#90), in order. Part of that
+    /// operation's identity only, so editing the scene reruns only the edit
+    /// and its consumers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub edits: Vec<crate::scene_edit::SceneEdit>,
 }
 
 fn default_attempts() -> u32 {
@@ -680,6 +694,9 @@ struct OperationIdentityInput<'a> {
     /// Semantic review corrections; omitted otherwise.
     #[serde(skip_serializing_if = "Option::is_none")]
     corrections: Option<&'a crate::semantic_review::SemanticCorrections>,
+    /// Scene edits; omitted otherwise.
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    edits: &'a [crate::scene_edit::SceneEdit],
 }
 
 impl SceneProjectManifest {
@@ -1255,6 +1272,28 @@ impl SceneProjectManifest {
             }
             (None, _) => {}
         }
+        if kind == OperationKind::SceneEdit && operation.inputs.len() != 1 {
+            return invalid(format!(
+                "operation `{}` (scene_edit) must consume exactly one scene_assembly operation",
+                operation.id
+            ));
+        }
+        if !operation.edits.is_empty() && kind != OperationKind::SceneEdit {
+            return invalid(format!(
+                "operation `{}` ({}) cannot declare edits; only scene_edit can",
+                operation.id,
+                kind.name()
+            ));
+        }
+        for (index, edit) in operation.edits.iter().enumerate() {
+            if let Err(error) = edit.validate() {
+                return invalid(format!(
+                    "operation `{}` edit {}: {error}",
+                    operation.id,
+                    index + 1
+                ));
+            }
+        }
         match (&operation.vocabulary, kind) {
             (Some(terms), OperationKind::SemanticInventory) => {
                 if let Err(error) = crate::semantic_inventory::validate_terms(terms) {
@@ -1487,6 +1526,7 @@ impl SceneProjectManifest {
                 inputs,
                 vocabulary: operation.vocabulary.clone(),
                 corrections: operation.corrections.as_ref(),
+                edits: &operation.edits,
             };
             let bytes = serde_json::to_vec(&identity_input)
                 .map_err(|error| SceneProjectError::Malformed(error.to_string()))?;
@@ -1526,27 +1566,7 @@ impl SceneProjectManifest {
                         inventories.len()
                     ));
                 };
-                let taken: BTreeSet<&str> = self
-                    .operations
-                    .iter()
-                    .map(|operation| operation.id.as_str())
-                    .chain(self.inputs.iter().map(|input| input.id.as_str()))
-                    .chain(
-                        self.provider_policy
-                            .providers
-                            .iter()
-                            .map(|provider| provider.id.as_str()),
-                    )
-                    .chain(self.artifacts.iter().map(|artifact| artifact.id.as_str()))
-                    .chain(self.exports.iter().map(|export| export.id.as_str()))
-                    .collect();
-                let id = (0..)
-                    .map(|n| match n {
-                        0 => format!("{source}-review"),
-                        n => format!("{source}-review-{n}"),
-                    })
-                    .find(|id| !taken.contains(id.as_str()))
-                    .expect("an unused id exists");
+                let id = self.unused_id(&format!("{source}-review"));
                 let from = OperationInput::Operation(source.clone());
                 for operation in &mut self.operations {
                     if operation
@@ -1569,6 +1589,7 @@ impl SceneProjectManifest {
                     max_attempts: default_attempts(),
                     vocabulary: None,
                     corrections: None,
+                    edits: Vec::new(),
                 });
                 self.operations.len() - 1
             }
@@ -1580,6 +1601,108 @@ impl SceneProjectManifest {
             return Err(error);
         }
         Ok(self.operations[index].id.clone())
+    }
+
+    /// Appends user edits of the assembled scene (#90) and returns the id of
+    /// the `scene_edit` operation holding them.
+    ///
+    /// A declared edit operation receives the edits. Otherwise one is added
+    /// over the single `scene_assembly` operation. Assembly and its ancestors
+    /// keep their identity, so a resumed build reuses all reconstruction and
+    /// recomputes only the edit and its consumers.
+    pub fn edit_scene(
+        &mut self,
+        edits: Vec<crate::scene_edit::SceneEdit>,
+    ) -> Result<String, SceneProjectError> {
+        let snapshot = self.clone();
+        let index = match self.scene_edit_index()? {
+            Some(index) => index,
+            None => {
+                let assemblies: Vec<String> = self
+                    .operations
+                    .iter()
+                    .filter(|operation| operation.kind == OperationKind::SceneAssembly)
+                    .map(|operation| operation.id.clone())
+                    .collect();
+                let [source] = assemblies.as_slice() else {
+                    return invalid(format!(
+                        "scene edits need exactly one scene_assembly operation, found {}",
+                        assemblies.len()
+                    ));
+                };
+                let id = self.unused_id(&format!("{source}-edit"));
+                self.operations.push(OperationDeclaration {
+                    id,
+                    kind: OperationKind::SceneEdit,
+                    inputs: vec![OperationInput::Operation(source.clone())],
+                    provider: None,
+                    max_attempts: default_attempts(),
+                    vocabulary: None,
+                    corrections: None,
+                    edits: Vec::new(),
+                });
+                self.operations.len() - 1
+            }
+        };
+        self.operations[index].edits.extend(edits);
+        if let Err(error) = self.validate() {
+            *self = snapshot;
+            return Err(error);
+        }
+        Ok(self.operations[index].id.clone())
+    }
+
+    /// Withdraws the most recent scene edit and returns the edit operation
+    /// id and the withdrawn edit. The edited scene is a pure function of the
+    /// remaining declaration, so the next build reproduces the earlier state.
+    pub fn undo_scene_edit(
+        &mut self,
+    ) -> Result<(String, crate::scene_edit::SceneEdit), SceneProjectError> {
+        let Some(index) = self.scene_edit_index()? else {
+            return invalid("the project declares no scene_edit operation");
+        };
+        let operation = &mut self.operations[index];
+        let edit = operation
+            .edits
+            .pop()
+            .ok_or_else(|| SceneProjectError::Invalid("there is no scene edit to undo".into()))?;
+        Ok((operation.id.clone(), edit))
+    }
+
+    fn scene_edit_index(&self) -> Result<Option<usize>, SceneProjectError> {
+        let edits: Vec<usize> = (0..self.operations.len())
+            .filter(|&i| self.operations[i].kind == OperationKind::SceneEdit)
+            .collect();
+        match edits.as_slice() {
+            [] => Ok(None),
+            [index] => Ok(Some(*index)),
+            _ => invalid("scene edits need at most one scene_edit operation"),
+        }
+    }
+
+    /// First of `base`, `base-1`, `base-2`, ... that names nothing declared.
+    fn unused_id(&self, base: &str) -> String {
+        let taken: BTreeSet<&str> = self
+            .operations
+            .iter()
+            .map(|operation| operation.id.as_str())
+            .chain(self.inputs.iter().map(|input| input.id.as_str()))
+            .chain(
+                self.provider_policy
+                    .providers
+                    .iter()
+                    .map(|provider| provider.id.as_str()),
+            )
+            .chain(self.artifacts.iter().map(|artifact| artifact.id.as_str()))
+            .chain(self.exports.iter().map(|export| export.id.as_str()))
+            .collect();
+        (0..)
+            .map(|n| match n {
+                0 => base.to_owned(),
+                n => format!("{base}-{n}"),
+            })
+            .find(|id| !taken.contains(id.as_str()))
+            .expect("an unused id exists")
     }
 
     /// Recorded artifacts whose producing operation identity changed since they

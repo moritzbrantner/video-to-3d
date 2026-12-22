@@ -402,6 +402,10 @@ pub struct AssembledScene {
     pub lights: Vec<SceneLight>,
     #[serde(default)]
     pub audio: Vec<AudioAnchor>,
+    /// User edits (#90) that derived this scene from an upstream one, in
+    /// declaration order. Empty for an unedited scene.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub edits: Vec<crate::scene_edit::AppliedSceneEdit>,
 }
 
 /// Which representations an asset carries and where they came from.
@@ -432,6 +436,7 @@ impl AssembledScene {
             assets: Vec::new(),
             lights: Vec::new(),
             audio: Vec::new(),
+            edits: Vec::new(),
         }
     }
 
@@ -940,6 +945,52 @@ impl AssembledScene {
                     "audio `{}` cannot claim observed-geometry provenance",
                     anchor.id
                 ));
+            }
+        }
+
+        let mut previous = 0;
+        for record in &self.edits {
+            poll().map_err(SceneProjectError::Malformed)?;
+            if record.edit <= previous {
+                return invalid("scene edit records must be numbered in increasing order");
+            }
+            previous = record.edit;
+            validate_identifier(&record.asset)?;
+            let removed = record.action == crate::scene_edit::SceneEditAction::Remove;
+            if removed != !record.removed_assets.is_empty()
+                || removed == record.resource.is_some()
+                || (removed && !record.removed_assets.contains(&record.asset))
+            {
+                return invalid(format!(
+                    "scene edit {} is not a well-formed {:?} record",
+                    record.edit, record.action
+                ));
+            }
+            if let Some(asset) = record
+                .removed_assets
+                .iter()
+                .find(|asset| assets.contains_key(asset.as_str()))
+            {
+                return invalid(format!(
+                    "scene edit {} removed `{asset}`, which is still in the scene",
+                    record.edit
+                ));
+            }
+            // A later edit of the same object may supersede a replacement.
+            if let Some(resource) = &record.resource {
+                if resources.contains_key(resource.as_str()) {
+                    let resource = resource_of(&record.asset, resource, ResourceKind::Mesh)?;
+                    if resource
+                        .provenance
+                        .iter()
+                        .any(|provenance| provenance.requires_camera_evidence())
+                    {
+                        return invalid(format!(
+                            "scene edit {} replacement cannot claim camera-backed provenance",
+                            record.edit
+                        ));
+                    }
+                }
             }
         }
         Ok(())

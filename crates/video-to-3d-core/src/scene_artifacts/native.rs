@@ -612,6 +612,7 @@ impl BuiltInExecutor {
             }],
             lights: Vec::new(),
             audio: Vec::new(),
+            edits: Vec::new(),
         };
         scene
             .validate_with_cancel(&mut || {
