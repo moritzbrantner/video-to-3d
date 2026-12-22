@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { loadReconstructionWasm, type SampledFrame } from "../src/reconstruction";
 import { reviewDetections, type DetectionCorrection } from "../src/detectionCorrections";
 import { DetectionCorrections, MaskPainter, type MaskEdit } from "./DetectionCorrections";
+import { BROWSER_OBJECT_DOWNLOAD_MB } from "../src/browserObjects";
 
 export type PreviewFrame = Pick<SampledFrame, "height" | "thumbnail" | "time" | "width"> & {
   contentHash: string | null;
@@ -96,6 +97,7 @@ const percentage = (confidence: number) => `${Math.round(confidence * 100)}%`;
 
 export function ObjectDetections({
   frames, imported, onImport, frameIndex, onSelectFrame, busy, detecting, detectionError, onSave,
+  onDetect, detectionProgress,
 }: {
   frames: PreviewFrame[];
   imported: ImportedInventory | null;
@@ -106,6 +108,9 @@ export function ObjectDetections({
   detecting: boolean;
   detectionError: string;
   onSave: () => void;
+  /** In-browser detection (#214); absent when the local Studio detects. */
+  onDetect?: () => void;
+  detectionProgress?: string;
 }) {
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
@@ -192,6 +197,8 @@ export function ObjectDetections({
         <h2>Detected objects</h2>
         <div className="input-actions">
           {inventory && <button className="demo-button" type="button" onClick={onSave}>Save object detections</button>}
+          {onDetect && <button className="demo-button" type="button" data-testid="detect-in-browser"
+            disabled={busy || detecting || loading || !canMatch} onClick={onDetect}>Detect objects on this device</button>}
           <label className="upload-button">
             Import object detections
             <input type="file" accept=".json,application/json" disabled={busy || detecting || loading || !canMatch}
@@ -205,9 +212,11 @@ export function ObjectDetections({
       </div>
       {!canMatch && <p>Open the app on localhost or HTTPS to match detections to the sampled pixels.</p>}
       {error && <p role="alert" className="notice notice-error">{error}</p>}
-      {detecting && <p role="status">Detecting objects on this device…</p>}
+      {detecting && <p role="status" data-testid="detection-progress">{detectionProgress || "Detecting objects on this device…"}</p>}
       {detectionError && <p role="alert" className="notice notice-error">{detectionError}</p>}
-      {!inventory && !detecting && !detectionError && <p>Run the local Studio to detect objects automatically, or import a .objects.json file for this video.</p>}
+      {!inventory && !detecting && !detectionError && (onDetect
+        ? <p>Detect objects in this browser with WebGPU (about {BROWSER_OBJECT_DOWNLOAD_MB} MB of model weights are downloaded once and cached; frames stay on this device), run the local Studio, or import a .objects.json file for this video.</p>
+        : <p>Run the local Studio to detect objects automatically, or import a .objects.json file for this video.</p>)}
       {inventory && <p data-testid="object-inventory-loaded" data-status={inventory.status} role="status">
         {inventory.status === "unavailable" ? `Object detection unavailable. ${inventory.unavailable_reason}`
           : `${inventory.observations.length} detections across ${inventory.frames.length} analyzed frames · ${inventory.tracks.length} candidate tracks`}
