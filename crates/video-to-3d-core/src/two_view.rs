@@ -717,11 +717,13 @@ pub(super) fn least_median_rotation_residual_pixels_with_control(
             .enumerate()
             .map(|(index, residual)| (residual, index))
             .collect();
-        order.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let half: Vec<usize> = order[..order.len() / 2 + 1]
-            .iter()
-            .map(|(_, i)| *i)
-            .collect();
+        // Only the better half is used, so only that half is sorted.
+        let ranked = |a: &(f64, usize), b: &(f64, usize)| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1));
+        let middle = order.len() / 2;
+        order.select_nth_unstable_by(middle, ranked);
+        order.truncate(middle + 1);
+        order.sort_unstable_by(ranked);
+        let half: Vec<usize> = order.iter().map(|(_, i)| *i).collect();
         let Some(refined) = kabsch(&half) else {
             continue;
         };
@@ -898,13 +900,16 @@ fn best_pose(
     let mut best: Option<PoseCandidate> = None;
     for rotation in rotations {
         for direction in [1.0, -1.0] {
-            let candidate = evaluate_pose(
+            let Some(candidate) = evaluate_pose(
                 rotation,
                 translation * direction,
                 correspondences,
                 inliers,
                 focal_pixels,
-            );
+                best.as_ref().map_or(0, |current| current.points.len()),
+            ) else {
+                continue;
+            };
             if best
                 .as_ref()
                 .is_none_or(|current| candidate.outranks(current))
@@ -924,13 +929,16 @@ fn proper_rotation(rotation: Matrix3<f64>) -> Matrix3<f64> {
     }
 }
 
+/// `None` as soon as the pose can no longer keep `minimum_points`, the support of the best
+/// pose so far: most wrong poses put their points behind a camera and stop early.
 fn evaluate_pose(
     rotation: Matrix3<f64>,
     translation: Vector3<f64>,
     correspondences: &[Correspondence],
     inliers: &[usize],
     focal_pixels: f64,
-) -> PoseCandidate {
+    minimum_points: usize,
+) -> Option<PoseCandidate> {
     let camera_center = -rotation.transpose() * translation;
     let mut points = Vec::new();
     let mut reprojection_errors = Vec::new();
@@ -939,7 +947,10 @@ fn evaluate_pose(
     let mut failed_triangulation = 0;
     let mut high_reprojection = 0;
 
-    for &index in inliers {
+    for (visited, &index) in inliers.iter().enumerate() {
+        if points.len() + (inliers.len() - visited) < minimum_points {
+            return None;
+        }
         let correspondence = &correspondences[index];
         let Some(position) = triangulate(
             &correspondence.x1,
@@ -981,7 +992,7 @@ fn evaluate_pose(
         });
     }
 
-    PoseCandidate {
+    Some(PoseCandidate {
         rotation,
         translation,
         camera_center,
@@ -991,7 +1002,7 @@ fn evaluate_pose(
         behind_camera,
         failed_triangulation,
         high_reprojection,
-    }
+    })
 }
 
 fn triangulate(
@@ -1070,12 +1081,12 @@ fn median_f64(values: &mut [f64]) -> f64 {
     if values.is_empty() {
         return f64::INFINITY;
     }
-    values.sort_by(f64::total_cmp);
     let middle = values.len() / 2;
-    if values.len().is_multiple_of(2) {
-        (values[middle - 1] + values[middle]) * 0.5
-    } else {
-        values[middle]
+    let even = values.len().is_multiple_of(2);
+    let (lower, &mut upper, _) = values.select_nth_unstable_by(middle, f64::total_cmp);
+    match lower.iter().copied().max_by(f64::total_cmp) {
+        Some(below) if even => (below + upper) * 0.5,
+        _ => upper,
     }
 }
 
