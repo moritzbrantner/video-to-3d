@@ -1137,3 +1137,138 @@ fn secondary_segments_never_outrank_the_primary_solve() {
     let scope = base.track_scope.primary;
     assert!(reconstruction_score(&merged, scope) > reconstruction_score(&fragmented, scope));
 }
+
+/// A compact group of textured blobs at `frame`'s position: it drops 0.1 units per frame,
+/// across the lateral camera's epipolar lines, so no static point explains it.
+fn moving_object(frame: usize) -> Vec<(nalgebra::Vector3<f64>, u8)> {
+    (0..30)
+        .map(|index| {
+            let (column, row) = ((index % 6) as f64, (index / 6) as f64);
+            (
+                nalgebra::Vector3::new(
+                    0.35 + column * 0.12,
+                    -0.9 + row * 0.12 + frame as f64 * 0.1,
+                    5.0 + ((index * 7) % 5) as f64 * 0.05,
+                ),
+                60 + ((index * 31) % 150) as u8,
+            )
+        })
+        .collect()
+}
+
+fn camera_x(frame: usize) -> f64 {
+    -0.42 + frame as f64 * 0.12
+}
+
+/// Pixel position of `point` seen by the lateral camera at frame `frame`.
+fn project_lateral(point: &nalgebra::Vector3<f64>, frame: usize) -> (f64, f64) {
+    (
+        (point.x - camera_x(frame)) / point.z * SCENE_FOCAL + SCENE_WIDTH as f64 * 0.5,
+        point.y / point.z * SCENE_FOCAL + SCENE_HEIGHT as f64 * 0.5,
+    )
+}
+
+#[test]
+fn independently_moving_geometry_is_separated_from_the_static_solve() {
+    let background = scene_points(0x5eed);
+    let frames: Vec<FrameInput> = (0..6)
+        .map(|frame| {
+            let mut points = background.clone();
+            points.extend(moving_object(frame));
+            render_scene(&points, camera_x(frame), 236)
+        })
+        .collect();
+    let result = reconstruct(&scene_request(frames)).expect("reconstruction should succeed");
+
+    // The static solve still succeeds on the background.
+    let calibrated = result.calibrated_pair.as_ref().expect("static seed pair");
+    assert!(!result.registered_views.is_empty());
+
+    let dynamic = &result.multi_view.dynamic_content;
+    assert!(
+        dynamic.tracks.len() >= 3,
+        "dynamic tracks: {:?}",
+        dynamic.tracks
+    );
+    assert!(dynamic.excluded_matches >= dynamic.tracks.len() * 2);
+    // Every dynamic observation keeps its frame and lies on the moving object there.
+    for track in &dynamic.tracks {
+        assert!(track.observations.len() >= 3);
+        for pair in track.observations.windows(2) {
+            assert_eq!(pair[1].frame_index, pair[0].frame_index + 1);
+        }
+        for observation in &track.observations {
+            let near_object = moving_object(observation.frame_index)
+                .iter()
+                .any(|(point, _)| {
+                    let (x, y) = project_lateral(point, observation.frame_index);
+                    (x - observation.x as f64).hypot(y - observation.y as f64) <= 6.0
+                });
+            assert!(near_object, "{observation:?} is not on the moving object");
+        }
+    }
+    // Each frame's region covers the object where it was observed there.
+    assert!(!dynamic.regions.is_empty());
+    for region in &dynamic.regions {
+        let inside = moving_object(region.frame_index)
+            .iter()
+            .filter(|(point, _)| {
+                let (x, y) = project_lateral(point, region.frame_index);
+                x >= region.min_x as f64
+                    && x <= region.max_x as f64
+                    && y >= region.min_y as f64
+                    && y <= region.max_y as f64
+            })
+            .count();
+        assert!(inside > 0, "{region:?} misses the object");
+    }
+
+    // Every static sparse point is background: scaled into the scene by the seed
+    // baseline, it lies on a background blob, never on the moving object.
+    let (from, to) = (calibrated.from_frame, calibrated.to_frame);
+    let center = |frame: usize| {
+        let camera = result
+            .cameras
+            .iter()
+            .find(|c| c.frame_index == frame)
+            .unwrap();
+        nalgebra::Vector3::new(camera.x as f64, camera.y as f64, camera.z as f64)
+    };
+    let scale = (camera_x(to) - camera_x(from)) / (center(to) - center(from)).norm();
+    let unexplained: Vec<nalgebra::Vector3<f64>> = result
+        .points
+        .iter()
+        .map(|point| {
+            nalgebra::Vector3::new(point.x as f64, point.y as f64, point.z as f64) * scale
+                + nalgebra::Vector3::new(camera_x(from), 0.0, 0.0)
+        })
+        .filter(|point| {
+            !background
+                .iter()
+                .any(|(blob, _)| (blob - point).norm() <= 0.08 * blob.z)
+        })
+        .collect();
+    assert!(
+        unexplained.is_empty(),
+        "non-background points: {unexplained:?}"
+    );
+
+    assert!(result
+        .warnings
+        .iter()
+        .any(|warning| warning.starts_with("Independently moving content:")));
+}
+
+#[test]
+fn static_only_clip_keeps_every_match_and_reports_no_dynamic_content() {
+    let result = reconstruct(&scene_request(lateral_span(&scene_points(0x5eed), 236)))
+        .expect("reconstruction should succeed");
+    assert!(result.multi_view.dynamic_content.is_empty());
+    assert!(!serde_json::to_string(&result.multi_view)
+        .unwrap()
+        .contains("dynamic_content"));
+    assert!(!result
+        .warnings
+        .iter()
+        .any(|warning| warning.contains("moving content")));
+}
