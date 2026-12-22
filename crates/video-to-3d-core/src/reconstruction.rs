@@ -4,6 +4,7 @@
 
 mod bootstrap;
 mod control;
+mod dynamic;
 mod features;
 mod matching;
 mod recovery;
@@ -17,6 +18,7 @@ mod warnings;
 mod tests;
 
 pub(crate) use control::ReconstructionControl;
+pub use dynamic::{DynamicContentStats, DynamicObservation, DynamicRegion, DynamicTrack};
 pub(crate) use features::{detect_features, to_luma};
 pub(crate) use matching::{match_features, motion_guided_matches};
 pub use recovery::reconstruct;
