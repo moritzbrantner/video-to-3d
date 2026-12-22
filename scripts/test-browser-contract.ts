@@ -10,6 +10,7 @@ import init, {
 import {
   assertReconstructionContract,
   describeCollider,
+  describeNavigation,
   describeConfidenceFactors,
   describeGeometryConfidence,
   normalizeWasmReconstruction,
@@ -243,7 +244,10 @@ if (
   ) ||
   !describeCollider(result.collision).startsWith("No collider") ||
   !result.warnings.some((warning) => warning.startsWith("Geometry confidence")) ||
-  !result.warnings.some((warning) => warning.startsWith("Coarse collider"))
+  !result.warnings.some((warning) => warning.startsWith("Coarse collider")) ||
+  result.navigation.regions.length !== 0 ||
+  !describeNavigation(result.navigation).startsWith("No walkable surfaces") ||
+  !result.warnings.some((warning) => warning.startsWith("Walkable surfaces: none"))
 ) {
   throw new Error("geometry confidence / collider diagnostics did not cross the WASM boundary");
 }

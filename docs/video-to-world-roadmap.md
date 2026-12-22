@@ -543,6 +543,8 @@ Surface:
 - blocked walkable areas;
 - impossible object intersections.
 
+Status (10.3/10.4): `navigation::NavigationReport` builds a column grid from collision bodies only. A cell is walkable when collider tops cover the whole cell, nothing obstructs the agent height above it, and step-compatible walkable cells surround it within the agent radius. Holes, partial coverage and the grid border stay non-walkable. Each body records its collider source (`local_derived`, `generated_world`, `authored`) and provenance, so walkable cells are `observed` or `inferred` and regions list both. Diagnostics name the asset and scene-frame region for floating editable objects, visual/collider mismatch, editable objects that separate walkable regions, and object/object interpenetration. Object/environment interpenetration is not reported because a local environment collider can contain the observed object. Room and courtyard fixture previews are checked in as SVG under `crates/video-to-3d-core/tests/fixtures/navigation/`; regenerate them with `UPDATE_NAVIGATION_PREVIEWS=1`. The browser shows a "Walkable surfaces" row for the reconstruction's coarse collider, in the `+Y`-down camera frame with the agent size relative to the collider cell.
+
 ## 10.5 Runtime-neutral physics metadata
 
 Keep collision semantics suitable for downstream engines without coupling the project to one engine.

@@ -333,6 +333,21 @@ export function describeCollider(collider: CoarseCollider): string {
   return `${collider.box_count} boxes from ${collider.source_triangles} of ${collider.accepted_triangles} triangles (cell ${collider.cell_size.toFixed(3)}); ${excluded}`;
 }
 
+export function describeNavigation(navigation: NavigationReport): string {
+  if (navigation.cell_size === null) {
+    return "No walkable surfaces; no collision geometry, so no free space is assumed";
+  }
+  const area = (cells: number) => (cells * navigation.cell_size! ** 2).toFixed(3);
+  const walkable = `${navigation.regions.length} regions, ${area(navigation.walkable_observed_cells)} observed and ${area(navigation.walkable_inferred_cells)} inferred area; ${navigation.blocked_cells} cells blocked, ${navigation.eroded_cells} too close to unknown space`;
+  const issues = navigation.diagnostics.map((diagnostic) =>
+    diagnostic.kind === "impossible_intersection"
+      ? `intersecting ${diagnostic.assets.join("+")}`
+      : `${diagnostic.kind.replaceAll("_", " ")} ${diagnostic.asset}`,
+  );
+  const scale = navigation.unit === "arbitrary_monocular" ? "; agent size relative to the collider cell" : "";
+  return `${walkable}${issues.length > 0 ? `; ${issues.join(", ")}` : ""}${scale}`;
+}
+
 export function describeSeedRejections(bootstrap: BootstrapDiagnosis): string {
   if (bootstrap.rejections.length === 0) return "None rejected";
   return bootstrap.rejections
@@ -661,6 +676,35 @@ export type CoarseCollider = {
   max_surface_offset: number | null;
 };
 
+type SceneBox = { min: [number, number, number]; max: [number, number, number] };
+
+/** Walkable surfaces from collision geometry only; uncertain space stays non-walkable. */
+export type NavigationReport = {
+  schema_version: number;
+  unit: "arbitrary_monocular" | "meters";
+  cell_size: number | null;
+  grid_cells: [number, number];
+  walkable_observed_cells: number;
+  walkable_inferred_cells: number;
+  eroded_cells: number;
+  blocked_cells: number;
+  regions: {
+    id: number;
+    cells: number;
+    observed_cells: number;
+    inferred_cells: number;
+    area: number;
+    support: string[];
+    bounds: SceneBox;
+  }[];
+  diagnostics: (
+    | { kind: "floating_object"; asset: string; gap: number | null; below: string | null; region: SceneBox }
+    | { kind: "collider_mismatch"; asset: string; iou: number; center_offset: number }
+    | { kind: "blocked_navigation"; asset: string; blocked_cells: number; separated_regions: number[]; region: SceneBox }
+    | { kind: "impossible_intersection"; assets: [string, string]; depth: number; region: SceneBox }
+  )[];
+};
+
 export type ReconstructionResult = {
   sparse_camera_provider?: { id: string; version: string } | null;
   cameras: CameraPose[];
@@ -684,6 +728,7 @@ export type ReconstructionResult = {
   geometry_confidence: GeometryConfidenceField;
   geometry_confidence_summary: GeometryConfidenceSummary;
   collision: CoarseCollider;
+  navigation: NavigationReport;
 };
 
 type WasmModule = {

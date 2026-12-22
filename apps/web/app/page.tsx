@@ -15,6 +15,7 @@ import {
   describeFrameSelection,
   describeBootstrap,
   describeCollider,
+  describeNavigation,
   describeConfidenceFactors,
   describeGeometryConfidence,
   describeSeedRejections,
@@ -1153,6 +1154,10 @@ export default function Home() {
                   <tr>
                     <th>Coarse collider</th>
                     <td>{describeCollider(reconstruction.collision)}</td>
+                  </tr>
+                  <tr>
+                    <th>Walkable surfaces</th>
+                    <td>{describeNavigation(reconstruction.navigation)}</td>
                   </tr>
                   <tr>
                     <th>Seed pair</th>
