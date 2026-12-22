@@ -35,7 +35,7 @@ fn pose_json(pose: Pose) -> Value {
 
 pub(super) fn write(root: &Path) {
     fs::create_dir(root).expect("choose a new directory");
-    let elements = scene();
+    let elements = scene(Variant::ControlledRoom);
     let lens = Intrinsics::for_plan(&sampling_plan());
     let (width, height) = (lens.width, lens.height);
     let truth = root.join("truth");
@@ -108,7 +108,7 @@ pub(super) fn write(root: &Path) {
 
 #[test]
 fn return_pass_changes_only_height_and_keeps_cameras_outside_objects() {
-    let elements = scene();
+    let elements = scene(Variant::ControlledRoom);
     for (i, (a, b)) in route(0.).into_iter().zip(route(HEIGHT_CHANGE)).enumerate() {
         assert_eq!(a.center.x, b.center.x);
         assert_eq!(a.center.z, b.center.z);

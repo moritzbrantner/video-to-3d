@@ -13,7 +13,14 @@
 //! surface is bounded and recorded per element. Everything is generated from fixed
 //! parameters and a seed; nothing is committed.
 //!
-//! Usage: `synthetic_room_fixture <fixture-dir|-> [controlled-room]`. The fixture
+//! Failure-mode variants (issue #165) change one factor each and export the same truth:
+//! `weak-texture` (low-contrast plaster walls), `heavy-occlusion` (a screen and a floor
+//! lamp hide parts of the objects; every node records its per-frame unoccluded footprint
+//! and occluded fraction), `moving-object` (the crate slides and turns; its node records
+//! a transform per frame and the masks follow it) and `limited-baseline` (a near-rotation
+//! path: the center moves 6 cm while the view pans).
+//!
+//! Usage: `synthetic_room_fixture <fixture-dir|-> [controlled-room|weak-texture|heavy-occlusion|moving-object|limited-baseline|capture-study]`. The fixture
 //! directory receives `images/`, `truth/` (`scene.json`, `cameras.json`, depth PFMs,
 //! instance PGMs, element PLYs) and `stage-report.json`, which compares the browser
 //! pipeline's registered cameras against the truth. The report records evidence only;
@@ -32,7 +39,6 @@ use video_to_3d_core::{
 };
 
 const SCHEMA: &str = "video-to-3d/synthetic-scene-truth/v1";
-const CASE: &str = "controlled-room";
 /// Generator seed for every procedural texture.
 const SEED: u64 = 0x0075_5ce9_e0ac_1e00;
 
@@ -56,10 +62,86 @@ const CYLINDER_SEGMENTS: usize = 64;
 const SPHERE_SEGMENTS: usize = 48;
 const SPHERE_RINGS: usize = 24;
 
-/// Camera path: the center moves along a straight segment while looking at one target.
+/// Controlled-room camera path: the center moves along a straight segment while looking
+/// at one target.
 const PATH_START: [f64; 3] = [-0.9, -1.5, 0.2];
 const PATH_END: [f64; 3] = [0.9, -1.45, 0.5];
 const LOOK_AT: [f64; 3] = [0.2, -0.6, 2.6];
+
+/// One room, several cases. Every variant changes exactly one failure-mode factor of the
+/// controlled room and keeps the same seed, sampling plan and exact-truth exports.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Variant {
+    ControlledRoom,
+    /// The four walls carry low-contrast plaster.
+    WeakTexture,
+    /// Two extra objects (a screen and a floor lamp) partially hide the others.
+    HeavyOcclusion,
+    /// The crate slides and turns during the clip; everything else stays static.
+    MovingObject,
+    /// The camera center barely moves while the view pans: a near-rotation path.
+    LimitedBaseline,
+}
+
+impl Variant {
+    const ALL: [Self; 5] = [
+        Self::ControlledRoom,
+        Self::WeakTexture,
+        Self::HeavyOcclusion,
+        Self::MovingObject,
+        Self::LimitedBaseline,
+    ];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::ControlledRoom => "controlled-room",
+            Self::WeakTexture => "weak-texture",
+            Self::HeavyOcclusion => "heavy-occlusion",
+            Self::MovingObject => "moving-object",
+            Self::LimitedBaseline => "limited-baseline",
+        }
+    }
+
+    fn parse(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|variant| variant.name() == name)
+    }
+
+    fn intent(self) -> &'static str {
+        match self {
+            Self::ControlledRoom => "deterministic synthetic control scene: a closed room with separable architectural elements and four independently placed objects, seen along a controlled translating look-at path",
+            Self::WeakTexture => "failure-mode variant of controlled-room: the four walls carry low-contrast plaster, so few reliable features lie on them; everything else is unchanged",
+            Self::HeavyOcclusion => "failure-mode variant of controlled-room: a screen and a floor lamp stand in front of the cabinet and the crate and partially hide them along the whole path",
+            Self::MovingObject => "failure-mode variant of controlled-room: the crate slides and turns on the floor during the clip; the room and the other objects are static",
+            Self::LimitedBaseline => "failure-mode variant of controlled-room: the camera center moves 6 cm while the view pans across the room (near-rotation path)",
+        }
+    }
+
+    fn path(self) -> CameraPath {
+        match self {
+            Self::LimitedBaseline => CameraPath {
+                start: [-0.03, -1.5, 0.3],
+                end: [0.03, -1.5, 0.3],
+                look_start: [-0.3, -0.6, 2.6],
+                look_end: [0.7, -0.6, 2.6],
+            },
+            _ => CameraPath {
+                start: PATH_START,
+                end: PATH_END,
+                look_start: LOOK_AT,
+                look_end: LOOK_AT,
+            },
+        }
+    }
+}
+
+/// Camera center and look-at target, both linear in sample time.
+#[derive(Clone, Copy, Debug)]
+struct CameraPath {
+    start: [f64; 3],
+    end: [f64; 3],
+    look_start: [f64; 3],
+    look_end: [f64; 3],
+}
 
 /// Direction toward the key light (world, y down); radiance =
 /// albedo × (AMBIENT + (1 − AMBIENT) × max(0, n · l)).
@@ -337,6 +419,8 @@ enum Kind {
 #[derive(Clone, Copy, Debug)]
 enum Pattern {
     Plaster,
+    /// Low-contrast plaster: the same noise as `Plaster` at a fifth of its amplitude.
+    FaintPlaster,
     Planks,
     Panels,
     Glass,
@@ -356,9 +440,35 @@ struct Element {
     yaw: f64,
     albedo: [f64; 3],
     pattern: Pattern,
+    /// Rigid motion over the clip; `None` for static elements.
+    motion: Option<Motion>,
+}
+
+/// Rigid displacement of a moving element over the whole clip, applied linearly in
+/// camera-path progress (0 at the first sample, 1 at the last). The fields above give
+/// the pose at progress 0.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Motion {
+    translation: [f64; 3],
+    /// Added rotation about world y, radians.
+    yaw: f64,
 }
 
 impl Element {
+    /// This element as placed at camera-path `progress`.
+    fn at(&self, progress: f64) -> Self {
+        let Some(motion) = self.motion else {
+            return *self;
+        };
+        Self {
+            center: std::array::from_fn(|axis| {
+                self.center[axis] + motion.translation[axis] * progress
+            }),
+            yaw: self.yaw + motion.yaw * progress,
+            ..*self
+        }
+    }
+
     fn rotation(&self) -> Matrix3<f64> {
         *Rotation3::from_axis_angle(&Vector3::y_axis(), self.yaw).matrix()
     }
@@ -401,6 +511,7 @@ impl Element {
         let fine = value_noise(u, v, 0.06, salt ^ 0x5bd1);
         let factor = match self.pattern {
             Pattern::Plaster => 0.55 + 0.3 * coarse + 0.25 * fine,
+            Pattern::FaintPlaster => 0.8 + 0.06 * coarse + 0.05 * fine,
             Pattern::Planks => {
                 let plank = (u / 0.18).floor();
                 let seam = smoothstep(0.0, 0.012, (u - plank * 0.18).min((plank + 1.0) * 0.18 - u));
@@ -435,9 +546,14 @@ const SHELL: f64 = 0.1;
 
 /// Every scene element. World axes follow the camera convention: x right, y down,
 /// z forward; the floor is the plane y = 0 and the ceiling y = -ROOM_HEIGHT.
-fn scene() -> Vec<Element> {
+fn scene(variant: Variant) -> Vec<Element> {
     let depth = ROOM_BACK - ROOM_FRONT;
     let mid_z = (ROOM_BACK + ROOM_FRONT) * 0.5;
+    let pattern = if variant == Variant::WeakTexture {
+        Pattern::FaintPlaster
+    } else {
+        Pattern::Plaster
+    };
     let wall = |id, center: [f64; 3], half: [f64; 3], albedo| Element {
         id,
         label: "wall",
@@ -446,10 +562,11 @@ fn scene() -> Vec<Element> {
         center,
         yaw: 0.0,
         albedo,
-        pattern: Pattern::Plaster,
+        pattern,
+        motion: None,
     };
     let half_height = ROOM_HEIGHT * 0.5 + SHELL;
-    vec![
+    let mut elements = vec![
         Element {
             id: "floor",
             label: "floor",
@@ -461,6 +578,7 @@ fn scene() -> Vec<Element> {
             yaw: 0.0,
             albedo: [0.72, 0.52, 0.34],
             pattern: Pattern::Planks,
+            motion: None,
         },
         Element {
             id: "ceiling",
@@ -473,6 +591,7 @@ fn scene() -> Vec<Element> {
             yaw: 0.0,
             albedo: [0.9, 0.9, 0.88],
             pattern: Pattern::Plaster,
+            motion: None,
         },
         wall(
             "wall-back",
@@ -509,6 +628,7 @@ fn scene() -> Vec<Element> {
             yaw: 0.0,
             albedo: [0.55, 0.36, 0.22],
             pattern: Pattern::Panels,
+            motion: None,
         },
         Element {
             id: "window",
@@ -521,6 +641,7 @@ fn scene() -> Vec<Element> {
             yaw: 0.0,
             albedo: [0.62, 0.78, 0.92],
             pattern: Pattern::Glass,
+            motion: None,
         },
         Element {
             id: "cabinet",
@@ -533,6 +654,7 @@ fn scene() -> Vec<Element> {
             yaw: 0.0,
             albedo: [0.42, 0.55, 0.78],
             pattern: Pattern::Grain,
+            motion: None,
         },
         Element {
             id: "crate",
@@ -545,6 +667,7 @@ fn scene() -> Vec<Element> {
             yaw: 25.0_f64.to_radians(),
             albedo: [0.85, 0.62, 0.3],
             pattern: Pattern::Checker,
+            motion: None,
         },
         Element {
             id: "stool",
@@ -558,6 +681,7 @@ fn scene() -> Vec<Element> {
             yaw: 0.0,
             albedo: [0.75, 0.32, 0.32],
             pattern: Pattern::Grain,
+            motion: None,
         },
         Element {
             id: "ball",
@@ -568,8 +692,62 @@ fn scene() -> Vec<Element> {
             yaw: 0.0,
             albedo: [0.4, 0.75, 0.4],
             pattern: Pattern::Checker,
+            motion: None,
         },
-    ]
+    ];
+    match variant {
+        Variant::HeavyOcclusion => elements.extend([
+            // A free-standing screen in front of the cabinet and a floor lamp in front of
+            // the crate: both partially hide objects for the whole path.
+            Element {
+                id: "screen",
+                label: "screen",
+                kind: Kind::Object,
+                shape: Shape::Box {
+                    half: [0.55, 0.45, 0.04],
+                },
+                center: [-0.55, -0.45, 2.0],
+                yaw: 0.0,
+                albedo: [0.6, 0.48, 0.62],
+                pattern: Pattern::Panels,
+                motion: None,
+            },
+            Element {
+                id: "lamp",
+                label: "lamp",
+                kind: Kind::Object,
+                shape: Shape::Cylinder {
+                    radius: 0.12,
+                    half_height: 0.6,
+                },
+                center: [0.5, -0.6, 1.72],
+                yaw: 0.0,
+                albedo: [0.82, 0.8, 0.5],
+                pattern: Pattern::Grain,
+                motion: None,
+            },
+        ]),
+        Variant::MovingObject => {
+            let crate_ = elements
+                .iter_mut()
+                .find(|element| element.id == "crate")
+                .expect("crate");
+            crate_.motion = Some(Motion {
+                translation: [-0.35, 0.0, 0.0],
+                yaw: 60.0_f64.to_radians(),
+            });
+        }
+        Variant::ControlledRoom | Variant::WeakTexture | Variant::LimitedBaseline => {}
+    }
+    elements
+}
+
+/// The elements as placed at camera-path `progress`.
+fn posed(elements: &[Element], progress: f64) -> Vec<Element> {
+    elements
+        .iter()
+        .map(|element| element.at(progress))
+        .collect()
 }
 
 fn smoothstep(edge0: f64, edge1: f64, value: f64) -> f64 {
@@ -663,17 +841,30 @@ struct Pose {
     center: Vector3<f64>,
 }
 
+/// Camera-path progress of a sample time: 0 at the first sample, 1 at the last.
+fn progress(time: f64) -> f64 {
+    ((time - DURATION_SECONDS * 0.05) / (DURATION_SECONDS * 0.9)).clamp(0.0, 1.0)
+}
+
 impl Pose {
-    fn at(time: f64) -> Self {
-        let progress =
-            ((time - DURATION_SECONDS * 0.05) / (DURATION_SECONDS * 0.9)).clamp(0.0, 1.0);
-        let start = Vector3::from(PATH_START);
-        let center = start + (Vector3::from(PATH_END) - start) * progress;
-        Self::looking_at_scene(center)
+    fn at(path: &CameraPath, time: f64) -> Self {
+        let progress = progress(time);
+        let lerp = |a: [f64; 3], b: [f64; 3]| {
+            let a = Vector3::from(a);
+            a + (Vector3::from(b) - a) * progress
+        };
+        Self::looking_at(
+            lerp(path.start, path.end),
+            lerp(path.look_start, path.look_end),
+        )
     }
 
     fn looking_at_scene(center: Vector3<f64>) -> Self {
-        let forward = (Vector3::from(LOOK_AT) - center).normalize();
+        Self::looking_at(center, Vector3::from(LOOK_AT))
+    }
+
+    fn looking_at(center: Vector3<f64>, target: Vector3<f64>) -> Self {
+        let forward = (target - center).normalize();
         let right = Vector3::y().cross(&forward).normalize();
         let down = forward.cross(&right);
         Self {
@@ -732,6 +923,11 @@ struct View {
     depth: Vec<f32>,
     /// Instance id (element index + 1) through each pixel center, row-major.
     instances: Vec<u8>,
+    /// Per object element: pixel-center rays that meet it at all, visible or hidden
+    /// behind another element (its unoccluded footprint); 0 for architecture.
+    footprints: Vec<usize>,
+    /// The elements as placed in this view.
+    elements: Vec<Element>,
 }
 
 /// Render one view with `supersample`² area-averaged rays per pixel for the colors.
@@ -742,6 +938,7 @@ fn render(elements: &[Element], intrinsics: &Intrinsics, pose: Pose, supersample
     let mut rgba = vec![255_u8; (width * height * 4) as usize];
     let mut depth = vec![0.0_f32; (width * height) as usize];
     let mut instances = vec![0_u8; (width * height) as usize];
+    let mut footprints = vec![0_usize; elements.len()];
     let samples = f64::from(supersample * supersample);
     let hit = |u: f64, v: f64| {
         let camera_direction = intrinsics.ray(u, v);
@@ -752,12 +949,18 @@ fn render(elements: &[Element], intrinsics: &Intrinsics, pose: Pose, supersample
     };
     for py in 0..height {
         for px in 0..width {
+            let center_hit = hit(f64::from(px) + 0.5, f64::from(py) + 0.5);
             let mut sum = [0.0_f64; 3];
             for sy in 0..supersample {
                 for sx in 0..supersample {
                     let u = f64::from(px) + (f64::from(sx) + 0.5) / f64::from(supersample);
                     let v = f64::from(py) + (f64::from(sy) + 0.5) / f64::from(supersample);
-                    let (index, t, normal, direction, _) = hit(u, v);
+                    // A single sample is the pixel-center ray itself.
+                    let (index, t, normal, direction, _) = if supersample == 1 {
+                        center_hit
+                    } else {
+                        hit(u, v)
+                    };
                     let color = radiance(&elements[index], &(pose.center + direction * t), &normal);
                     for channel in 0..3 {
                         sum[channel] += color[channel];
@@ -768,7 +971,21 @@ fn render(elements: &[Element], intrinsics: &Intrinsics, pose: Pose, supersample
             for channel in 0..3 {
                 rgba[offset + channel] = (sum[channel] / samples * 255.0).round() as u8;
             }
-            let (index, t, _, _, camera_direction) = hit(f64::from(px) + 0.5, f64::from(py) + 0.5);
+            let (index, t, _, direction, camera_direction) = center_hit;
+            for (footprint, element) in footprints.iter_mut().zip(elements) {
+                if element.kind != Kind::Object {
+                    continue;
+                }
+                let local_origin = element.local_point(&pose.center);
+                let local_direction = element.rotation().transpose() * direction;
+                if element
+                    .shape
+                    .intersect(&local_origin, &local_direction)
+                    .is_some()
+                {
+                    *footprint += 1;
+                }
+            }
             let pixel = (py * width + px) as usize;
             // The camera ray has unit z, so its z at parameter t is t.
             depth[pixel] = (camera_direction.z * t) as f32;
@@ -784,36 +1001,43 @@ fn render(elements: &[Element], intrinsics: &Intrinsics, pose: Pose, supersample
         },
         depth,
         instances,
+        footprints,
+        elements: elements.to_vec(),
     }
 }
 
 struct Fixture {
+    variant: Variant,
+    /// The elements as placed at the first sample (progress 0).
     elements: Vec<Element>,
     plan: SamplingPlan,
     intrinsics: Intrinsics,
     views: Vec<View>,
 }
 
-fn generate(supersample: u32) -> Fixture {
-    let elements = scene();
+fn generate(variant: Variant, supersample: u32) -> Fixture {
+    let elements = scene(variant);
+    let path = variant.path();
     let plan = sampling_plan();
     let intrinsics = Intrinsics::for_plan(&plan);
-    for &time in &plan.times {
-        let center = Pose::at(time).center;
-        for element in &elements {
-            assert!(
-                !element.shape.contains(&element.local_point(&center)),
-                "camera center at {time} s lies inside {}",
-                element.id
-            );
-        }
-    }
     let views = plan
         .times
         .iter()
-        .map(|&time| render(&elements, &intrinsics, Pose::at(time), supersample))
+        .map(|&time| {
+            let placed = posed(&elements, progress(time));
+            let pose = Pose::at(&path, time);
+            for element in &placed {
+                assert!(
+                    !element.shape.contains(&element.local_point(&pose.center)),
+                    "camera center at {time} s lies inside {}",
+                    element.id
+                );
+            }
+            render(&placed, &intrinsics, pose, supersample)
+        })
         .collect();
     Fixture {
+        variant,
         elements,
         plan,
         intrinsics,
@@ -862,6 +1086,19 @@ fn world_bounds(element: &Element) -> [[f64; 3]; 2] {
     [low.map(round6), high.map(round6)]
 }
 
+/// Row-major 4x4 world-from-local transform.
+fn world_from_local(element: &Element) -> Vec<f64> {
+    let rotation = element.rotation();
+    let center = element.center();
+    let mut matrix = Vec::with_capacity(16);
+    for row in 0..3 {
+        matrix.extend((0..3).map(|col| round6(rotation[(row, col)])));
+        matrix.push(round6(center[row]));
+    }
+    matrix.extend([0.0, 0.0, 0.0, 1.0]);
+    matrix
+}
+
 fn shape_document(shape: Shape) -> Value {
     match shape {
         Shape::Box { half } => json!({ "primitive": "box", "half_extents_m": half }),
@@ -889,21 +1126,40 @@ fn scene_document(fixture: &Fixture) -> Value {
         .enumerate()
         .map(|(index, element)| {
             let (vertices, triangles) = element.shape.mesh();
-            let rotation = element.rotation();
-            let center = element.center();
-            let mut world_from_local = Vec::with_capacity(16);
-            for row in 0..3 {
-                world_from_local.extend((0..3).map(|col| round6(rotation[(row, col)])));
-                world_from_local.push(round6(center[row]));
-            }
-            world_from_local.extend([0.0, 0.0, 0.0, 1.0]);
             let visible_frames: Vec<usize> = counts
                 .iter()
                 .enumerate()
                 .filter(|(_, frame)| frame[index] >= VISIBLE_PIXELS)
                 .map(|(frame, _)| frame)
                 .collect();
-            json!({
+            let footprints: Vec<usize> = fixture
+                .views
+                .iter()
+                .map(|view| view.footprints[index])
+                .collect();
+            let occluded: Vec<Option<f64>> = footprints
+                .iter()
+                .zip(&counts)
+                .map(|(&footprint, frame)| {
+                    (footprint > 0)
+                        .then(|| round6(1.0 - frame[index] as f64 / footprint as f64))
+                })
+                .collect();
+            let motion = match element.motion {
+                None => json!("static"),
+                Some(motion) => json!({
+                    "kind": "rigid",
+                    "translation_m": motion.translation,
+                    "yaw_degrees_about_world_y": round6(motion.yaw.to_degrees()),
+                    "interpolation": "linear in camera-path progress (0 at the first sample, 1 at the last)",
+                    "world_from_local_per_frame": fixture
+                        .views
+                        .iter()
+                        .map(|view| world_from_local(&view.elements[index]))
+                        .collect::<Vec<_>>(),
+                }),
+            };
+            let mut node = json!({
                 "id": element.id,
                 "instance_id": Element::instance_id(index),
                 "label": element.label,
@@ -911,7 +1167,8 @@ fn scene_document(fixture: &Fixture) -> Value {
                 "independently_editable": true,
                 "provenance": "synthetic ground truth",
                 "shape": shape_document(element.shape),
-                "world_from_local": world_from_local,
+                "world_from_local": world_from_local(element),
+                "motion": motion,
                 "translation_m": element.center.map(round6),
                 "yaw_degrees_about_world_y": round6(element.yaw.to_degrees()),
                 "pivot_local_m": element.shape.base().iter().map(|v| round6(*v)).collect::<Vec<_>>(),
@@ -924,7 +1181,12 @@ fn scene_document(fixture: &Fixture) -> Value {
                 "albedo": element.albedo,
                 "pixels_per_frame": counts.iter().map(|frame| frame[index]).collect::<Vec<_>>(),
                 "visible_frames": visible_frames,
-            })
+            });
+            if element.kind == Kind::Object {
+                node["footprint_pixels_per_frame"] = json!(footprints);
+                node["occluded_fraction_per_frame"] = json!(occluded);
+            }
+            node
         })
         .collect();
     let objects: Vec<&str> = elements
@@ -939,8 +1201,8 @@ fn scene_document(fixture: &Fixture) -> Value {
         .collect();
     json!({
         "schema": SCHEMA,
-        "case": CASE,
-        "intent": "deterministic synthetic control scene: a closed room with separable architectural elements and four independently placed objects, seen along a controlled translating look-at path",
+        "case": fixture.variant.name(),
+        "intent": fixture.variant.intent(),
         "generator": {
             "example": "crates/video-to-3d-core/examples/synthetic_room_fixture.rs",
             "seed": format!("{SEED:#018x}"),
@@ -950,6 +1212,8 @@ fn scene_document(fixture: &Fixture) -> Value {
         "coordinate_convention": {
             "world": "metres; x right, y down, z forward (the camera convention at identity); floor y = 0, ceiling y = -height",
             "local": "each element's local origin is its shape center; world = world_from_local * local (row-major 4x4)",
+            "motion": "\"static\" elements keep world_from_local in every frame; a \"rigid\" element's world_from_local, translation_m, pivot and world_bounds_m describe frame 0 and motion.world_from_local_per_frame gives its transform in every sampled frame",
+            "occlusion": "object nodes only: footprint_pixels_per_frame counts pixel-center rays that meet the object at all; occluded_fraction_per_frame = 1 - pixels_per_frame / footprint (null without a footprint)",
             "pivot": "lowest point of the shape along world down (its resting point), in local and world coordinates",
             "gltf_from_world": [1.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 1.0],
             "gltf_note": "glTF/Blender import (+Y up, -Z forward) is a 180-degree rotation about x of this world",
@@ -971,6 +1235,7 @@ fn scene_document(fixture: &Fixture) -> Value {
 
 fn cameras_document(fixture: &Fixture) -> Value {
     let intrinsics = &fixture.intrinsics;
+    let path = fixture.variant.path();
     let frames: Vec<Value> = fixture
         .views
         .iter()
@@ -996,7 +1261,7 @@ fn cameras_document(fixture: &Fixture) -> Value {
         .collect();
     json!({
         "schema": SCHEMA,
-        "case": CASE,
+        "case": fixture.variant.name(),
         "sampling": {
             "contract": "apps/web/src/videoSampling.ts buildVideoSamplingPlan",
             "source_width": SOURCE_WIDTH,
@@ -1009,7 +1274,7 @@ fn cameras_document(fixture: &Fixture) -> Value {
             "times": fixture.plan.times.iter().map(|t| round6(*t)).collect::<Vec<_>>(),
             "downscale": format!("area average of {SUPERSAMPLE}x{SUPERSAMPLE} sub-pixel rays per analysis pixel"),
         },
-        "path": { "start": PATH_START, "end": PATH_END, "look_at": LOOK_AT, "interpolation": "linear in sample time" },
+        "path": { "start": path.start, "end": path.end, "look_at_start": path.look_start, "look_at_end": path.look_end, "interpolation": "linear in sample time" },
         "intrinsics": {
             "model": "PINHOLE",
             "width": intrinsics.width,
@@ -1197,8 +1462,24 @@ fn camera_stage_report(fixture: &Fixture) -> Value {
 }
 
 fn main() {
-    let output_dir = env::args().nth(1).filter(|value| value != "-");
-    let case = env::args().nth(2).unwrap_or_else(|| CASE.to_owned());
+    let first = env::args().nth(1);
+    // An option-like first argument is never an output directory (a stray `--help`
+    // once wrote a whole fixture into `./--help`).
+    if first
+        .as_deref()
+        .is_some_and(|value| value.starts_with('-') && value != "-")
+    {
+        let cases: Vec<_> = Variant::ALL.iter().map(|variant| variant.name()).collect();
+        println!(
+            "usage: synthetic_room_fixture <fixture-dir|-> [{}|capture-study]",
+            cases.join("|")
+        );
+        return;
+    }
+    let output_dir = first.filter(|value| value != "-");
+    let case = env::args()
+        .nth(2)
+        .unwrap_or_else(|| Variant::ControlledRoom.name().to_owned());
     if case == "capture-study" {
         capture::write(Path::new(
             output_dir
@@ -1207,15 +1488,21 @@ fn main() {
         ));
         return;
     }
-    assert_eq!(case, CASE, "unknown synthetic scene fixture: {case}");
-    let fixture = generate(SUPERSAMPLE);
+    let variant = Variant::parse(&case).unwrap_or_else(|| {
+        let known: Vec<_> = Variant::ALL.iter().map(|variant| variant.name()).collect();
+        panic!(
+            "unknown synthetic scene fixture: {case} (known: {}, capture-study)",
+            known.join(", ")
+        )
+    });
+    let fixture = generate(variant, SUPERSAMPLE);
     let cameras = camera_stage_report(&fixture);
     if let Some(output_dir) = output_dir.as_deref() {
         let root = Path::new(output_dir);
         write_fixture(root, &fixture);
         let report = json!({
             "schema": "video-to-3d/synthetic-scene-stage-report/v1",
-            "case": CASE,
+            "case": variant.name(),
             "stages": { "cameras": cameras },
         });
         fs::write(
@@ -1230,7 +1517,8 @@ fn main() {
         .filter(|element| element.kind == Kind::Object)
         .count();
     println!(
-        "synthetic-scene case={CASE} frames={} elements={} objects={} registered={} normalized_center_rmse={}",
+        "synthetic-scene case={} frames={} elements={} objects={} registered={} normalized_center_rmse={}",
+        variant.name(),
         fixture.views.len(),
         fixture.elements.len(),
         objects,
@@ -1279,10 +1567,46 @@ mod tests {
         cy: f64,
         /// Per frame: world-to-camera rotation, center, depth and instance masks.
         frames: Vec<(Matrix3<f64>, Vector3<f64>, Vec<f32>, Vec<u8>)>,
-        /// World triangles of every exported mesh with their instance id.
-        triangles: Vec<(u8, [Vector3<f64>; 3])>,
+        /// Per frame: every exported mesh in world coordinates.
+        meshes: Vec<Vec<WorldMesh>>,
         /// Tessellation bound per instance id.
         bounds: std::collections::BTreeMap<u8, f64>,
+    }
+
+    /// One exported mesh placed in the world, with a bounding sphere to skip rays early.
+    #[derive(Clone)]
+    struct WorldMesh {
+        id: u8,
+        center: Vector3<f64>,
+        radius: f64,
+        triangles: Vec<[Vector3<f64>; 3]>,
+    }
+
+    impl WorldMesh {
+        fn new(id: u8, vertices: &[Vector3<f64>], faces: &[[u32; 3]]) -> Self {
+            let center = vertices.iter().sum::<Vector3<f64>>() / vertices.len() as f64;
+            let radius = vertices
+                .iter()
+                .map(|v| (v - center).norm())
+                .fold(0.0, f64::max)
+                + 1e-6;
+            Self {
+                id,
+                center,
+                radius,
+                triangles: faces
+                    .iter()
+                    .map(|f| f.map(|corner| vertices[corner as usize]))
+                    .collect(),
+            }
+        }
+
+        /// Whether the ray's line passes within the bounding sphere.
+        fn may_hit(&self, origin: &Vector3<f64>, direction: &Vector3<f64>) -> bool {
+            let offset = self.center - origin;
+            let along = offset.dot(direction) / direction.norm_squared();
+            (offset - direction * along).norm_squared() <= self.radius * self.radius
+        }
     }
 
     fn header_end(bytes: &[u8], lines: usize) -> (Vec<String>, usize) {
@@ -1367,13 +1691,17 @@ mod tests {
         (positions, triangles)
     }
 
-    fn exported() -> &'static Exported {
-        static EXPORTED: std::sync::OnceLock<Exported> = std::sync::OnceLock::new();
-        EXPORTED.get_or_init(|| {
-            let root =
-                env::temp_dir().join(format!("video-to-3d-synthetic-room-{}", std::process::id()));
+    fn exported(variant: Variant) -> &'static Exported {
+        static EXPORTED: [std::sync::OnceLock<Exported>; Variant::ALL.len()] =
+            [const { std::sync::OnceLock::new() }; Variant::ALL.len()];
+        EXPORTED[variant as usize].get_or_init(|| {
+            let root = env::temp_dir().join(format!(
+                "video-to-3d-synthetic-room-{}-{}",
+                variant.name(),
+                std::process::id()
+            ));
             let _ = fs::remove_dir_all(&root);
-            write_fixture(&root, fixture());
+            write_fixture(&root, fixture(variant));
             let json = |name: &str| -> Value {
                 serde_json::from_slice(
                     &fs::read(root.join("truth").join(name)).expect("read truth"),
@@ -1388,7 +1716,7 @@ mod tests {
                 number(&intrinsics["height"]) as u32,
             );
             let pixels = (width * height) as usize;
-            let frames = cameras["frames"]
+            let frames: Vec<_> = cameras["frames"]
                 .as_array()
                 .expect("frames")
                 .iter()
@@ -1451,30 +1779,42 @@ mod tests {
                     (rotation, center, depth, mask_bytes[start..].to_vec())
                 })
                 .collect();
-            let mut triangles = Vec::new();
+            let mut meshes = vec![Vec::new(); frames.len()];
             let mut bounds = std::collections::BTreeMap::new();
             for node in scene["nodes"].as_array().expect("nodes") {
                 let id = number(&node["instance_id"]) as u8;
                 bounds.insert(id, number(&node["tessellation_bound_m"]));
-                let m: Vec<f64> = node["world_from_local"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .map(number)
-                    .collect();
-                assert_eq!(&m[12..], &[0.0, 0.0, 0.0, 1.0]);
-                let rotation = Matrix3::new(m[0], m[1], m[2], m[4], m[5], m[6], m[8], m[9], m[10]);
-                let translation = Vector3::new(m[3], m[7], m[11]);
+                let static_transform = &node["world_from_local"];
+                let per_frame = match &node["motion"] {
+                    Value::String(kind) => {
+                        assert_eq!(kind, "static");
+                        vec![static_transform; frames.len()]
+                    }
+                    motion => {
+                        assert_eq!(motion["kind"], "rigid");
+                        let per_frame: Vec<&Value> = motion["world_from_local_per_frame"]
+                            .as_array()
+                            .expect("per-frame transforms")
+                            .iter()
+                            .collect();
+                        assert_eq!(per_frame.len(), frames.len());
+                        assert_eq!(per_frame[0], static_transform, "frame 0 is the node pose");
+                        per_frame
+                    }
+                };
                 let (vertices, faces) = read_ply(&root.join(node["mesh"].as_str().unwrap()));
-                let world: Vec<Vector3<f64>> = vertices
-                    .iter()
-                    .map(|v| rotation * v + translation)
-                    .collect();
-                triangles.extend(
-                    faces
+                for (frame, transform) in meshes.iter_mut().zip(per_frame) {
+                    let m: Vec<f64> = transform.as_array().unwrap().iter().map(number).collect();
+                    assert_eq!(&m[12..], &[0.0, 0.0, 0.0, 1.0]);
+                    let rotation =
+                        Matrix3::new(m[0], m[1], m[2], m[4], m[5], m[6], m[8], m[9], m[10]);
+                    let translation = Vector3::new(m[3], m[7], m[11]);
+                    let world: Vec<Vector3<f64>> = vertices
                         .iter()
-                        .map(|f| (id, f.map(|corner| world[corner as usize]))),
-                );
+                        .map(|v| rotation * v + translation)
+                        .collect();
+                    frame.push(WorldMesh::new(id, &world, &faces));
+                }
             }
             let _ = fs::remove_dir_all(&root);
             Exported {
@@ -1484,22 +1824,33 @@ mod tests {
                 cx: number(&intrinsics["cx"]),
                 cy: number(&intrinsics["cy"]),
                 frames,
-                triangles,
+                meshes,
                 bounds,
             }
         })
     }
 
-    fn fixture() -> &'static Fixture {
-        static FIXTURE: std::sync::OnceLock<Fixture> = std::sync::OnceLock::new();
+    fn fixture(variant: Variant) -> &'static Fixture {
+        static FIXTURES: [std::sync::OnceLock<Fixture>; Variant::ALL.len()] =
+            [const { std::sync::OnceLock::new() }; Variant::ALL.len()];
         // Masks and depth do not depend on the color supersampling; one ray per
         // pixel keeps the debug-build tests fast.
-        FIXTURE.get_or_init(|| generate(1))
+        FIXTURES[variant as usize].get_or_init(|| generate(variant, 1))
+    }
+
+    /// Every variant's fixture, generated in parallel on first use.
+    fn fixtures() -> impl Iterator<Item = &'static Fixture> {
+        std::thread::scope(|scope| {
+            for variant in Variant::ALL {
+                scope.spawn(move || fixture(variant));
+            }
+        });
+        Variant::ALL.into_iter().map(fixture)
     }
 
     #[test]
     fn sampling_and_intrinsics_follow_the_browser_plan() {
-        let fixture = fixture();
+        let fixture = fixture(Variant::ControlledRoom);
         assert_eq!(fixture.views.len(), MAX_FRAMES);
         assert_eq!(
             (fixture.intrinsics.width, fixture.intrinsics.height),
@@ -1509,32 +1860,51 @@ mod tests {
     }
 
     #[test]
+    fn variants_have_unique_names_and_parse_back() {
+        for (index, variant) in Variant::ALL.into_iter().enumerate() {
+            assert_eq!(variant as usize, index, "ALL follows declaration order");
+            assert_eq!(Variant::parse(variant.name()), Some(variant));
+        }
+        assert_eq!(Variant::parse("capture-study"), None);
+    }
+
+    #[test]
     fn generation_is_deterministic() {
-        let elements = scene();
         let plan = sampling_plan();
         let intrinsics = Intrinsics::for_plan(&plan);
-        let again = render(&elements, &intrinsics, Pose::at(plan.times[7]), 1);
-        let first = &fixture().views[7];
-        assert_eq!(again.frame.rgba, first.frame.rgba);
-        assert_eq!(again.depth, first.depth);
-        assert_eq!(again.instances, first.instances);
+        for variant in Variant::ALL {
+            let time = plan.times[7];
+            let elements = posed(&scene(variant), progress(time));
+            let again = render(&elements, &intrinsics, Pose::at(&variant.path(), time), 1);
+            let first = &fixture(variant).views[7];
+            assert_eq!(again.frame.rgba, first.frame.rgba);
+            assert_eq!(again.depth, first.depth);
+            assert_eq!(again.instances, first.instances);
+        }
     }
 
     #[test]
     fn poses_are_rotations_and_look_at_the_target() {
-        let target = Vector3::from(LOOK_AT);
-        for view in &fixture().views {
-            let r = view.pose.rotation;
-            assert!((r * r.transpose() - Matrix3::identity()).norm() < 1e-12);
-            assert!((r.determinant() - 1.0).abs() < 1e-12);
-            let camera = r * (target - view.pose.center);
-            assert!(camera.x.abs() < 1e-9 && camera.y.abs() < 1e-9 && camera.z > 0.0);
+        for fixture in fixtures() {
+            for (frame, view) in fixture.views.iter().enumerate() {
+                let target = target_at(fixture, frame);
+                let r = view.pose.rotation;
+                assert!((r * r.transpose() - Matrix3::identity()).norm() < 1e-12);
+                assert!((r.determinant() - 1.0).abs() < 1e-12);
+                let camera = r * (target - view.pose.center);
+                assert!(camera.x.abs() < 1e-9 && camera.y.abs() < 1e-9 && camera.z > 0.0);
+            }
         }
     }
 
     #[test]
     fn inventory_has_at_least_three_independent_objects_visible_across_the_clip() {
-        let fixture = fixture();
+        for fixture in fixtures() {
+            inventory_is_visible(fixture);
+        }
+    }
+
+    fn inventory_is_visible(fixture: &Fixture) {
         let document = scene_document(fixture);
         let inventory = &document["expected_inventory"];
         let objects = inventory["objects"].as_array().expect("objects");
@@ -1552,7 +1922,8 @@ mod tests {
                 // Stable identity needs the object in most sampled keyframes.
                 assert!(
                     visible >= MAX_FRAMES * 2 / 3,
-                    "object {} is visible in only {visible} frames",
+                    "{}: object {} is visible in only {visible} frames",
+                    fixture.variant.name(),
                     node["id"]
                 );
             }
@@ -1569,7 +1940,8 @@ mod tests {
                         .as_array()
                         .expect("frames")
                         .is_empty(),
-                    "architectural element {} is never visible",
+                    "{}: architectural element {} is never visible",
+                    fixture.variant.name(),
                     node["id"]
                 );
             }
@@ -1578,7 +1950,13 @@ mod tests {
 
     #[test]
     fn objects_rest_on_the_floor_inside_the_room_without_interpenetration() {
-        let elements = scene();
+        // In every sampled frame, so a moving object is checked along its motion.
+        for view in fixtures().flat_map(|fixture| &fixture.views) {
+            objects_rest_without_interpenetration(&view.elements);
+        }
+    }
+
+    fn objects_rest_without_interpenetration(elements: &[Element]) {
         let objects: Vec<&Element> = elements.iter().filter(|e| e.kind == Kind::Object).collect();
         for object in &objects {
             let pivot = object.world_point(&object.shape.base());
@@ -1607,7 +1985,13 @@ mod tests {
     fn depth_and_masks_back_project_onto_the_labelled_element() {
         // Independent of ray intersection: the back-projected pixel-center point must lie
         // on the analytic surface (signed-distance formula) of the element its mask names.
-        let fixture = fixture();
+        // The moving variant checks its per-frame masks against the per-frame placement.
+        for fixture in fixtures() {
+            depth_and_masks_back_project(fixture);
+        }
+    }
+
+    fn depth_and_masks_back_project(fixture: &Fixture) {
         let intrinsics = &fixture.intrinsics;
         for view in fixture.views.iter().step_by(3) {
             for py in (0..intrinsics.height).step_by(4) {
@@ -1615,7 +1999,7 @@ mod tests {
                     let pixel = (py * intrinsics.width + px) as usize;
                     let id = view.instances[pixel];
                     assert!(id > 0);
-                    let element = &fixture.elements[usize::from(id) - 1];
+                    let element = &view.elements[usize::from(id) - 1];
                     let camera = intrinsics.ray(f64::from(px) + 0.5, f64::from(py) + 0.5)
                         * f64::from(view.depth[pixel]);
                     let world = view.pose.rotation.transpose() * camera + view.pose.center;
@@ -1636,10 +2020,24 @@ mod tests {
         // meshes, PFM depth, PGM masks) and ray-cast the world-transformed meshes: the
         // nearest triangle's instance and depth must match the exported truth up to the
         // tessellation bound.
-        let exported = exported();
+        fixtures().for_each(drop);
+        for variant in Variant::ALL {
+            exported_meshes_reproduce(variant);
+        }
+    }
+
+    fn exported_meshes_reproduce(variant: Variant) {
+        let exported = exported(variant);
         let mut checked = 0;
         let mut mask_disagreements = 0;
-        for (rotation, center, depth, masks) in exported.frames.iter().step_by(6) {
+        let mut grazing = 0;
+        // The last sample is where a moving object is farthest from frame 0.
+        for (frame, (rotation, center, depth, masks)) in exported
+            .frames
+            .iter()
+            .enumerate()
+            .filter(|(frame, _)| frame % 6 == 0 || *frame == MAX_FRAMES - 1)
+        {
             for py in (2..exported.height).step_by(9) {
                 for px in (2..exported.width).step_by(9) {
                     let pixel = (py * exported.width + px) as usize;
@@ -1649,11 +2047,14 @@ mod tests {
                         1.0,
                     );
                     let direction = rotation.transpose() * camera_direction;
-                    let (id, t, corners) = exported
-                        .triangles
+                    let (id, t, corners) = exported.meshes[frame]
                         .iter()
-                        .filter_map(|(id, corners)| {
-                            moller_trumbore(center, &direction, *corners).map(|t| (*id, t, corners))
+                        .filter(|mesh| mesh.may_hit(center, &direction))
+                        .flat_map(|mesh| {
+                            mesh.triangles.iter().filter_map(|corners| {
+                                moller_trumbore(center, &direction, *corners)
+                                    .map(|t| (mesh.id, t, corners))
+                            })
                         })
                         .min_by(|a, b| a.1.total_cmp(&b.1))
                         .expect("closed room: every ray hits an exported mesh");
@@ -1668,14 +2069,23 @@ mod tests {
                         .normalize();
                     let incidence = facet.dot(&direction).abs() / direction.norm();
                     let tolerance = 2e-5 * truth_depth + 2.0 * bound / incidence.max(0.1);
-                    if id != truth_id {
+                    if bound > 0.0 && incidence < 0.1 {
+                        // A ray grazing a curved silhouette: the chord and the arc can be
+                        // hit far apart along it, so depth is not comparable there.
+                        grazing += 1;
+                    } else if id != truth_id {
                         mask_disagreements += 1;
                         // Only possible where a curved silhouette's tessellation differs.
-                        assert!(bound > 0.0, "flat element mismatch at ({px}, {py})");
+                        assert!(
+                            bound > 0.0,
+                            "{}: flat element mismatch at ({px}, {py}) in frame {frame}",
+                            variant.name()
+                        );
                     } else {
                         assert!(
                             (t - truth_depth).abs() <= tolerance,
-                            "mesh depth {t} vs truth {truth_depth} at ({px}, {py}) on instance {id}"
+                            "{}: mesh depth {t} vs truth {truth_depth} at ({px}, {py}) on instance {id} in frame {frame}",
+                            variant.name()
                         );
                     }
                     checked += 1;
@@ -1684,8 +2094,9 @@ mod tests {
         }
         assert!(checked > 1000);
         assert!(
-            mask_disagreements * 200 < checked,
-            "{mask_disagreements} of {checked} disagree"
+            (mask_disagreements + grazing) * 200 < checked,
+            "{}: {mask_disagreements} disagree and {grazing} graze of {checked}",
+            variant.name()
         );
     }
 
@@ -1694,21 +2105,30 @@ mod tests {
         // Independent of the cross products in `Pose::at`: for a level look-at in a y-down
         // world, camera x is the horizontal (fz, 0, -fx) direction and camera y points
         // toward the floor.
-        for view in &fixture().views {
-            let r = view.pose.rotation;
-            let forward = (Vector3::from(LOOK_AT) - view.pose.center).normalize();
-            let right = Vector3::new(forward.z, 0.0, -forward.x).normalize();
-            assert!(
-                (r.row(0).transpose() - right).norm() < 1e-12,
-                "camera x is not image right"
-            );
-            assert!((r.row(2).transpose() - forward).norm() < 1e-12);
-            assert!(r[(1, 1)] > 0.0, "camera y does not point toward the floor");
-            // The floor point below the target appears below the image center.
-            let below =
-                r * (Vector3::from(LOOK_AT) + Vector3::new(0.0, 0.3, 0.0) - view.pose.center);
-            assert!(below.y > 0.0);
+        for fixture in fixtures() {
+            for (frame, view) in fixture.views.iter().enumerate() {
+                let r = view.pose.rotation;
+                let target = target_at(fixture, frame);
+                let forward = (target - view.pose.center).normalize();
+                let right = Vector3::new(forward.z, 0.0, -forward.x).normalize();
+                assert!(
+                    (r.row(0).transpose() - right).norm() < 1e-12,
+                    "camera x is not image right"
+                );
+                assert!((r.row(2).transpose() - forward).norm() < 1e-12);
+                assert!(r[(1, 1)] > 0.0, "camera y does not point toward the floor");
+                // The floor point below the target appears below the image center.
+                let below = r * (target + Vector3::new(0.0, 0.3, 0.0) - view.pose.center);
+                assert!(below.y > 0.0);
+            }
         }
+    }
+
+    /// The look-at target of `frame`, interpolated independently of `Pose::at`.
+    fn target_at(fixture: &Fixture, frame: usize) -> Vector3<f64> {
+        let path = fixture.variant.path();
+        let (a, b) = (Vector3::from(path.look_start), Vector3::from(path.look_end));
+        a + (b - a) * frame as f64 / (fixture.views.len() - 1) as f64
     }
 
     #[test]
@@ -1758,21 +2178,22 @@ mod tests {
         let (t, normal) = toward([0.0, 0.0, -6.0], [0.0, 0.0, 1.0], sphere);
         assert!((t - 4.0).abs() < 1e-12 && (normal - Vector3::new(0.0, 0.0, -1.0)).norm() < 1e-12);
         // Every rendered hit faces its camera.
-        let fixture = fixture();
-        let intrinsics = &fixture.intrinsics;
-        for view in fixture.views.iter().step_by(5) {
-            for py in (0..intrinsics.height).step_by(7) {
-                for px in (0..intrinsics.width).step_by(7) {
-                    let direction = view
-                        .pose
-                        .world_direction(&intrinsics.ray(f64::from(px) + 0.5, f64::from(py) + 0.5));
-                    let (_, _, normal) =
-                        trace(&fixture.elements, &view.pose.center, &direction).unwrap();
-                    assert!(
-                        normal.dot(&direction) < 0.0,
-                        "back-facing normal at ({px}, {py})"
-                    );
-                    assert!((normal.norm() - 1.0).abs() < 1e-9);
+        for fixture in fixtures() {
+            let intrinsics = &fixture.intrinsics;
+            for view in fixture.views.iter().step_by(5) {
+                for py in (0..intrinsics.height).step_by(7) {
+                    for px in (0..intrinsics.width).step_by(7) {
+                        let direction = view.pose.world_direction(
+                            &intrinsics.ray(f64::from(px) + 0.5, f64::from(py) + 0.5),
+                        );
+                        let (_, _, normal) =
+                            trace(&view.elements, &view.pose.center, &direction).unwrap();
+                        assert!(
+                            normal.dot(&direction) < 0.0,
+                            "back-facing normal at ({px}, {py})"
+                        );
+                        assert!((normal.norm() - 1.0).abs() < 1e-9);
+                    }
                 }
             }
         }
@@ -1781,9 +2202,8 @@ mod tests {
     #[test]
     fn camera_centers_lie_outside_every_element() {
         // `Shape::intersect` reports entry hits only, which is exact for exterior origins.
-        let fixture = fixture();
-        for view in &fixture.views {
-            for element in &fixture.elements {
+        for view in fixtures().flat_map(|fixture| &fixture.views) {
+            for element in &view.elements {
                 assert!(
                     !element
                         .shape
@@ -1797,7 +2217,7 @@ mod tests {
 
     #[test]
     fn meshes_are_closed_and_outward_wound() {
-        for element in scene() {
+        for element in Variant::ALL.into_iter().flat_map(scene) {
             let (vertices, triangles) = element.shape.mesh();
             let mut edges = std::collections::BTreeMap::<(u32, u32), i32>::new();
             let mut volume = 0.0;
@@ -1819,21 +2239,278 @@ mod tests {
 
     #[test]
     fn instance_masks_separate_every_object_from_the_environment() {
-        let fixture = fixture();
-        for (index, element) in fixture.elements.iter().enumerate() {
-            if element.kind != Kind::Object {
-                continue;
+        for fixture in fixtures() {
+            for (index, element) in fixture.elements.iter().enumerate() {
+                if element.kind != Kind::Object {
+                    continue;
+                }
+                let total: usize = fixture
+                    .views
+                    .iter()
+                    .map(|view| pixel_counts(view, fixture.elements.len())[index])
+                    .sum();
+                assert!(
+                    total > VISIBLE_PIXELS * MAX_FRAMES / 2,
+                    "{}: {} covers {total} pixels",
+                    fixture.variant.name(),
+                    element.id
+                );
             }
-            let total: usize = fixture
-                .views
-                .iter()
-                .map(|view| pixel_counts(view, fixture.elements.len())[index])
-                .sum();
+        }
+    }
+
+    #[test]
+    fn footprints_bound_the_visible_pixels() {
+        for fixture in fixtures() {
+            for view in &fixture.views {
+                let counts = pixel_counts(view, fixture.elements.len());
+                for (element, (visible, footprint)) in fixture
+                    .elements
+                    .iter()
+                    .zip(counts.iter().zip(&view.footprints))
+                {
+                    if element.kind == Kind::Object {
+                        assert!(visible <= footprint, "{}", element.id);
+                    } else {
+                        assert_eq!(*footprint, 0, "{}", element.id);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Within-element luminance contrast (standard deviation over mean) of every wall,
+    /// over all frames. Shading is constant on a flat wall, so this is texture contrast.
+    fn wall_contrast(fixture: &Fixture) -> Vec<(&'static str, f64)> {
+        fixture
+            .elements
+            .iter()
+            .enumerate()
+            .filter(|(_, element)| element.label == "wall")
+            .filter_map(|(index, element)| {
+                let id = Element::instance_id(index);
+                let values: Vec<f64> = fixture
+                    .views
+                    .iter()
+                    .flat_map(|view| {
+                        view.instances
+                            .iter()
+                            .zip(view.frame.rgba.as_chunks::<4>().0)
+                            .filter(move |(instance, _)| **instance == id)
+                            .map(|(_, rgba)| {
+                                0.2126 * f64::from(rgba[0])
+                                    + 0.7152 * f64::from(rgba[1])
+                                    + 0.0722 * f64::from(rgba[2])
+                            })
+                    })
+                    .collect();
+                (values.len() >= VISIBLE_PIXELS).then(|| {
+                    let mean = values.iter().sum::<f64>() / values.len() as f64;
+                    let variance = values.iter().map(|v| (v - mean).powi(2)).sum::<f64>()
+                        / values.len() as f64;
+                    (element.id, variance.sqrt() / mean)
+                })
+            })
+            .collect()
+    }
+
+    #[test]
+    fn weak_texture_changes_only_the_wall_contrast() {
+        let (control, weak) = (
+            fixture(Variant::ControlledRoom),
+            fixture(Variant::WeakTexture),
+        );
+        let walls: Vec<u8> = control
+            .elements
+            .iter()
+            .enumerate()
+            .filter(|(_, element)| element.label == "wall")
+            .map(|(index, _)| Element::instance_id(index))
+            .collect();
+        for (a, b) in control.views.iter().zip(&weak.views) {
+            assert_eq!(a.instances, b.instances);
+            assert_eq!(a.depth, b.depth);
+            for (pixel, instance) in a.instances.iter().enumerate() {
+                if !walls.contains(instance) {
+                    assert_eq!(
+                        a.frame.rgba[pixel * 4..pixel * 4 + 4],
+                        b.frame.rgba[pixel * 4..pixel * 4 + 4],
+                        "non-wall pixel {pixel} changed"
+                    );
+                }
+            }
+        }
+        let (control, weak) = (wall_contrast(control), wall_contrast(weak));
+        assert!(control.len() >= 3, "too few visible walls: {control:?}");
+        assert_eq!(control.len(), weak.len());
+        for ((id, before), (_, after)) in control.iter().zip(&weak) {
             assert!(
-                total > VISIBLE_PIXELS * MAX_FRAMES / 2,
-                "{} covers {total} pixels",
-                element.id
+                *after * 3.0 < *before,
+                "{id}: wall contrast {after} is not far below the control's {before}"
             );
         }
+    }
+
+    /// Mean occluded fraction of an element over the frames where it has a footprint.
+    fn mean_occlusion(fixture: &Fixture, id: &str) -> f64 {
+        let index = fixture
+            .elements
+            .iter()
+            .position(|element| element.id == id)
+            .expect("element");
+        let fractions: Vec<f64> = fixture
+            .views
+            .iter()
+            .filter(|view| view.footprints[index] > 0)
+            .map(|view| {
+                let visible = pixel_counts(view, fixture.elements.len())[index];
+                1.0 - visible as f64 / view.footprints[index] as f64
+            })
+            .collect();
+        fractions.iter().sum::<f64>() / fractions.len() as f64
+    }
+
+    #[test]
+    fn heavy_occlusion_hides_much_more_of_the_original_objects() {
+        let (control, occluded) = (
+            fixture(Variant::ControlledRoom),
+            fixture(Variant::HeavyOcclusion),
+        );
+        // The control room's elements come first and are unchanged.
+        assert_eq!(
+            format!("{:?}", control.elements),
+            format!("{:?}", &occluded.elements[..control.elements.len()])
+        );
+        let objects = ["cabinet", "crate", "stool", "ball"];
+        let mean = |fixture: &Fixture| {
+            objects
+                .iter()
+                .map(|id| mean_occlusion(fixture, id))
+                .sum::<f64>()
+                / objects.len() as f64
+        };
+        let (before, after) = (mean(control), mean(occluded));
+        assert!(
+            after >= before + 0.15,
+            "mean occluded fraction {after} vs control {before}"
+        );
+        for id in ["cabinet", "crate"] {
+            let (before, after) = (mean_occlusion(control, id), mean_occlusion(occluded, id));
+            assert!(
+                after >= before + 0.2,
+                "{id}: occluded fraction {after} vs control {before}"
+            );
+        }
+        // The truth document carries the same numbers.
+        let document = scene_document(occluded);
+        let cabinet = document["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|node| node["id"] == "cabinet")
+            .unwrap();
+        let fractions: Vec<f64> = cabinet["occluded_fraction_per_frame"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_f64)
+            .collect();
+        let documented = fractions.iter().sum::<f64>() / fractions.len() as f64;
+        assert!((documented - mean_occlusion(occluded, "cabinet")).abs() < 1e-5);
+    }
+
+    #[test]
+    fn moving_object_truth_has_per_frame_transforms_and_static_elements_stay_static() {
+        let (control, moving) = (
+            fixture(Variant::ControlledRoom),
+            fixture(Variant::MovingObject),
+        );
+        let crate_index = moving
+            .elements
+            .iter()
+            .position(|element| element.id == "crate")
+            .unwrap();
+        let crate_id = Element::instance_id(crate_index);
+        // Only the crate moves; every other element keeps one transform.
+        for (index, element) in moving.elements.iter().enumerate() {
+            for view in &moving.views {
+                if index == crate_index {
+                    continue;
+                }
+                assert_eq!(
+                    world_from_local(&view.elements[index]),
+                    world_from_local(element)
+                );
+            }
+        }
+        for fixture in fixtures() {
+            let document = scene_document(fixture);
+            for node in document["nodes"].as_array().unwrap() {
+                let rigid = fixture.variant == Variant::MovingObject && node["id"] == "crate";
+                assert_eq!(node["motion"] != "static", rigid, "{}", node["id"]);
+            }
+        }
+        // Per-frame truth: the documented transforms span the whole motion.
+        let document = scene_document(moving);
+        let node = &document["nodes"].as_array().unwrap()[crate_index];
+        let per_frame = node["motion"]["world_from_local_per_frame"]
+            .as_array()
+            .unwrap();
+        assert_eq!(per_frame.len(), MAX_FRAMES);
+        let column = |frame: usize| -> Vector3<f64> {
+            let m = per_frame[frame].as_array().unwrap();
+            Vector3::new(
+                m[3].as_f64().unwrap(),
+                m[7].as_f64().unwrap(),
+                m[11].as_f64().unwrap(),
+            )
+        };
+        let travelled = column(MAX_FRAMES - 1) - column(0);
+        assert!((travelled - Vector3::new(-0.35, 0.0, 0.0)).norm() < 1e-5);
+        let first = per_frame[0].as_array().unwrap();
+        let last = per_frame[MAX_FRAMES - 1].as_array().unwrap();
+        let turned = last[2].as_f64().unwrap().atan2(last[0].as_f64().unwrap())
+            - first[2].as_f64().unwrap().atan2(first[0].as_f64().unwrap());
+        assert!((turned.abs().to_degrees() - 60.0).abs() < 1e-3);
+        // Per-frame masks: away from the crate (in either scene), the moving variant sees
+        // exactly the static control room; the crate's footprint differs between the
+        // first and last frames.
+        let mut differing = 0;
+        for (a, b) in control.views.iter().zip(&moving.views) {
+            for pixel in 0..a.instances.len() {
+                if a.instances[pixel] != crate_id && b.instances[pixel] != crate_id {
+                    assert_eq!(a.instances[pixel], b.instances[pixel]);
+                    assert_eq!(a.depth[pixel], b.depth[pixel]);
+                } else if a.instances[pixel] != b.instances[pixel] {
+                    differing += 1;
+                }
+            }
+        }
+        assert!(
+            differing > 1000,
+            "crate motion changes {differing} mask pixels"
+        );
+    }
+
+    #[test]
+    fn limited_baseline_is_a_near_rotation() {
+        let geometry = |fixture: &Fixture| {
+            let (first, last) = (&fixture.views[0], &fixture.views[MAX_FRAMES - 1]);
+            let baseline = (last.pose.center - first.pose.center).norm();
+            let mut depth = first.depth.clone();
+            depth.sort_by(f32::total_cmp);
+            let median = f64::from(depth[depth.len() / 2]);
+            let relative = first.pose.rotation * last.pose.rotation.transpose();
+            let angle = ((relative.trace() - 1.0) / 2.0).clamp(-1.0, 1.0).acos();
+            (baseline / median, angle.to_degrees())
+        };
+        let (control_ratio, _) = geometry(fixture(Variant::ControlledRoom));
+        let (ratio, degrees) = geometry(fixture(Variant::LimitedBaseline));
+        assert!(ratio < 0.03, "baseline/depth {ratio}");
+        assert!(
+            control_ratio > 10.0 * ratio,
+            "control baseline/depth {control_ratio}"
+        );
+        assert!(degrees > 15.0, "the view turns only {degrees} degrees");
     }
 }
