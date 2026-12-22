@@ -376,6 +376,23 @@ export type MultiViewStats = {
   bundle_adjustment: BundleAdjustmentStats;
   /** Present only when the clip splits into several segments. */
   segment_solves?: SegmentSolveStats[];
+  /** Present only when independently moving content was kept out of the static solve. */
+  dynamic_content?: DynamicContentStats;
+};
+
+export type DynamicObservation = { frame_index: number; x: number; y: number };
+
+export type DynamicContentStats = {
+  tracks: { observations: DynamicObservation[] }[];
+  regions: {
+    frame_index: number;
+    min_x: number;
+    min_y: number;
+    max_x: number;
+    max_y: number;
+    tracks: number;
+  }[];
+  excluded_matches: number;
 };
 
 export type DenseReferenceAttemptStats = {

@@ -398,6 +398,7 @@ impl RegisteredSparseInput {
             new_landmarks: Default::default(),
             bundle_adjustment: Default::default(),
             segment_solves: vec![],
+            dynamic_content: Default::default(),
         };
         let dense_sparse_points = points
             .iter()

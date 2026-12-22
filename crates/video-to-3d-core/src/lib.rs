@@ -68,9 +68,9 @@ pub(crate) use reconstruction::{
 };
 pub use reconstruction::{
     reconstruct, BootstrapDiagnosis, BootstrapEscalation, BootstrapGate, CalibratedPairStats,
-    CameraPose, FrameInput, PairStats, Point3, ReconstructionOptions, ReconstructionRequest,
-    ReconstructionResult, RegisteredViewStats, SeedCandidateStats, SeedGate, SeedGateCount,
-    SegmentSolveStats,
+    CameraPose, DynamicContentStats, DynamicObservation, DynamicRegion, DynamicTrack, FrameInput,
+    PairStats, Point3, ReconstructionOptions, ReconstructionRequest, ReconstructionResult,
+    RegisteredViewStats, SeedCandidateStats, SeedGate, SeedGateCount, SegmentSolveStats,
 };
 #[cfg(test)]
 pub(crate) use reconstruction::{reconstruct_once, reconstruct_sparse};
