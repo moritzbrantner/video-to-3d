@@ -15,6 +15,7 @@ pub mod generated_scene;
 pub mod geometry_confidence;
 pub mod input_readiness;
 pub mod multi_view_objects;
+pub mod navigation;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod object_catalog;
 pub mod object_generation;
@@ -125,6 +126,10 @@ pub fn reconstruct_browser(
         .reconstruction
         .warnings
         .push(result.collision.diagnostic());
+    result
+        .reconstruction
+        .warnings
+        .push(result.navigation.diagnostic());
     Ok(result)
 }
 
