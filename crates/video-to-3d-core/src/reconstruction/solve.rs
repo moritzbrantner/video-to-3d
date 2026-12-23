@@ -10,7 +10,7 @@ use super::seed::{
     seed_pair_cameras, wide_seed_candidate_with_control, WideSeedSelection,
     MAX_SEED_SPAN_INTERVALS,
 };
-use super::segment::{segment_solve_stats, solve_segment, SegmentSolve};
+use super::segment::{segment_solve_stats, solve_segment, verify_adjacent_matches, SegmentSolve};
 use super::types::{
     CameraPose, PairStats, Point3, ReconstructionOptions, ReconstructionRequest,
     SeedCandidateStats, SeedGate, SegmentSolveStats, TrackScope,
@@ -366,6 +366,9 @@ pub(super) fn reconstruct_once_with_control(
         .into_iter()
         .map(|segment| (segment, keyframe_selection.promote_segment_frames(segment)))
         .collect();
+    let verified_matches =
+        verify_adjacent_matches(&adjacent_matches, &features, width, height, focal as f64);
+    control.check()?;
     let clip_segments = &keyframe_selection.stats.segments;
     let mut corroborated_solve = None;
     for segment in 0..clip_segments.len() {
@@ -384,7 +387,7 @@ pub(super) fn reconstruct_once_with_control(
         let solve = solve_segment(
             Some(&candidate),
             &keyframe_selection,
-            &adjacent_matches,
+            &verified_matches,
             &features,
             &revisit_context,
             width,
@@ -425,7 +428,7 @@ pub(super) fn reconstruct_once_with_control(
                     solve_segment(
                         Some(&seed_candidates[index]),
                         &keyframe_selection,
-                        &adjacent_matches,
+                        &verified_matches,
                         &features,
                         &revisit_context,
                         width,
@@ -508,7 +511,7 @@ pub(super) fn reconstruct_once_with_control(
         solve_segment(
             best_two_view.as_ref(),
             &keyframe_selection,
-            &adjacent_matches,
+            &verified_matches,
             &features,
             &revisit_context,
             width,
