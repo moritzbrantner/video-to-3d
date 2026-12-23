@@ -9,3 +9,11 @@
 - `crates/video-to-3d-wasm` is an adapter only; do not duplicate reconstruction logic there.
 - Tauri is a shell around the same statically exported Next.js application. Native-only provider execution may be added behind the shared evidence contract, but it must not fork validation/fusion semantics.
 - Every algorithmic change needs deterministic Rust tests and a diagnostic signal that makes failure observable in the UI.
+
+## Shared conventions
+
+`conventions.json` selects this repository's modules from
+[`coding-agent-conventions`](https://github.com/moritzbrantner/coding-agent-conventions).
+No copy is kept here: read the current rules that cover your change at the source,
+or list them with `coding-tooling conventions resolve`. This file wins where they
+conflict.
