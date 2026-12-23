@@ -743,13 +743,17 @@ fn deterministic_sample(len: usize, iteration: usize) -> Vec<usize> {
         return (0..RANSAC_SAMPLE_SIZE).collect();
     }
 
+    // The low bits of this generator cycle after a few steps, and `% len` reads only them
+    // when `len` is a power of two: 32 matches gave 32 distinct samples however large the
+    // budget. Multiples of eight read the high bits; other counts keep their recorded draws.
+    let shift = if len.is_multiple_of(8) { 33 } else { 0 };
     let mut state = 0x9E37_79B9_7F4A_7C15u64 ^ (iteration as u64 + 1);
     let mut sample = Vec::with_capacity(RANSAC_SAMPLE_SIZE);
     while sample.len() < RANSAC_SAMPLE_SIZE {
         state = state
             .wrapping_mul(6_364_136_223_846_793_005)
             .wrapping_add(1_442_695_040_888_963_407);
-        let index = (state % len as u64) as usize;
+        let index = ((state >> shift) % len as u64) as usize;
         if !sample.contains(&index) {
             sample.push(index);
         }
@@ -1274,6 +1278,43 @@ mod tests {
         assert!(achieved_confidence >= RANSAC_TARGET_CONFIDENCE);
         assert!(legacy_confidence < RANSAC_TARGET_CONFIDENCE);
         assert!(required_ransac_iterations(0.7) < iterations);
+    }
+
+    #[test]
+    fn ransac_draws_distinct_samples_for_every_match_count() {
+        // The confidence contract counts independent draws. A generator read through its
+        // low bits repeats after `len` draws when `len` is a power of two.
+        let budget = required_ransac_iterations(MIN_INLIER_RATIO);
+        for len in [24, 32, 48, 64, 100, 128, 256] {
+            let samples: std::collections::HashSet<Vec<usize>> = (0..budget)
+                .map(|iteration| {
+                    let mut sample = deterministic_sample(len, iteration);
+                    sample.sort_unstable();
+                    sample
+                })
+                .collect();
+            assert!(
+                samples.len() * 100 >= budget * 99,
+                "{len} matches: {} distinct samples in {budget} iterations",
+                samples.len()
+            );
+        }
+    }
+
+    #[test]
+    fn a_translating_pair_with_32_matches_survives_12_outliers() {
+        let translation = Vector3::new(-0.6, 0.02, 0.03);
+        let mut points = pixel_correspondences(yaw(0.03), translation);
+        points.truncate(32);
+        for (outlier, index) in (0..32).step_by(3).chain([1]).enumerate() {
+            let shift = 25.0 + 7.0 * outlier as f64;
+            points[index].target[0] += if outlier % 2 == 0 { shift } else { -shift };
+            points[index].target[1] += if outlier % 3 == 0 { shift } else { -shift };
+        }
+        let outcome = evaluate_two_view_points(&points, 640, 480, 500.0);
+        let estimate = outcome.result.expect("20 of 32 matches are consistent");
+        assert!(estimate.inliers >= 20, "inliers: {}", estimate.inliers);
+        assert!(estimate.translation.dot(&translation.normalize()) > 0.95);
     }
 
     #[test]
