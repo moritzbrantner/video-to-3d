@@ -1,8 +1,16 @@
 //! Native adapters for the existing classic stages. Scheduling and persistence
 //! remain owned by scene_runner and ProjectStore; video sampling stays external.
 use super::*;
+use crate::scene_artifacts::SURFACE_MESH_ARTIFACT_SCHEMA_VERSION;
 use crate::scene_model::*;
-use crate::{CameraStageArtifact, DenseStageArtifact, FrameInput, ReconstructionRequest};
+use crate::surface_materials::{FallbackReasons, SURFACE_MATERIAL_BAKE_SCHEMA_VERSION};
+use crate::{
+    CameraStageArtifact, DenseStageArtifact, EvidenceCamera, EvidenceCameraAuthority, FrameInput,
+    ReconstructionEvidenceView, ReconstructionRequest,
+};
+use serde::Deserialize;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
 
 impl BuiltInExecutor {
     /// Prefer the repository's pinned local camera provider for staged native builds.

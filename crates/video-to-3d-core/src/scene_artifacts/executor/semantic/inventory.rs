@@ -23,6 +23,7 @@ use crate::semantic_inventory::{
     SEMANTIC_INVENTORY_SCHEMA_VERSION,
 };
 use serde::Deserialize;
+use std::fs;
 
 pub const SIDECAR_PROTOCOL: &str = "video-to-3d-semantic-sidecar/1";
 /// Environment variable naming the sidecar executable.

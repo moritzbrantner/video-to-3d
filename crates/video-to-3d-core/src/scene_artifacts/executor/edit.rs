@@ -5,6 +5,7 @@
 use super::*;
 use crate::scene_edit::{apply_edits, SceneEditAction};
 use crate::scene_model::AssembledScene;
+use std::fs;
 
 impl BuiltInExecutor {
     pub(super) fn scene_edit(

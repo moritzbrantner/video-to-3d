@@ -5,6 +5,8 @@ use super::super::*;
 use super::{finished, generated, sidecar_program};
 use crate::semantic_inventory::{SemanticInventoryArtifact, SemanticModel, SemanticRuntime};
 use serde::Deserialize;
+use std::collections::BTreeMap;
+use std::fs;
 
 /// Protocol of the local object-generation (image-to-3D) sidecar.
 pub const GENERATION_PROTOCOL: &str = "video-to-3d-object-generation-sidecar/1";

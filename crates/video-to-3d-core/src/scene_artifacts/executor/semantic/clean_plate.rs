@@ -5,6 +5,8 @@ use super::super::*;
 use super::{finished, generated, sidecar_program};
 use crate::semantic_inventory::{SemanticInventoryArtifact, SemanticModel, SemanticRuntime};
 use serde::Deserialize;
+use std::collections::BTreeMap;
+use std::fs;
 
 /// Protocol of the local clean-plate (inpainting) sidecar.
 pub const CLEAN_PLATE_PROTOCOL: &str = "video-to-3d-clean-plate-sidecar/1";

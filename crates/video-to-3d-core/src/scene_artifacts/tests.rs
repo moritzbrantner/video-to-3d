@@ -1,14 +1,23 @@
 use super::*;
 use crate::scene_model::{AssembledScene, CameraAuthority, SceneCamera, SceneFrame, Transform};
-use crate::scene_model::{Handedness, SceneUnit, UpAxis};
-use crate::scene_project::SceneProjectManifest;
-use crate::scene_runner::OperationState;
-use crate::scene_runner::RunOptions;
-use crate::scene_store::ProjectStore;
+use crate::scene_model::{Handedness, ResourceKind, SceneProvenance, SceneUnit, UpAxis};
+use crate::scene_project::{
+    ArtifactKind, ContentHash, OperationKind, ProjectPath, SceneProjectManifest,
+};
+use crate::scene_runner::{
+    AttemptOutcome, CancellationToken, OperationExecutor, OperationRequest, OperationState,
+    ProducedArtifact, ResolvedInput, RunOptions,
+};
+use crate::scene_store::{ProjectStore, Reproducibility};
+use crate::surface_materials::FallbackReasons;
 use crate::{
-    classic_reference_patch_regions, DenseReferencePatchStats, ReconstructionProviderDescriptor,
+    classic_reference_patch_regions, DenseGridSite, DenseReferencePatchStats, EvidenceCamera,
+    EvidenceCameraAuthority, EvidenceOrigin, EvidenceScale, MeshTriangle, Point3,
+    ReconstructionEvidenceView, ReconstructionProviderDescriptor, SurfaceEvidenceRegion,
 };
 use serde_json::json;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 const WIDTH: u32 = 16;
