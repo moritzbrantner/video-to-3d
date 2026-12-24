@@ -56,6 +56,7 @@ const USAGE: &str = "usage:
   video-to-3d accept <project.json> [<project.json>...]
   video-to-3d detect <keyframes.json> [object labels...]
   video-to-3d provider-benchmark <runs.json>
+  video-to-3d native-provider <parity.json> <real-video-corpus.json>
   video-to-3d learned-surface <keyframes.json> <predictions.json> <output.glb> [--registration registered.json] [inventory.json]
   video-to-3d object-library <object-directory> <output.glb>
   video-to-3d complete-scene <observed.glb> <object-directory> <completed.glb>
@@ -139,6 +140,34 @@ fn provider_benchmark(path: &std::path::Path) -> Outcome {
     Ok((
         json!({ "command": "provider-benchmark", "report": report }),
         exit,
+    ))
+}
+
+/// Pick the preferred native provider from a Rust/COLMAP parity record measured on
+/// the corpus's first-release videos (#204). Rust wins only at parity on all of them.
+fn native_provider(record: &std::path::Path, corpus: &std::path::Path) -> Outcome {
+    use video_to_3d_core::native_provider::{prefer, ParityLimits};
+    let read = |path: &std::path::Path| {
+        std::fs::read_to_string(path).map_err(|e| (format!("{}: {e}", path.display()), Exit::Usage))
+    };
+    let record =
+        serde_json::from_str(&read(record)?).map_err(|e| (e.to_string(), Exit::InvalidProject))?;
+    let corpus: Value =
+        serde_json::from_str(&read(corpus)?).map_err(|e| (e.to_string(), Exit::InvalidProject))?;
+    let required: Vec<String> = corpus["subsets"]["first-release"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|id| id.as_str().map(String::from))
+        .collect();
+    let preference = prefer(&record, &required, ParityLimits::default())
+        .map_err(|e| (e, Exit::InvalidProject))?;
+    eprintln!("{:?}: {}", preference.provider, preference.reason);
+    let preference =
+        serde_json::to_value(preference).map_err(|e| (e.to_string(), Exit::Internal))?;
+    Ok((
+        json!({ "command": "native-provider", "preference": preference }),
+        Exit::Success,
     ))
 }
 
@@ -448,6 +477,10 @@ fn dispatch(args: &[String]) -> Outcome {
             _ => usage("colmap-surface needs keyframes.json, registered.json, depth grids, a GLB destination and optionally an inventory"),
         },
         "provider-benchmark" if options.is_empty() => provider_benchmark(&manifest),
+        "native-provider" => match options {
+            [corpus] => native_provider(&manifest, corpus.as_ref()),
+            _ => usage("native-provider needs parity.json and real-video-corpus.json"),
+        },
         "detect" => detect(&manifest, options),
         "review" => match options {
             [corrections] => review(&manifest, corrections.as_ref()),

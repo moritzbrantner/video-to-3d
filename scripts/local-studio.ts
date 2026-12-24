@@ -33,6 +33,32 @@ async function receiveFrames(form: FormData, scratch: string) {
   return { manifest, frames };
 }
 
+export type NativeProviderChoice = { provider: "colmap" | "rust"; reason: string };
+
+/** COLMAP is the native default until a Rust parity record on the pinned videos says otherwise (#204). */
+export async function chooseNativeProvider(
+  selected = process.env.VIDEO_TO_3D_NATIVE_PROVIDER,
+  record = resolve("benchmarks/native-provider-parity.json"),
+): Promise<NativeProviderChoice> {
+  if (selected === "colmap" || selected === "rust") {
+    return { provider: selected, reason: `Selected by VIDEO_TO_3D_NATIVE_PROVIDER=${selected}.` };
+  }
+  if (selected && selected !== "auto") {
+    throw new Error(`VIDEO_TO_3D_NATIVE_PROVIDER must be colmap, rust or auto, not ${selected}`);
+  }
+  if (!await Bun.file(record).exists()) {
+    return { provider: "colmap", reason: "No Rust parity record exists yet." };
+  }
+  const child = Bun.spawn(["cargo", "run", "--quiet", "--release", "-p", "video-to-3d-cli", "--",
+    "native-provider", record, resolve("benchmarks/real-video-corpus.json")], { stdout: "pipe", stderr: "inherit" });
+  const [code, document] = await Promise.all([child.exited, new Response(child.stdout).text()]);
+  const output = JSON.parse(document || "{}");
+  if (code !== 0 || !output.preference) {
+    return { provider: "colmap", reason: `Could not read the Rust parity record: ${output.error ?? "exit " + code}.` };
+  }
+  return { provider: output.preference.provider, reason: output.preference.reason };
+}
+
 async function registerCameras(request: Request, scratch: string, registrations: Map<string, string>) {
   const { manifest } = await receiveFrames(await request.formData(), scratch);
   const output = join(scratch, "registered-geometry.json");
@@ -289,6 +315,7 @@ export async function startLocalStudio(savedInventory?: string) {
   const cleanup = () => rmSync(temporary, { recursive: true, force: true });
   process.once("exit", cleanup);
   let pending: Promise<void> = Promise.resolve();
+  let nativeProvider: Promise<NativeProviderChoice> | undefined;
   const server = Bun.serve({
     hostname: "127.0.0.1", port: 0, maxRequestBodySize: 160 * 1024 * 1024,
     async fetch(request, server) {
@@ -322,6 +349,11 @@ export async function startLocalStudio(savedInventory?: string) {
         } catch (error) {
           return new Response(error instanceof Error ? error.message : String(error), { status: 422 });
         }
+      }
+      if (url.pathname === "/local/native-provider" && request.method === "GET") {
+        nativeProvider ??= chooseNativeProvider();
+        try { return Response.json(await nativeProvider); }
+        catch (error) { return new Response(error instanceof Error ? error.message : String(error), { status: 422 }); }
       }
       const mesh = /^\/local\/models\/([\w-]+)\/(\d+)\.glb$/.exec(url.pathname);
       if (mesh && request.method === "GET") {
