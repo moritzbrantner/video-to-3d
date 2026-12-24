@@ -8,14 +8,13 @@
 //! the runtime (in-process ONNX, browser inference) changes only how the
 //! answer is produced, never the artifact.
 //!
-//! The program is resolved from [`BuiltInExecutor::with_semantic_sidecar`],
-//! else the [`SIDECAR_ENVIRONMENT`] variable, else [`DEFAULT_SIDECAR`] on the
-//! `PATH`. A program that cannot be started records an unavailable result:
-//! segmentation is an optional capability (Atlas 4.6), so the rest of the
+//! The program is [`BuiltInExecutor::with_semantic_sidecar`], else
+//! [`DEFAULT_SIDECAR`] on the `PATH`. A program that cannot be started records
+//! an unavailable result: segmentation is an optional capability (Atlas 4.6), so the rest of the
 //! build stays usable.
 use super::super::sidecar::{run_sidecar, Exchange, SidecarRun};
 use super::super::*;
-use super::{finished, generated, sidecar_program};
+use super::generated;
 use crate::semantic_inventory::{
     default_room_vocabulary, SegmentationStatus, SemanticFrame, SemanticInventoryArtifact,
     SemanticMeasurements, SemanticModel, SemanticObservation, SemanticProvider, SemanticRuntime,
@@ -23,9 +22,11 @@ use crate::semantic_inventory::{
     SEMANTIC_INVENTORY_SCHEMA_VERSION,
 };
 use serde::Deserialize;
+use std::fs;
 
 pub const SIDECAR_PROTOCOL: &str = "video-to-3d-semantic-sidecar/1";
-/// Environment variable naming the sidecar executable.
+/// The variable in which the command line and the local studio accept the
+/// sidecar executable. This crate does not read it.
 pub const SIDECAR_ENVIRONMENT: &str = "VIDEO_TO_3D_SEMANTIC_SIDECAR";
 /// The sidecar looked up on the `PATH` when nothing else names one; the
 /// repository ships it as `tools/semantic-sidecar/video-to-3d-semantic-sidecar`.
@@ -55,15 +56,16 @@ struct UnavailableResponse {
 }
 
 impl BuiltInExecutor {
-    /// Run semantic inventory with this sidecar program instead of the
-    /// environment variable or the default.
+    /// Run semantic inventory with this sidecar program instead of the default.
     pub fn with_semantic_sidecar(mut self, program: impl Into<PathBuf>) -> Self {
         self.semantic_sidecar = Some(program.into());
         self
     }
 
     fn sidecar_program(&self) -> PathBuf {
-        sidecar_program(&self.semantic_sidecar, SIDECAR_ENVIRONMENT, DEFAULT_SIDECAR)
+        self.semantic_sidecar
+            .clone()
+            .unwrap_or_else(|| PathBuf::from(DEFAULT_SIDECAR))
     }
 
     pub(in crate::scene_artifacts) fn semantic_inventory(

@@ -1145,5 +1145,4 @@ fn validate_confidence(owner: &str, confidence: Option<f32>) -> Result<(), Scene
 }
 
 #[cfg(test)]
-#[path = "scene_model_tests.rs"]
 mod tests;

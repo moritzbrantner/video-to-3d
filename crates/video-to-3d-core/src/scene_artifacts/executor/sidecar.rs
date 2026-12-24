@@ -1,5 +1,6 @@
 //! Private local file exchange for native model and camera providers.
 use super::*;
+use std::fs;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 

@@ -38,6 +38,13 @@ fn input_root() -> PathBuf {
         .expect("run independent browser capture first")
         .into()
 }
+/// The camera provider the command line would use in this checkout.
+fn camera_sidecar() -> PathBuf {
+    std::env::var_os("VIDEO_TO_3D_CAMERA_SIDECAR").map_or_else(
+        || Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/colmap-sparse/run.sh"),
+        PathBuf::from,
+    )
+}
 fn witness_hash() -> String {
     std::env::var("VIDEO_TO_3D_REAL_ROOM_WITNESS_HASH")
         .expect("pin independently captured transfer identity")
@@ -381,7 +388,7 @@ fn reject_false_cancellation_and_unavailable_quality(
         let cancel = CancellationToken::new();
         let executor = FailStage {
             delegate: BuiltInExecutor::for_project(&project.0, project.0.join("project.json"))
-                .with_local_camera_registration(),
+                .with_camera_sidecar(camera_sidecar()),
             kind,
         };
         let report = if kind == OperationKind::SparseReconstruction {
@@ -514,7 +521,7 @@ fn approved_room_browser_pixels_reach_actual_cli_and_verified_receipt_reuse() {
             &mut interrupted_manifest,
             &CancelAfterSparse(
                 BuiltInExecutor::for_project(&interrupted.0, interrupted.0.join("project.json"))
-                    .with_local_camera_registration(),
+                    .with_camera_sidecar(camera_sidecar()),
             ),
             RunOptions::default(),
             &cancel,

@@ -433,5 +433,4 @@ pub(crate) fn validate_projections(
 }
 
 #[cfg(test)]
-#[path = "placement_validation_tests.rs"]
 mod tests;

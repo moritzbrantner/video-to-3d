@@ -400,5 +400,4 @@ fn apply(
 }
 
 #[cfg(test)]
-#[path = "semantic_review_tests.rs"]
 mod tests;

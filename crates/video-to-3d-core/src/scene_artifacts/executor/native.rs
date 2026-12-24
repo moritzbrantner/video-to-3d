@@ -1,26 +1,22 @@
 //! Native adapters for the existing classic stages. Scheduling and persistence
 //! remain owned by scene_runner and ProjectStore; video sampling stays external.
 use super::*;
+use crate::scene_artifacts::SURFACE_MESH_ARTIFACT_SCHEMA_VERSION;
 use crate::scene_model::*;
-use crate::{CameraStageArtifact, DenseStageArtifact, FrameInput, ReconstructionRequest};
+use crate::surface_materials::{FallbackReasons, SURFACE_MATERIAL_BAKE_SCHEMA_VERSION};
+use crate::{
+    CameraStageArtifact, DenseStageArtifact, EvidenceCamera, EvidenceCameraAuthority, FrameInput,
+    ReconstructionEvidenceView, ReconstructionRequest,
+};
+use serde::Deserialize;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
 
 impl BuiltInExecutor {
-    /// Prefer the repository's pinned local camera provider for staged native builds.
-    /// `VIDEO_TO_3D_CAMERA_SIDECAR` can select an installed runtime.
-    pub fn with_local_camera_registration(mut self) -> Self {
-        let bundled =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/colmap-sparse/run.sh");
-        self.camera_sidecar = Some(
-            std::env::var_os("VIDEO_TO_3D_CAMERA_SIDECAR")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| {
-                    if bundled.is_file() {
-                        bundled
-                    } else {
-                        "video-to-3d-camera-sidecar".into()
-                    }
-                }),
-        );
+    /// Register cameras with this program before the built-in solver. A program
+    /// that cannot run leaves registration to the built-in solver.
+    pub fn with_camera_sidecar(mut self, program: impl Into<PathBuf>) -> Self {
+        self.camera_sidecar = Some(program.into());
         self
     }
 
@@ -267,26 +263,13 @@ impl BuiltInExecutor {
                 "native classic stage has unsupported extra or missing inputs".into(),
             ));
         }
-        if cancel.is_canceled() {
-            return Some(AttemptOutcome::Canceled);
+        if let Err(outcome) = self.output_directory(request, "native", cancel) {
+            return Some(outcome);
         }
-        let directory = format!("artifacts/native/{}", request.operation.id);
-        match self.collision(&request.operation.id, &directory) {
-            Ok(Some(path)) => {
-                return Some(AttemptOutcome::Unsupported(format!(
-                    "native output would overwrite declared path {}",
-                    path.as_str()
-                )))
-            }
-            Err(message) => return Some(AttemptOutcome::Failed(message)),
-            Ok(None) => {}
-        }
-        let result = self.run_native_stage(request, cancel);
-        Some(match result {
-            Ok(produced) => AttemptOutcome::Succeeded(produced),
-            Err(_) if cancel.is_canceled() => AttemptOutcome::Canceled,
-            Err(message) => AttemptOutcome::Failed(message),
-        })
+        Some(finished(
+            self.run_native_stage(request, cancel).map(Some),
+            cancel,
+        ))
     }
 
     fn run_native_stage(
@@ -294,7 +277,7 @@ impl BuiltInExecutor {
         request: &OperationRequest,
         cancel: &CancellationToken,
     ) -> Result<ProducedArtifact, String> {
-        let directory = format!("artifacts/native/{}", request.operation.id);
+        let directory = native_directory(&request.operation.id);
         let output =
             ProjectPath::new(format!("{directory}/artifact.json")).map_err(|e| e.to_string())?;
         let mut observations = BTreeMap::new();

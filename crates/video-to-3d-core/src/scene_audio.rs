@@ -516,5 +516,4 @@ pub fn attach_scene_audio(
 }
 
 #[cfg(test)]
-#[path = "scene_audio_tests.rs"]
 mod tests;

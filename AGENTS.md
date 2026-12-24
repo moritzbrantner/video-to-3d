@@ -15,12 +15,16 @@
 ## Where things go
 
 - `crates/video-to-3d-core`: one file per concept, `concept.rs`, with its private parts in `concept/`. A part is named after what it owns.
-  - Tests go into `concept/tests.rs`, or `concept/<behaviour>_tests.rs` when one behaviour needs its own fixtures. Older modules keep theirs beside them as `concept_tests.rs`.
+  - Tests go into `concept/tests.rs`, or `concept/<behaviour>_tests.rs` when one behaviour needs its own fixtures.
   - `multi_view` owns the registered camera and its projection, `dense` the depth estimate, `mesh` the single-view mesh, `surface_fusion` the depth prepass, `surface_merge` joining the views, `surface_materials` baking and UVs, `reconstruction_stages` the cancelable stage sequence.
+  - `scene_project` owns the manifest and its identities, `scene_store` what is on disk, `scene_runner` the order of a build, `scene_artifacts` the document formats and, in `executor/`, one part per group of build operations.
+  - The core reads no environment variables: programs and paths arrive as values.
   - The core is also compiled for `wasm32`, so process, file and thread access needs a `cfg` guard.
-- `crates/video-to-3d-cli`: argument parsing, files and exit codes.
+- `crates/video-to-3d-cli`: argument parsing in `main.rs`, one module per command, exit codes in `outcome.rs`, environment variables in `settings.rs`.
 - `apps/web`: the studio. `apps/desktop`: the Tauri shell.
-- `scripts`: Bun entry points, the local studio server and their tests. `tools`: Python sidecars and offline measurement, with tests in `tools/tests`.
+- `scripts`: Bun entry points and their tests. `local-studio.ts` routes to `studio/`, one file per provider; `settings.ts` reads the environment variables. `tools`: Python sidecars and offline measurement, with tests in `tools/tests`.
+
+- `docs/configuration.md` lists every environment variable. A new one is read in the settings module of its process, has a default, fails with an error that names it, and gets a line there.
 
 ## Checks
 
