@@ -591,6 +591,7 @@ impl BuiltInExecutor {
                 provenance,
                 confidence: None,
                 source_frames,
+                generation: None,
             }],
             materials: Vec::new(),
             assets: vec![SceneAsset {
@@ -608,6 +609,7 @@ impl BuiltInExecutor {
                 collision: None,
                 labels: Vec::new(),
                 collision_provenance: None,
+                contact_shadow: None,
             }],
             lights: Vec::new(),
             audio: Vec::new(),

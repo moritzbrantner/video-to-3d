@@ -1,0 +1,27 @@
+{
+  "schema_version": 1,
+  "frame": {
+    "unit": "meters",
+    "handedness": "right_handed",
+    "up_axis": "positive_y"
+  },
+  "representation": "hybrid",
+  "initial_camera": "cam-0",
+  "assets": {
+    "chair": {
+      "role": "editable_object",
+      "available": [
+        "mesh"
+      ],
+      "display": "mesh"
+    },
+    "room": {
+      "role": "environment",
+      "available": [
+        "mesh",
+        "splat"
+      ],
+      "display": "splat"
+    }
+  }
+}

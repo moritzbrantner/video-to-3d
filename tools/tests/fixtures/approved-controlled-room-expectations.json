@@ -9,6 +9,19 @@
       "id": "approved-controlled-room-tum",
       "title": "TUM RGB-D freiburg3_long_office_household RGB movie",
       "tier": "field-canary",
+      "coverage": [
+        "ordinary-room",
+        "cluttered-room",
+        "loop-revisit",
+        "glossy-reflective"
+      ],
+      "difficulty": [
+        "deliberate loop around a static office desk scene",
+        "cluttered desks with several separable objects",
+        "black reflective monitors",
+        "motion blur around turns",
+        "incompletely seen object backsides"
+      ],
       "asset": {
         "mode": "manual",
         "redistribute": true,

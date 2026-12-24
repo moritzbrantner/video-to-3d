@@ -1,5 +1,6 @@
 use crate::coarse_collision::{CoarseCollider, CoarseColliderOptions};
 use crate::geometry_confidence::{GeometryConfidenceField, GeometryConfidenceSummary};
+use crate::navigation::NavigationReport;
 use crate::{
     CameraPose, DenseStats, ReconstructionEvidenceView, ReconstructionRequest, ReconstructionResult,
 };
@@ -78,6 +79,8 @@ pub struct BrowserReconstructionResult {
     pub geometry_confidence_summary: GeometryConfidenceSummary,
     /// Coarse collision geometry, separate from the visual mesh.
     pub collision: CoarseCollider,
+    /// Walkable surfaces derived from `collision` only, never from the visual mesh.
+    pub navigation: NavigationReport,
 }
 
 pub fn reconstruct_browser(
@@ -101,12 +104,14 @@ pub(crate) fn from_reconstruction(
         &geometry_confidence,
         CoarseColliderOptions::default(),
     );
+    let navigation = NavigationReport::from_coarse_collider(&collision);
     Ok(BrowserReconstructionResult {
         reconstruction,
         camera_state,
         geometry_confidence,
         geometry_confidence_summary,
         collision,
+        navigation,
     })
 }
 

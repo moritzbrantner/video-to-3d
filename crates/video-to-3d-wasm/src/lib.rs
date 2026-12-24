@@ -6,6 +6,7 @@ use std::fmt;
 use video_to_3d_core::coarse_collision::{CoarseCollider, CoarseColliderOptions};
 use video_to_3d_core::geometry_confidence::{GeometryConfidenceField, GeometryConfidenceSummary};
 use video_to_3d_core::input_readiness::{assess_readiness, SamplingMetadata};
+use video_to_3d_core::navigation::NavigationReport;
 use video_to_3d_core::surface_materials::{
     bake_surface_materials_with_seams, AppearanceInvalidation, RecordedAppearance, ReferenceImage,
     SeamProjection, SurfaceMaterialBake,
@@ -138,6 +139,7 @@ struct WasmBrowserReconstructionResult<'a> {
     geometry_confidence: &'a GeometryConfidenceField,
     geometry_confidence_summary: &'a GeometryConfidenceSummary,
     collision: &'a CoarseCollider,
+    navigation: &'a NavigationReport,
 }
 
 #[cfg(feature = "boundary-benchmark")]
@@ -513,6 +515,21 @@ pub fn validate_semantic_inventory(value: JsValue) -> Result<(), JsValue> {
         .map_err(|error| JsValue::from_str(&error))
 }
 
+/// Apply user corrections (a JSON list of `SemanticCorrection`) to provider
+/// object detections with the core review semantics (#72). Returns JSON
+/// `[corrections, inventory]`: the versioned corrections document, bound to
+/// the detections it corrects, and the reviewed inventory document.
+#[wasm_bindgen]
+pub fn review_semantic_inventory(
+    inventory: &str,
+    corrections: &str,
+) -> Result<Vec<String>, JsValue> {
+    let (corrections, inventory) =
+        video_to_3d_core::semantic_review::review_documents(inventory, corrections)
+            .map_err(|error| JsValue::from_str(&error))?;
+    Ok(vec![corrections, inventory])
+}
+
 /// Measure reconstruction readiness of sampled frames (core-owned evidence).
 #[wasm_bindgen]
 pub fn assess_input_readiness(value: JsValue) -> Result<JsValue, JsValue> {
@@ -602,6 +619,7 @@ fn serialize_browser_result(
         geometry_confidence: &result.geometry_confidence,
         geometry_confidence_summary: &result.geometry_confidence_summary,
         collision: &result.collision,
+        navigation: &result.navigation,
     };
     let serializer = browser_serializer();
     payload

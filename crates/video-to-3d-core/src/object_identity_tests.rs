@@ -119,6 +119,7 @@ impl Scene {
                 tracks: Vec::new(),
                 uncertainties: Vec::new(),
                 measurements: None,
+                review: None,
             },
             points: wall(),
         }

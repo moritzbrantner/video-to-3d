@@ -57,6 +57,28 @@ pub struct SemanticInventoryArtifact {
     pub tracks: Vec<SemanticTrack>,
     pub uncertainties: Vec<SemanticUncertainty>,
     pub measurements: Option<SemanticMeasurements>,
+    /// Present only on a reviewed inventory (#72): which provider evidence a
+    /// user corrected. Absent on provider output.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review: Option<SemanticReview>,
+}
+
+/// Provenance of user corrections applied to a provider inventory (#72).
+/// The provider inventory itself stays recorded and unchanged; this names it
+/// and every observation and track whose interpretation a user asserted.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SemanticReview {
+    /// Canonical identity of the provider inventory that was corrected.
+    pub source_inventory: ContentHash,
+    /// Canonical identity of the applied corrections document.
+    pub corrections: ContentHash,
+    /// Observations whose label, mask or track a user changed, sorted.
+    pub corrected_observations: Vec<String>,
+    /// Provider observations a user rejected as not a real object, sorted.
+    pub rejected_observations: Vec<String>,
+    /// Tracks whose membership or label a user changed, sorted.
+    pub corrected_tracks: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -149,7 +171,7 @@ pub enum MaskEncoding {
     RleRowMajor,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SemanticMask {
     pub encoding: MaskEncoding,
@@ -501,6 +523,30 @@ impl SemanticInventoryArtifact {
                 return Err(
                     "semantic inventory elapsed time must be finite and non-negative".into(),
                 );
+            }
+        }
+        if let Some(review) = &self.review {
+            let sorted = |ids: &[String]| ids.windows(2).all(|pair| pair[0] < pair[1]);
+            if !sorted(&review.corrected_observations)
+                || !sorted(&review.rejected_observations)
+                || !sorted(&review.corrected_tracks)
+            {
+                return Err("semantic review lists must be sorted and unique".into());
+            }
+            for id in &review.corrected_observations {
+                if !labels.contains_key(id.as_str()) {
+                    return Err(format!("semantic review names missing observation {id}"));
+                }
+            }
+            for id in &review.rejected_observations {
+                if labels.contains_key(id.as_str()) {
+                    return Err(format!("semantic review keeps rejected observation {id}"));
+                }
+            }
+            for id in &review.corrected_tracks {
+                if !tracks.contains(id.as_str()) {
+                    return Err(format!("semantic review names missing track {id}"));
+                }
             }
         }
         Ok(())

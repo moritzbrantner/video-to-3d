@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { link, mkdir, mkdtemp, rename, rm, writeFile } from "node:fs/promises";
 import { rmSync } from "node:fs";
 import type { ModelCandidate, ObjectModels } from "../apps/web/src/localObjects";
-import { denseDiagnosticSummary, verifiedTriangleCount } from "./dense-report";
+import { denseDiagnosticSummary, modelConfidenceSummary, verifiedTriangleCount } from "./dense-report";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve, sep } from "node:path";
 
@@ -137,7 +137,8 @@ async function learnedSurface(request: Request, scratch: string) {
     report.reference_views + " views contributed " + report.textured_triangles + " textured triangles and " +
     report.object_surfaces + " editable groups. The largest connected piece contains " +
     Math.round(100 * report.diagnostics.topology.largest_island_triangles / report.triangles) +
-    "% of the faces. Most frequent rejection: " + (report.diagnostics.dominant_rejection ?? "none").replaceAll("_", " ") + ".";
+    "% of the faces. Most frequent rejection: " + (report.diagnostics.dominant_rejection ?? "none").replaceAll("_", " ") + "." +
+    modelConfidenceSummary(report.diagnostics);
   return surfaceResponse(request, output, new Headers({
     "Content-Type": "model/gltf-binary",
     "X-Video-To-3D-Learned-Report": summary,

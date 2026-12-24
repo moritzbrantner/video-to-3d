@@ -105,6 +105,10 @@ pub enum OperationKind {
     /// Scene transforms and support contact of generated object candidates
     /// (#69), from observed evidence; read-only.
     ObjectPlacement,
+    /// Optional user corrections of semantic evidence in sampled source
+    /// frames (#72): a reviewed semantic inventory derived from the provider
+    /// inventory, which stays recorded unchanged.
+    SemanticReview,
 }
 
 /// Whether an operation runs the built-in Rust pipeline or a declared provider.
@@ -117,7 +121,7 @@ pub enum OperationExecution {
 }
 
 impl OperationKind {
-    pub const ALL: [OperationKind; 17] = [
+    pub const ALL: [OperationKind; 18] = [
         Self::IngestVideo,
         Self::SparseReconstruction,
         Self::DenseReconstruction,
@@ -135,6 +139,7 @@ impl OperationKind {
         Self::CleanPlate,
         Self::ObjectGeneration,
         Self::ObjectPlacement,
+        Self::SemanticReview,
     ];
 
     /// Lowest quality mode in which this operation may be declared.
@@ -155,7 +160,8 @@ impl OperationKind {
             | Self::ObjectReferences
             | Self::CleanPlate
             | Self::ObjectGeneration
-            | Self::ObjectPlacement => QualityMode::Standard,
+            | Self::ObjectPlacement
+            | Self::SemanticReview => QualityMode::Standard,
             Self::SplatOptimization => QualityMode::Production,
         }
     }
@@ -193,6 +199,7 @@ impl OperationKind {
             Self::CleanPlate => ArtifactKind::CleanPlates,
             Self::ObjectGeneration => ArtifactKind::GeneratedObjects,
             Self::ObjectPlacement => ArtifactKind::ObjectPlacements,
+            Self::SemanticReview => ArtifactKind::SemanticInventory,
         }
     }
 
@@ -215,24 +222,43 @@ impl OperationKind {
             ],
             TextureBake => &[IngestVideo, SurfaceMesh],
             SemanticInventory => &[IngestVideo, SparseReconstruction],
-            ObjectIdentity => &[SemanticInventory, SparseReconstruction, SurfaceMesh],
+            SemanticReview => &[SemanticInventory],
+            ObjectIdentity => &[
+                SemanticInventory,
+                SemanticReview,
+                SparseReconstruction,
+                SurfaceMesh,
+            ],
             ObjectMasks => &[
                 SemanticInventory,
+                SemanticReview,
                 ObjectIdentity,
                 SparseReconstruction,
                 SurfaceMesh,
             ],
             ObjectReferences => &[
                 SemanticInventory,
+                SemanticReview,
                 ObjectIdentity,
                 ObjectMasks,
                 SparseReconstruction,
                 SurfaceMesh,
             ],
-            CleanPlate => &[IngestVideo, SemanticInventory, ObjectReferences],
-            ObjectGeneration => &[IngestVideo, SemanticInventory, ObjectReferences],
+            CleanPlate => &[
+                IngestVideo,
+                SemanticInventory,
+                SemanticReview,
+                ObjectReferences,
+            ],
+            ObjectGeneration => &[
+                IngestVideo,
+                SemanticInventory,
+                SemanticReview,
+                ObjectReferences,
+            ],
             ObjectPlacement => &[
                 SemanticInventory,
+                SemanticReview,
                 ObjectIdentity,
                 ObjectReferences,
                 ObjectGeneration,
@@ -296,6 +322,7 @@ impl OperationKind {
             Self::CleanPlate => "clean_plate",
             Self::ObjectGeneration => "object_generation",
             Self::ObjectPlacement => "object_placement",
+            Self::SemanticReview => "semantic_review",
         }
     }
 }
@@ -565,6 +592,11 @@ pub struct OperationDeclaration {
     /// of that operation's identity only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vocabulary: Option<Vec<String>>,
+    /// User corrections of a `semantic_review` operation (#72); `None`
+    /// passes the provider inventory through. Part of that operation's
+    /// identity only, so editing them reruns only its consumers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub corrections: Option<crate::semantic_review::SemanticCorrections>,
 }
 
 fn default_attempts() -> u32 {
@@ -631,7 +663,7 @@ pub struct AttemptUsage {
 /// their identities and media contribute their content hashes, so a change to
 /// any input, provider, or revision changes exactly the affected descendants.
 #[derive(Serialize)]
-struct OperationIdentityInput {
+struct OperationIdentityInput<'a> {
     schema_version: u32,
     kind: OperationKind,
     /// Built-in implementation revision and core crate version; `None` for
@@ -645,6 +677,9 @@ struct OperationIdentityInput {
     /// are unchanged.
     #[serde(skip_serializing_if = "Option::is_none")]
     vocabulary: Option<Vec<String>>,
+    /// Semantic review corrections; omitted otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    corrections: Option<&'a crate::semantic_review::SemanticCorrections>,
 }
 
 impl SceneProjectManifest {
@@ -1199,6 +1234,27 @@ impl SceneProjectManifest {
                 ));
             }
         }
+        if kind == OperationKind::SemanticReview && operation.inputs.len() != 1 {
+            return invalid(format!(
+                "operation `{}` (semantic_review) must consume exactly one semantic_inventory operation",
+                operation.id
+            ));
+        }
+        match (&operation.corrections, kind) {
+            (Some(corrections), OperationKind::SemanticReview) => {
+                if let Err(error) = corrections.validate() {
+                    return invalid(format!("operation `{}`: {error}", operation.id));
+                }
+            }
+            (Some(_), _) => {
+                return invalid(format!(
+                    "operation `{}` ({}) cannot declare corrections; only semantic_review can",
+                    operation.id,
+                    kind.name()
+                ))
+            }
+            (None, _) => {}
+        }
         match (&operation.vocabulary, kind) {
             (Some(terms), OperationKind::SemanticInventory) => {
                 if let Err(error) = crate::semantic_inventory::validate_terms(terms) {
@@ -1430,12 +1486,100 @@ impl SceneProjectManifest {
                 max_attempts: operation.max_attempts,
                 inputs,
                 vocabulary: operation.vocabulary.clone(),
+                corrections: operation.corrections.as_ref(),
             };
             let bytes = serde_json::to_vec(&identity_input)
                 .map_err(|error| SceneProjectError::Malformed(error.to_string()))?;
             identities.insert(operation.id.clone(), ContentHash::of_bytes(&bytes));
         }
         Ok(identities)
+    }
+
+    /// Records user corrections of the project's semantic evidence (#72) and
+    /// returns the id of the `semantic_review` operation holding them.
+    ///
+    /// A declared review operation receives the corrections. Otherwise one is
+    /// added over the single `semantic_inventory` operation and its consumers
+    /// are rewired to the reviewed inventory. The provider operation and its
+    /// artifact are untouched, so a resumed build reuses detection and every
+    /// unrelated stage, and recomputes only consumers of the review.
+    pub fn review_semantic_inventory(
+        &mut self,
+        corrections: crate::semantic_review::SemanticCorrections,
+    ) -> Result<String, SceneProjectError> {
+        let snapshot = self.clone();
+        let reviews: Vec<usize> = (0..self.operations.len())
+            .filter(|&i| self.operations[i].kind == OperationKind::SemanticReview)
+            .collect();
+        let index = match reviews.as_slice() {
+            [index] => *index,
+            [] => {
+                let inventories: Vec<String> = self
+                    .operations
+                    .iter()
+                    .filter(|operation| operation.kind == OperationKind::SemanticInventory)
+                    .map(|operation| operation.id.clone())
+                    .collect();
+                let [source] = inventories.as_slice() else {
+                    return invalid(format!(
+                        "corrections need exactly one semantic_inventory operation, found {}",
+                        inventories.len()
+                    ));
+                };
+                let taken: BTreeSet<&str> = self
+                    .operations
+                    .iter()
+                    .map(|operation| operation.id.as_str())
+                    .chain(self.inputs.iter().map(|input| input.id.as_str()))
+                    .chain(
+                        self.provider_policy
+                            .providers
+                            .iter()
+                            .map(|provider| provider.id.as_str()),
+                    )
+                    .chain(self.artifacts.iter().map(|artifact| artifact.id.as_str()))
+                    .chain(self.exports.iter().map(|export| export.id.as_str()))
+                    .collect();
+                let id = (0..)
+                    .map(|n| match n {
+                        0 => format!("{source}-review"),
+                        n => format!("{source}-review-{n}"),
+                    })
+                    .find(|id| !taken.contains(id.as_str()))
+                    .expect("an unused id exists");
+                let from = OperationInput::Operation(source.clone());
+                for operation in &mut self.operations {
+                    if operation
+                        .kind
+                        .allowed_upstream()
+                        .contains(&OperationKind::SemanticReview)
+                    {
+                        for input in &mut operation.inputs {
+                            if *input == from {
+                                *input = OperationInput::Operation(id.clone());
+                            }
+                        }
+                    }
+                }
+                self.operations.push(OperationDeclaration {
+                    id,
+                    kind: OperationKind::SemanticReview,
+                    inputs: vec![from],
+                    provider: None,
+                    max_attempts: default_attempts(),
+                    vocabulary: None,
+                    corrections: None,
+                });
+                self.operations.len() - 1
+            }
+            _ => return invalid("corrections need at most one semantic_review operation"),
+        };
+        self.operations[index].corrections = Some(corrections);
+        if let Err(error) = self.validate() {
+            *self = snapshot;
+            return Err(error);
+        }
+        Ok(self.operations[index].id.clone())
     }
 
     /// Recorded artifacts whose producing operation identity changed since they

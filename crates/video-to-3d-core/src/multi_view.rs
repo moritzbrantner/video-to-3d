@@ -61,6 +61,10 @@ pub struct MultiViewStats {
     /// for a single-segment clip, whose solve is the top-level result.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub segment_solves: Vec<super::SegmentSolveStats>,
+    /// Independently moving content kept out of the static solve (#88); empty (and
+    /// omitted) for a static-only clip.
+    #[serde(default, skip_serializing_if = "super::DynamicContentStats::is_empty")]
+    pub dynamic_content: super::DynamicContentStats,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -276,6 +280,7 @@ pub(super) fn analyze(
             new_landmarks: NewLandmarkStats::default(),
             bundle_adjustment: BundleAdjustmentStats::default(),
             segment_solves: Vec::new(),
+            dynamic_content: Default::default(),
         },
         registration_candidates,
         tracks,
@@ -285,6 +290,15 @@ pub(super) fn analyze(
     }
 }
 
+/// Triangulations kept while cameras are only added: a track's result changes only when
+/// one more of its observations gets a registered camera. Indexed by track, each with the
+/// number of registered observations it was computed from.
+#[derive(Default)]
+pub(super) struct TriangulationCache {
+    tracks: Vec<Option<(usize, Option<TriangulatedTrack>)>>,
+}
+
+#[cfg(test)]
 pub(super) fn triangulate_new_landmarks(
     analysis: &MultiViewAnalysis,
     cameras: &[RegisteredCamera],
@@ -292,6 +306,28 @@ pub(super) fn triangulate_new_landmarks(
     width: u32,
     height: u32,
     focal_pixels: f64,
+) -> NewLandmarkAnalysis {
+    triangulate_new_landmarks_cached(
+        analysis,
+        cameras,
+        features,
+        width,
+        height,
+        focal_pixels,
+        &mut TriangulationCache::default(),
+    )
+}
+
+/// `cache` must only be reused with the same analysis, features and image geometry, and
+/// with cameras that keep every earlier camera unchanged.
+pub(super) fn triangulate_new_landmarks_cached(
+    analysis: &MultiViewAnalysis,
+    cameras: &[RegisteredCamera],
+    features: &[Vec<Feature>],
+    width: u32,
+    height: u32,
+    focal_pixels: f64,
+    cache: &mut TriangulationCache,
 ) -> NewLandmarkAnalysis {
     let Some(seed_frames) = analysis.seed_frames else {
         return NewLandmarkAnalysis {
@@ -310,6 +346,7 @@ pub(super) fn triangulate_new_landmarks(
         .iter()
         .map(|camera| (camera.frame_index, camera))
         .collect();
+    cache.tracks.resize_with(analysis.tracks.len(), || None);
     let mut candidate_tracks = 0usize;
     let mut landmarks = Vec::new();
     let mut reprojection_errors = Vec::new();
@@ -347,9 +384,16 @@ pub(super) fn triangulate_new_landmarks(
         }
         candidate_tracks += 1;
 
-        let Some(triangulated) =
-            triangulate_track(&observations, &seed_frames, width, height, focal_pixels)
-        else {
+        let cached = &mut cache.tracks[track_index];
+        if cached
+            .as_ref()
+            .is_none_or(|(registered, _)| *registered != observations.len())
+        {
+            let triangulated =
+                triangulate_track(&observations, &seed_frames, width, height, focal_pixels);
+            *cached = Some((observations.len(), triangulated));
+        }
+        let Some((_, Some(triangulated))) = cached else {
             continue;
         };
 

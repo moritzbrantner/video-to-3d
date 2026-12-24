@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { denseDiagnosticSummary, verifiedTriangleCount } from "./dense-report";
+import { denseDiagnosticSummary, modelConfidenceSummary, verifiedTriangleCount } from "./dense-report";
 
 // The production TUM export (108 keyframes, 32 PatchMatch reference views) as reported by Rust.
 const tum = {
@@ -112,4 +112,13 @@ test("the review orbit keeps an off-axis object centered in the original camera 
   expect(view.target).toBe("1m 2m -1m");
   expect(view.orbit.endsWith(`${Math.sqrt(20)}m`)).toBe(true);
   expect(view.fov).toBe(`${2 * Math.atan(0.5)}rad`);
+});
+
+test("reports learned samples the provider itself doubted", () => {
+  const diagnostics = { model_confidence: true, verification: { accepted: 400, accepted_low_model_confidence: 50 } };
+  expect(modelConfidenceSummary(diagnostics)).toBe(
+    " The model scored 13% of accepted depth checks below one half confidence.");
+  expect(modelConfidenceSummary({ ...diagnostics, model_confidence: false })).toBe("");
+  expect(modelConfidenceSummary({ model_confidence: true, verification: { accepted: 0 } })).toBe("");
+  expect(modelConfidenceSummary(null)).toBe("");
 });

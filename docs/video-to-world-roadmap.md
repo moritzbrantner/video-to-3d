@@ -157,7 +157,7 @@ video-to-3d export project.json --target web
 
 Tauri/browser UI may invoke the same project semantics.
 
-Status: `crates/video-to-3d-cli` provides the `video-to-3d` binary with `build`, `status` (read-only, cached verification), `inspect` (operations, identities, providers, receipts, verification results, assembled-scene provenance), and `export --target web`. Output is one JSON document on stdout with diagnostics on stderr. Exit codes: 0 success, 1 internal, 2 invalid project, 3 unsupported capability, 4 operation/provider failure, 5 incomplete, 64 usage. Native `build` consumes previously imported browser-sampled, hash-verified keyframes and executes independent classic sparse, dense and mesh stages, then assembles an observed environment GLB resource in canonical `AssembledScene`. It also supports texture baking. Missing sampled-frame handoff, unintegrated local providers and the web exporter report `unsupported` explicitly. This geometric smoke does not claim object decomposition, Blender scene export or the three-real-video product gate.
+Status: `crates/video-to-3d-cli` provides the `video-to-3d` binary with `build`, `status` (read-only, cached verification), `inspect` (operations, identities, providers, receipts, verification results, assembled-scene provenance), and `export --target web`. Output is one JSON document on stdout with diagnostics on stderr. Exit codes: 0 success, 1 internal, 2 invalid project, 3 unsupported capability, 4 operation/provider failure, 5 incomplete, 6 acceptance failure (`accept`, see 14.3), 64 usage. Native `build` consumes previously imported browser-sampled, hash-verified keyframes and executes independent classic sparse, dense and mesh stages, then assembles an observed environment GLB resource in canonical `AssembledScene`. It also supports texture baking. Missing sampled-frame handoff and unintegrated local providers report `unsupported` explicitly. `export --target web` writes a self-contained, content-addressed bundle (`bundle.json`, `scene.json`, `viewer.json`, `payloads/sha256-*`) that `web_bundle::verify_web_bundle` and the browser `loadSceneBundle` load without the project, a provider or the network. This geometric smoke does not claim object decomposition, Blender scene export or the three-real-video product gate.
 
 ---
 
@@ -543,6 +543,8 @@ Surface:
 - blocked walkable areas;
 - impossible object intersections.
 
+Status (10.3/10.4): `navigation::NavigationReport` builds a column grid from collision bodies only. A cell is walkable when collider tops cover the whole cell, nothing obstructs the agent height above it, and step-compatible walkable cells surround it within the agent radius. Holes, partial coverage and the grid border stay non-walkable. Each body records its collider source (`local_derived`, `generated_world`, `authored`) and provenance, so walkable cells are `observed` or `inferred` and regions list both. Diagnostics name the asset and scene-frame region for floating editable objects, visual/collider mismatch, editable objects that separate walkable regions, and object/object interpenetration. Object/environment interpenetration is not reported because a local environment collider can contain the observed object. Room and courtyard fixture previews are checked in as SVG under `crates/video-to-3d-core/tests/fixtures/navigation/`; regenerate them with `UPDATE_NAVIGATION_PREVIEWS=1`. The browser shows a "Walkable surfaces" row for the reconstruction's coarse collider, in the `+Y`-down camera frame with the agent size relative to the collider cell.
+
 ## 10.5 Runtime-neutral physics metadata
 
 Keep collision semantics suitable for downstream engines without coupling the project to one engine.
@@ -680,6 +682,8 @@ Track:
 - export validity;
 - runtime/memory;
 - provider calls and monetary cost.
+
+Status: `video-to-3d accept <project.json>...` builds each project from its recorded state, re-hashes the artifact graph, computes the metrics above from current artifacts (`scene_quality`), runs and validates every declared export, and prints one JSON report on stdout (per-project metrics with stage, unit and numerator/denominator, omitted metrics with reasons, failures with stage and evidence) plus a human summary on stderr. The aggregate passes only when every project passes (exit 6 on a gate failure). Gated: registered-camera ratio ≥ 0.5, median reprojection error ≤ 2 px, at least one surface triangle, no out-of-range triangle index, valid assembled scene and exports; everything else is informational. Ground-truth metrics (camera pose, object silhouette and transform error) are omitted until projects can declare truth; wall-clock time and peak memory are informational only. Running it on the pinned three real clips (#74, #77) is separate evidence.
 
 ## 14.4 Visual regression captures
 

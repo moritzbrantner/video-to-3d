@@ -698,3 +698,119 @@ fn actual_opaque_revision_one_receipt_is_rebuilt_before_downstream_dispatch() {
 
 #[path = "acceptance/overlap_lineage_store.rs"]
 mod overlap_lineage_acceptance;
+
+fn metric<'a>(report: &'a Value, id: &str) -> &'a Value {
+    report["metrics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|metric| metric["id"] == id)
+        .unwrap_or_else(|| panic!("metric {id} in {report:#}"))
+}
+
+#[test]
+fn accept_builds_validates_exports_and_reports_stage_metrics() {
+    let project = Project::new("accept", true);
+    let mut document: Value =
+        serde_json::from_slice(&fs::read(project.manifest()).unwrap()).unwrap();
+    document["exports"] = json!([{"id":"blender","format":"glb","path":"exports/scene.glb","includes":["assembled_scene"]}]);
+    fs::write(project.manifest(), document.to_string()).unwrap();
+    let result = cli(&project, "accept");
+    assert_eq!(result.code, 0, "{}\n{:#}", result.stderr, result.json);
+    assert_eq!(result.json["passed"], true);
+    let report = &result.json["projects"][0];
+    assert_eq!(report["failures"], json!([]));
+    assert_eq!(report["complete"], true);
+
+    let frames = metric(report, "sampled_frames");
+    assert_eq!(frames["stage"], "ingest");
+    let ratio = metric(report, "registered_camera_ratio");
+    assert_eq!(ratio["stage"], "sparse");
+    assert_eq!(ratio["unit"], "ratio");
+    assert_eq!(
+        ratio["denominator"],
+        frames["value"].as_f64().unwrap() as u64
+    );
+    assert_eq!(ratio["passed"], true);
+    assert_eq!(
+        metric(report, "median_reprojection_error")["unit"],
+        "pixels"
+    );
+    assert_eq!(metric(report, "dense_points")["stage"], "dense");
+    let triangles = metric(report, "surface_triangles");
+    assert_eq!(triangles["stage"], "mesh");
+    assert!(triangles["value"].as_f64().unwrap() > 0.0);
+    assert_eq!(metric(report, "invalid_triangle_index_ratio")["value"], 0.0);
+    // The geometric smoke has no generative completion.
+    assert_eq!(metric(report, "generated_surface_area")["value"], 0.0);
+    assert_eq!(metric(report, "generative_asset_ratio")["value"], 0.0);
+    assert_eq!(metric(report, "scene_assets")["stage"], "assemble");
+
+    let omitted: Vec<&str> = report["omitted"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["id"].as_str().unwrap())
+        .collect();
+    for id in [
+        "camera_pose_error",
+        "object_silhouette_error",
+        "object_transform_error",
+        "cost",
+    ] {
+        assert!(omitted.contains(&id), "{id} omitted: {omitted:?}");
+    }
+    assert_eq!(report["exports"][0]["target"], "glb");
+    assert_eq!(report["exports"][0]["valid"], true);
+    assert!(project.root.join("exports/scene.glb").is_file());
+    assert_eq!(report["resources"]["provider_calls"], 0);
+    assert!(
+        result
+            .stderr
+            .contains("accept native-geometric-smoke: PASS"),
+        "{}",
+        result.stderr
+    );
+    assert!(
+        result.stderr.contains("aggregate PASS"),
+        "{}",
+        result.stderr
+    );
+}
+
+#[test]
+fn accept_fails_the_aggregate_and_names_the_responsible_stage() {
+    let ready = Project::new("accept-ready", true);
+    // Without imported browser keyframes nothing downstream can build.
+    let missing = Project::new("accept-missing", false);
+    let output = Command::new(env!("CARGO_BIN_EXE_video-to-3d"))
+        .arg("accept")
+        .arg(ready.manifest())
+        .arg(missing.manifest())
+        .env(
+            "VIDEO_TO_3D_CAMERA_SIDECAR",
+            ready.root.join("absent-camera-sidecar"),
+        )
+        .current_dir(std::env::temp_dir())
+        .output()
+        .unwrap();
+    let json: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_ne!(output.status.code(), Some(0), "{stderr}");
+    assert_eq!(json["passed"], false);
+    assert_eq!(
+        json["projects"][0]["passed"], true,
+        "{:#}",
+        json["projects"][0]
+    );
+    let failed = &json["projects"][1];
+    assert_eq!(failed["passed"], false);
+    let stages: Vec<&str> = failed["failures"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|failure| failure["stage"].as_str().unwrap())
+        .collect();
+    assert!(stages.contains(&"ingest"), "{failed:#}");
+    assert!(stderr.contains("aggregate FAIL"), "{stderr}");
+}

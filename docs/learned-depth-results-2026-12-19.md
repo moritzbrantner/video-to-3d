@@ -35,6 +35,27 @@ An 18-view office comparison measured PyTorch peak allocated memory of 4,384,278
 
 The office used the [same 87 decoded images and registration as the stereo comparison](observed-surface-results-2026-12-19.md), 360 × 270. The office inventory used focused object prompts. The handheld experiments selected 36 of the 120 Studio samples at 640 × 480 and detected objects on those 36, with focused labels. H1 used pillow, lamp, chair, television, bed and desk. H3 used trash can, fire extinguisher, stroller, suitcase and sign. Separate runs of the full converter can produce different inventories. A group can be a tiny fragment or a duplicate identity. In particular, less than 1% of the airport mesh belongs to any object group. No independent metric depth was available for H1 or H3.
 
+## View-count sweep and model confidence, 21 December 2026
+
+Same card, NVIDIA driver 595.112.07, CUDA 13.2, PyTorch 2.15.0+cu132. Before each load, PyTorch reported 6.24 to 6.29 GB free of 8.22 GB, and the allocator budget was 5.71 to 5.75 GB. The desktop used about 1,710 MiB before every run, and the device peaks include it. Input: 36 uniformly spaced frames of the tracked `trevi.webm` canary, decoded at 360 × 640 and resized to 280 × 504 for the model. Each row is one isolated inference with cached weights, followed by `learned-surface` with no registration or inventory. The view limit selects evenly spaced frames from the 36. The provider needs at least three views, so two views were not run. Every row succeeded. None ran out of memory.
+
+| Profile | Views | Load (s) | Inference (s) | Peak device (MiB) | PyTorch peak allocated (bytes) | Accepted checks | Model below 0.5 | Textured faces | Pieces |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| MapAnything int8 | 3 | 31.64 | 1.41 | 3,609 | 1,947,113,984 | 1,401 | 100% | 1,377 | 70 |
+| MapAnything int8 | 4 | 23.18 | 1.12 | 3,845 | 2,004,268,032 | 5,757 | 100% | 5,254 | 187 |
+| MapAnything int8 | 8 | 21.51 | 1.93 | 3,992 | 2,232,884,224 | 48,882 | 77% | 24,570 | 619 |
+| MapAnything int8 | 16 | 21.52 | 3.63 | 4,600 | 2,690,116,608 | 162,803 | 79% | 47,763 | 1,595 |
+| MapAnything int8 | 36 | 21.57 | 8.30 | 5,882 | 3,873,587,200 | 487,790 | 78% | 70,460 | 4,286 |
+| DA3 Base | 3 | 1.49 | 0.76 | 2,977 | 1,019,831,808 | 3,852 | 40% | 4,038 | 124 |
+| DA3 Base | 4 | 1.05 | 0.75 | 3,188 | 1,179,075,584 | 11,972 | 34% | 10,893 | 337 |
+| DA3 Base | 8 | 1.05 | 0.82 | 3,928 | 1,816,051,712 | 84,621 | 33% | 45,074 | 898 |
+| DA3 Base | 16 | 1.06 | 1.00 | 4,277 | 2,133,936,128 | 274,503 | 33% | 80,735 | 2,658 |
+| DA3 Base | 36 | 1.05 | 1.58 | 5,097 | 2,918,233,088 | 722,581 | 31% | 127,151 | 7,194 |
+
+On this clip, 36 views remains the largest tested setting, with at least 2.3 GiB of device headroom. Accepted checks count each reference sample once per source view that verified it. The surfaces are disconnected and are not checked against independent geometry. Trevi has no depth truth, so these rows show fit and the share of Rust-accepted geometry, not accuracy.
+
+Both providers emit a per-pixel `1 + exp(x)` confidence. The adapter maps it to `1 - 1/c` in [0, 1) and sends one value with each depth sample. DVLT reports none. Rust rejects values outside [0, 1], a length mismatch, or a batch where only some views carry confidence. Confidence never admits a sample or changes acceptance. For an accepted sample, Rust multiplies the existing agreement score by the lower confidence of the two depth predictions. Learned points therefore remain at or below 0.5, and doubted samples drop further, including below the coarse-collision floor of 0.15. `diagnostics.model_confidence` and `verification.accepted_low_model_confidence` report this, and Studio's status line states the share. The 0.5 reporting cut-off is not a calibrated probability. MapAnything scores most accepted samples below it, so the share compares runs of one model and cannot rank the two models.
+
 ## Held-out office geometry
 
 A camera-based similarity alignment maps each export to the TUM trajectory solely for evaluation. The independent Kinect depths never enter inference, alignment to sparse landmarks or meshing. Raycasting used 330,693 valid depth samples from 83 frames between the original sampled frames. Misses count against the 10 cm score. Hit errors only include rays that intersect the mesh.
@@ -71,4 +92,4 @@ uv run --script tools/colmap-dense/score_surface.py --learned "$run/estimate.glb
 
 Omit the registration pair for model-only inference and the final inventory argument for an unpartitioned mesh. The score command applies only to the matching TUM fixture. The Blender utility also accepts native stereo grids exported with calibration. It preserves the sampled frame indices on the timeline, offset by one for Blender, and interpolates between poses. The timeline is for camera inspection and does not reproduce video playback timing.
 
-To evaluate a new provider, adapt its local predictions to the camera-to-world poses, intrinsics, positive Z-depth and validity masks in `tools/learned-depth/infer.py`. Use the shared `write_grids` adapter and `learned-surface` command, keeping the model and revision explicit. Test invalid frames and reprojection in Rust and repeat the same held-out measurements. Run the Python grid tests with the inference environment to include the torch and NumPy checks. The resolved convention sourceRevision was `d3f519264c4de4f086d19a1c704de47fba37c5a4-dirty`.
+To evaluate a new provider, adapt its local predictions to the camera-to-world poses, intrinsics, positive Z-depth, validity masks and optional confidence in `tools/learned-depth/infer.py`. Use the shared `write_grids` adapter and `learned-surface` command, keeping the model and revision explicit. Test invalid frames and reprojection in Rust and repeat the same held-out measurements. Run the Python grid tests with the inference environment to include the torch and NumPy checks. The resolved convention sourceRevision was `d3f519264c4de4f086d19a1c704de47fba37c5a4-dirty`.

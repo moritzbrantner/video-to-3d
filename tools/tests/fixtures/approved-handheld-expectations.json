@@ -9,6 +9,15 @@
       "id": "approved-handheld-h1",
       "title": "Porto Santo Maria hotel room tour in Funchal, Madeira",
       "tier": "field-canary",
+      "coverage": [
+        "ordinary-room"
+      ],
+      "difficulty": [
+        "low 640x480 resolution",
+        "fast handheld pans",
+        "camera operator visible in a mirror",
+        "indoor/outdoor exposure change outside the authorized indoor interval"
+      ],
       "asset": {
         "mode": "manual",
         "redistribute": true,
@@ -182,6 +191,16 @@
       "id": "approved-handheld-h3",
       "title": "Waiting room of Noi Bai International Airport",
       "tier": "field-canary",
+      "coverage": [
+        "moving-object-or-person",
+        "glossy-reflective"
+      ],
+      "difficulty": [
+        "many moving people",
+        "glossy reflective floor",
+        "backlit window section",
+        "low 640x480 resolution"
+      ],
       "asset": {
         "mode": "manual",
         "redistribute": true,

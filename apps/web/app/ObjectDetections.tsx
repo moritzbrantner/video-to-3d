@@ -1,5 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { loadReconstructionWasm, type SampledFrame } from "../src/reconstruction";
+import { reviewDetections, type DetectionCorrection } from "../src/detectionCorrections";
+import { DetectionCorrections, MaskPainter, type MaskEdit } from "./DetectionCorrections";
 
 export type PreviewFrame = Pick<SampledFrame, "height" | "thumbnail" | "time" | "width"> & {
   contentHash: string | null;
@@ -17,7 +19,7 @@ export async function previewFrames(frames: SampledFrame[]): Promise<PreviewFram
 }
 
 // Only fields needed for display. Rust validates the full versioned native artifact.
-type Mask = { width: number; height: number; counts: number[] };
+type Mask = { encoding?: "rle_row_major"; width: number; height: number; counts: number[] };
 type Observation = {
   id: string;
   frame_index: number;
@@ -30,13 +32,26 @@ type Observation = {
 type Inventory = {
   status: "available" | "unavailable";
   unavailable_reason?: string;
+  vocabulary: { terms: string[] };
   frames: { frame_index: number; width: number; height: number; content_hash: string }[];
   observations: Observation[];
   tracks: { id: string; label: string; observations: string[] }[];
   uncertainties: { frame_index: number; observation: string | null; reason: string }[];
+  review?: { corrected_observations: string[]; rejected_observations: string[]; corrected_tracks: string[] };
 };
 
-export type ImportedInventory = { inventory: Inventory; json: string };
+/**
+ * Detections shown in the app. After user corrections (#72), `json` is the
+ * reviewed inventory, `provider` the unchanged provider detections and
+ * `corrections` what the user changed, in order.
+ */
+export type ImportedInventory = {
+  inventory: Inventory;
+  json: string;
+  provider?: string;
+  corrections?: DetectionCorrection[];
+  correctionsDocument?: string;
+};
 
 export async function readInventory(json: string, frames: PreviewFrame[]): Promise<ImportedInventory> {
   const value: unknown = JSON.parse(json);
@@ -97,7 +112,47 @@ export function ObjectDetections({
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [labelFilter, setLabelFilter] = useState("");
   const [showOtherBoxes, setShowOtherBoxes] = useState(false);
-  const inventory = imported?.inventory;
+  // Corrections the user made but has not applied yet, previewed in place.
+  const [pending, setPending] = useState<DetectionCorrection[]>([]);
+  const [preview, setPreview] = useState<ImportedInventory | null>(null);
+  const [maskEdit, setMaskEdit] = useState<MaskEdit | null>(null);
+  const [correcting, setCorrecting] = useState(false);
+  const shown = preview ?? imported;
+  const inventory = shown?.inventory;
+  // Corrections apply to provider detections; a saved reviewed file without
+  // them cannot be corrected again.
+  const provider = imported && (imported.provider ?? (imported.inventory.review ? null : imported.json));
+
+  async function review(next: DetectionCorrection[]) {
+    if (!imported || !provider) { return; }
+    setCorrecting(true);
+    setError("");
+    try {
+      if (next.length === 0) {
+        setPending([]);
+        setPreview(null);
+        return;
+      }
+      const all = [...(imported.corrections ?? []), ...next];
+      const { document, inventory: json } = await reviewDetections(provider, all);
+      const reviewed = await readInventory(json, frames);
+      setPending(next);
+      setPreview({ ...reviewed, provider, corrections: all, correctionsDocument: document });
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : String(caught));
+    } finally {
+      setCorrecting(false);
+    }
+  }
+
+  function saveCorrections() {
+    const document = shown?.correctionsDocument;
+    if (!document) { return; }
+    const url = URL.createObjectURL(new Blob([document], { type: "application/json" }));
+    const link = Object.assign(window.document.createElement("a"), { href: url, download: "detections.corrections.json" });
+    link.click();
+    URL.revokeObjectURL(url);
+  }
   const index = frameIndex ?? inventory?.observations[0]?.frame_index ?? 0;
   const frame = frames[index];
   const labels = Array.from(new Set(inventory?.observations.map((o) => o.label))).sort();
@@ -111,6 +166,7 @@ export function ObjectDetections({
   const track = selected && inventory?.tracks.find((t) => t.observations.includes(selected.id));
   const canMatch = Boolean(frames[0]?.contentHash);
   const recorded = inventory?.frames.some((f) => f.frame_index === index);
+  const editing = maskEdit && maskEdit.observation === selected?.id ? maskEdit : null;
 
   async function importFile(file: File) {
     setLoading(true);
@@ -118,6 +174,9 @@ export function ObjectDetections({
     try {
       const result = await readInventory(await file.text(), frames);
       onImport(result);
+      setPending([]);
+      setPreview(null);
+      setMaskEdit(null);
       setSelectedId(null);
       setLabelFilter("");
     } catch (caught) {
@@ -153,6 +212,24 @@ export function ObjectDetections({
         {inventory.status === "unavailable" ? `Object detection unavailable. ${inventory.unavailable_reason}`
           : `${inventory.observations.length} detections across ${inventory.frames.length} analyzed frames · ${inventory.tracks.length} candidate tracks`}
       </p>}
+      {inventory?.review && <p data-testid="detections-reviewed">
+        You corrected {inventory.review.corrected_observations.length} detection(s) and rejected{" "}
+        {inventory.review.rejected_observations.length}. The original detections are kept; detector uncertainty stays marked.
+      </p>}
+      {(pending.length > 0 || (imported?.corrections?.length ?? 0) > 0) && <div className="correction-row" role="status">
+        {pending.length > 0 ? <>
+          <span data-testid="pending-corrections">{pending.length} correction(s) not applied yet.</span>
+          <button type="button" data-testid="apply-corrections" disabled={busy || correcting || !preview} onClick={() => {
+            if (!preview) { return; }
+            onImport(preview);
+            setPending([]);
+            setPreview(null);
+          }}>Apply and rebuild objects</button>
+          <button type="button" disabled={correcting} onClick={() => void review(pending.slice(0, -1))}>Undo last</button>
+          <button type="button" disabled={correcting} onClick={() => void review([])}>Discard</button>
+        </> : <span>Corrections applied. Only the object stages were rebuilt.</span>}
+        {shown?.correctionsDocument && <button type="button" data-testid="save-corrections" onClick={saveCorrections}>Save corrections</button>}
+      </div>}
       {inventory?.status === "available" && frame && (
         <>
           <div className="object-controls">
@@ -176,7 +253,7 @@ export function ObjectDetections({
           <div className="object-inspector">
             <div className="object-image">
               <img src={frame.thumbnail} width={frame.width} height={frame.height} alt={`Source video frame ${index + 1} with object detections`} />
-              {selected?.mask && <SelectedMask mask={selected.mask} />}
+              {!editing && selected?.mask && <SelectedMask mask={selected.mask} />}
               <svg viewBox={`0 0 ${frame.width} ${frame.height}`} aria-hidden="true">
                 {observations.filter((o) => showOtherBoxes || o.id === selected?.id).map((item) => {
                   const [x, y, right, bottom] = item.bbox;
@@ -189,6 +266,7 @@ export function ObjectDetections({
                 {selected && <text x={Math.max(2, Math.min(selected.bbox[0], frame.width - 70))}
                   y={Math.max(12, selected.bbox[1] - 2)}>{selected.label} {percentage(selected.detection_confidence)}</text>}
               </svg>
+              {editing && <MaskPainter pixels={editing.pixels} width={frame.width} height={frame.height} erase={editing.erase} />}
             </div>
             <div className="object-list">
               {!recorded && <p>The detector did not analyze this frame.</p>}
@@ -204,9 +282,17 @@ export function ObjectDetections({
               {selected && <p>{selected.mask ? "Pixel mask" : "Bounding box only"}
                 {selected.mask_confidence != null && ` · Mask score ${percentage(selected.mask_confidence)}`}
                 {track ? ` · Tracked in ${track.observations.length} sampled frame(s)` : " · Untracked detection"}
+                {inventory.review?.corrected_observations.includes(selected.id) && " · Corrected by you"}
               </p>}
               {selected && inventory.uncertainties.filter((item) => item.observation === selected.id)
                 .map((item) => <p key={item.reason}>{item.reason}</p>)}
+              {selected && (provider
+                ? <DetectionCorrections key={selected.id} selected={selected} observations={inventory.observations}
+                  terms={inventory.vocabulary.terms} tracked={Boolean(track)} frameSize={frame}
+                  edit={editing} setEdit={setMaskEdit} disabled={busy || correcting}
+                  frameLabel={(i) => `Frame ${i + 1}`}
+                  correct={(correction) => void review([...pending, correction])} />
+                : <p>These detections were already corrected. Import the original detections to correct them again.</p>)}
             </div>
           </div>
         </>

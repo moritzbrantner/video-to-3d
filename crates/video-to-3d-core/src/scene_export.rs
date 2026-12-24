@@ -1,6 +1,7 @@
 //! Portable canonical-scene interchange. The shared 3d-lab asset/scene/export
 //! boundaries own geometry, material validation and normalization; this adapter
 //! owns project containment, canonical identity and the portable receipt.
+use crate::scene_audio::{strip_audio_document, without_audio, AudioExport};
 use crate::scene_model::{AssembledScene, ResourceKind, SceneAsset};
 use crate::scene_project::{
     ArtifactRecord, ContentHash, ExportFormat, ProjectPath, SceneProjectManifest, STATE_DIRECTORY,
@@ -59,6 +60,7 @@ pub struct ExportReceipt {
     pub schema_version: u32,
     pub target: &'static str,
     pub scene_mode: SceneMode,
+    pub audio: AudioExport,
     pub output: PayloadReceipt,
     pub assets: BTreeMap<String, AssetReceipt>,
     pub resources: BTreeMap<String, ResourceReceipt>,
@@ -90,6 +92,7 @@ pub fn export_project_glb(
     manifest_path: &Path,
     artifact: &ArtifactRecord,
     mode: SceneMode,
+    audio: AudioExport,
 ) -> Result<ExportReceipt, ExportError> {
     let declarations = manifest
         .exports
@@ -113,12 +116,17 @@ pub fn export_project_glb(
         ExportError::Incomplete(format!("cannot resolve project root: {error}"))
     })?;
     let scene_bytes = verified_bytes(&root, &artifact.path, &artifact.content_hash)?;
-    let scene = AssembledScene::from_json(std::str::from_utf8(&scene_bytes).map_err(unsupported)?)
-        .map_err(unsupported)?;
+    let mut scene =
+        AssembledScene::from_json(std::str::from_utf8(&scene_bytes).map_err(unsupported)?)
+            .map_err(unsupported)?;
     // Retain the verified document's scalar representation. Converting typed
     // f32 fields through serde_json::Value would expand them to different f64
     // decimals even though validation and renderer precision are unchanged.
-    let source_document: Value = serde_json::from_slice(&scene_bytes).map_err(unsupported)?;
+    let mut source_document: Value = serde_json::from_slice(&scene_bytes).map_err(unsupported)?;
+    if audio == AudioExport::Omit {
+        scene = without_audio(&scene);
+        strip_audio_document(&mut source_document);
+    }
     let mut payloads = BTreeMap::new();
     for resource in &scene.resources {
         payloads.insert(
@@ -251,6 +259,7 @@ pub fn export_project_glb(
         schema_version: 1,
         target: "glb",
         scene_mode: mode,
+        audio,
         output: PayloadReceipt {
             path: filename.to_owned(),
             content_hash,
@@ -663,6 +672,9 @@ fn annotate_nodes(
             .ok_or_else(|| unsupported("shared exporter emitted an unknown canonical node"))?;
         node["extras"] = json!({"video_to_3d_id":id,"role":asset.role,"labels":asset.labels,
             "provenance":scene.asset_provenance(&id).map(|provenance| json!({"visual":provenance.visual,"collision":provenance.collision}))});
+        if let Some(shadow) = &asset.contact_shadow {
+            node["extras"]["contact_shadow"] = json!(shadow);
+        }
         assets.insert(
             id.clone(),
             AssetReceipt {
@@ -706,6 +718,9 @@ fn annotate_material_identity(source: &Value, document: &mut Value) -> Result<()
             "video_to_3d_material_id":original["id"],
             "provenance":original["provenance"],
         });
+        if let Some(derivation) = original.get("derived_from") {
+            material["extras"]["derived_from"] = derivation.clone();
+        }
     }
     Ok(())
 }
@@ -715,17 +730,17 @@ fn folded(path: &Path) -> PathBuf {
         .map(|component| component.as_os_str().to_ascii_lowercase())
         .collect()
 }
-fn aliases(a: &Path, b: &Path) -> bool {
+pub(crate) fn aliases(a: &Path, b: &Path) -> bool {
     let a = folded(a);
     let b = folded(b);
     a.starts_with(&b) || b.starts_with(&a)
 }
-fn temporary_path(path: &Path) -> PathBuf {
+pub(crate) fn temporary_path(path: &Path) -> PathBuf {
     let mut temporary = path.as_os_str().to_owned();
     temporary.push(".tmp");
     PathBuf::from(temporary)
 }
-fn physical_export_path(path: &Path) -> Result<PathBuf, ExportError> {
+pub(crate) fn physical_export_path(path: &Path) -> Result<PathBuf, ExportError> {
     let mut existing = path;
     let mut suffix = Vec::new();
     loop {

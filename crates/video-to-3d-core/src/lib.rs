@@ -15,6 +15,7 @@ pub mod generated_scene;
 pub mod geometry_confidence;
 pub mod input_readiness;
 pub mod multi_view_objects;
+pub mod navigation;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod object_catalog;
 pub mod object_generation;
@@ -24,18 +25,25 @@ pub mod object_placement;
 pub mod object_references;
 pub mod object_surface;
 pub mod placement_validation;
+pub mod provider_benchmark;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod room_layout;
+pub mod scene_appearance;
 pub mod scene_artifacts;
+pub mod scene_audio;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod scene_export;
 pub mod scene_model;
 pub mod scene_project;
+pub mod scene_quality;
 pub mod scene_runner;
 pub mod scene_store;
 pub mod semantic_inventory;
+pub mod semantic_review;
 pub mod surface_materials;
 pub mod textured_glb;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod web_bundle;
 
 mod dense;
 mod keyframe_selection;
@@ -61,9 +69,9 @@ pub(crate) use reconstruction::{
 };
 pub use reconstruction::{
     reconstruct, BootstrapDiagnosis, BootstrapEscalation, BootstrapGate, CalibratedPairStats,
-    CameraPose, FrameInput, PairStats, Point3, ReconstructionOptions, ReconstructionRequest,
-    ReconstructionResult, RegisteredViewStats, SeedCandidateStats, SeedGate, SeedGateCount,
-    SegmentSolveStats,
+    CameraPose, DynamicContentStats, DynamicObservation, DynamicRegion, DynamicTrack, FrameInput,
+    PairStats, Point3, ReconstructionOptions, ReconstructionRequest, ReconstructionResult,
+    RegisteredViewStats, SeedCandidateStats, SeedGate, SeedGateCount, SegmentSolveStats,
 };
 #[cfg(test)]
 pub(crate) use reconstruction::{reconstruct_once, reconstruct_sparse};
@@ -118,6 +126,10 @@ pub fn reconstruct_browser(
         .reconstruction
         .warnings
         .push(result.collision.diagnostic());
+    result
+        .reconstruction
+        .warnings
+        .push(result.navigation.diagnostic());
     Ok(result)
 }
 

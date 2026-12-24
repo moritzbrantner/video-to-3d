@@ -2,6 +2,7 @@
 
 use super::bootstrap::{diagnose_bootstrap, ineligible_link_gate};
 use super::control::ReconstructionControl;
+use super::dynamic::separate_dynamic_content;
 use super::features::{detect_features_with_control, sample_rgb, to_luma, FeatureSpacing};
 use super::matching::{compensate_global_motion, match_features, median, motion_guided_matches};
 use super::seed::{
@@ -9,7 +10,7 @@ use super::seed::{
     seed_pair_cameras, wide_seed_candidate_with_control, WideSeedSelection,
     MAX_SEED_SPAN_INTERVALS,
 };
-use super::segment::{segment_solve_stats, solve_segment, SegmentSolve};
+use super::segment::{segment_solve_stats, solve_segment, verify_adjacent_matches, SegmentSolve};
 use super::types::{
     CameraPose, PairStats, Point3, ReconstructionOptions, ReconstructionRequest,
     SeedCandidateStats, SeedGate, SegmentSolveStats, TrackScope,
@@ -64,7 +65,6 @@ pub(super) fn reconstruct_once_with_control(
     let mut cameras = Vec::with_capacity(request.frames.len());
     let mut points = Vec::new();
     let mut pairs = Vec::with_capacity(request.frames.len() - 1);
-    let mut adjacent_matches = Vec::with_capacity(request.frames.len() - 1);
     let mut warnings = Vec::new();
     let mut motion_guided_pairs = 0usize;
     // Every calibrated pair that passes the seed gates, in pair order. Each segment seeds
@@ -117,6 +117,7 @@ pub(super) fn reconstruct_once_with_control(
     };
     cameras.push(camera);
 
+    let mut raw_matches = Vec::with_capacity(request.frames.len() - 1);
     for pair_index in 0..request.frames.len() - 1 {
         control.check()?;
         let source_features = &features[pair_index];
@@ -139,6 +140,20 @@ pub(super) fn reconstruct_once_with_control(
         if used_motion_guidance {
             motion_guided_pairs += 1;
         }
+        raw_matches.push(matches);
+    }
+    // Independently moving content never reaches the static solve (#88); a static-only
+    // clip keeps every match.
+    control.check()?;
+    let (adjacent_matches, dynamic_content) =
+        separate_dynamic_content(&features, raw_matches, width, height, focal as f64);
+    warnings.extend(dynamic_content.warning());
+
+    for pair_index in 0..request.frames.len() - 1 {
+        control.check()?;
+        let source_features = &features[pair_index];
+        let target_features = &features[pair_index + 1];
+        let matches = &adjacent_matches[pair_index];
         let overlap_ratio = if source_features.is_empty() || target_features.is_empty() {
             0.0
         } else {
@@ -148,7 +163,7 @@ pub(super) fn reconstruct_once_with_control(
         let mut dx_values = Vec::with_capacity(matches.len());
         let mut dy_values = Vec::with_capacity(matches.len());
         let mut motion_values = Vec::with_capacity(matches.len());
-        for feature_match in &matches {
+        for feature_match in matches {
             let a = &source_features[feature_match.a];
             let b = &target_features[feature_match.b];
             let dx = b.x as f32 - a.x as f32;
@@ -162,7 +177,7 @@ pub(super) fn reconstruct_once_with_control(
         let median_dy = median(&mut dy_values);
         let median_motion = median(&mut motion_values);
         let (translation_x, translation_y, parallax_residuals) =
-            compensate_global_motion(source_features, target_features, &matches, width, height);
+            compensate_global_motion(source_features, target_features, matches, width, height);
         let mut residuals_for_median = parallax_residuals.clone();
         let median_parallax_residual = median(&mut residuals_for_median);
         let low_parallax =
@@ -206,7 +221,7 @@ pub(super) fn reconstruct_once_with_control(
             let outcome = two_view::evaluate_two_view_with_control(
                 source_features,
                 target_features,
-                &matches,
+                matches,
                 width,
                 height,
                 focal as f64,
@@ -288,7 +303,6 @@ pub(super) fn reconstruct_once_with_control(
             median_parallax_residual,
             low_parallax,
         });
-        adjacent_matches.push(matches);
     }
 
     let mut keyframe_selection = keyframe_selection::select(&pairs, &frame_evidence, &segmentation);
@@ -352,6 +366,9 @@ pub(super) fn reconstruct_once_with_control(
         .into_iter()
         .map(|segment| (segment, keyframe_selection.promote_segment_frames(segment)))
         .collect();
+    let verified_matches =
+        verify_adjacent_matches(&adjacent_matches, &features, width, height, focal as f64);
+    control.check()?;
     let clip_segments = &keyframe_selection.stats.segments;
     let mut corroborated_solve = None;
     for segment in 0..clip_segments.len() {
@@ -370,7 +387,7 @@ pub(super) fn reconstruct_once_with_control(
         let solve = solve_segment(
             Some(&candidate),
             &keyframe_selection,
-            &adjacent_matches,
+            &verified_matches,
             &features,
             &revisit_context,
             width,
@@ -411,7 +428,7 @@ pub(super) fn reconstruct_once_with_control(
                     solve_segment(
                         Some(&seed_candidates[index]),
                         &keyframe_selection,
-                        &adjacent_matches,
+                        &verified_matches,
                         &features,
                         &revisit_context,
                         width,
@@ -494,7 +511,7 @@ pub(super) fn reconstruct_once_with_control(
         solve_segment(
             best_two_view.as_ref(),
             &keyframe_selection,
-            &adjacent_matches,
+            &verified_matches,
             &features,
             &revisit_context,
             width,
@@ -544,6 +561,7 @@ pub(super) fn reconstruct_once_with_control(
         expanded_views,
     } = primary_solve;
     multi_view_analysis.stats.segment_solves = segment_solves;
+    multi_view_analysis.stats.dynamic_content = dynamic_content;
 
     let dense_sparse_points: Vec<nalgebra::Vector3<f64>> = optimized_seed_points
         .iter()

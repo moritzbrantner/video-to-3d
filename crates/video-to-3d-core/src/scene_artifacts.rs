@@ -1022,6 +1022,7 @@ impl SurfaceTexturesArtifact {
                 provenance,
                 confidence: None,
                 source_frames: material.source_frames.clone(),
+                generation: None,
             });
             materials.push(Material {
                 id: surface_material_id(namespace, material.reference_frame),
@@ -1030,6 +1031,7 @@ impl SurfaceTexturesArtifact {
                 metallic: 0.0,
                 roughness: 1.0,
                 provenance: SceneProvenance::Estimated,
+                derived_from: None,
             });
         }
         Ok((resources, materials))
@@ -2025,6 +2027,9 @@ impl OperationExecutor for BuiltInExecutor {
         }
         if kind == OperationKind::ObjectGeneration && local {
             return self.object_generation(request, cancel);
+        }
+        if kind == OperationKind::SemanticReview && request.provider.is_none() {
+            return self.semantic_review(request, cancel);
         }
         if kind == OperationKind::ObjectIdentity && request.provider.is_none() {
             return self.object_identity(request, cancel);

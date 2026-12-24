@@ -1,0 +1,156 @@
+{
+  "assets": [
+    {
+      "id": "room",
+      "role": "environment",
+      "transform": {
+        "rotation": [
+          0,
+          0,
+          0,
+          1
+        ],
+        "scale": [
+          1,
+          1,
+          1
+        ],
+        "translation": [
+          0,
+          0,
+          0
+        ]
+      },
+      "visual": {
+        "mesh": {
+          "mesh": "env-mesh"
+        },
+        "splat": "env-splat"
+      }
+    },
+    {
+      "collision": {
+        "convex_hull": {
+          "mesh": "chair-mesh"
+        }
+      },
+      "id": "chair",
+      "labels": [
+        {
+          "confidence": 0.9,
+          "name": "chair"
+        }
+      ],
+      "parent": "room",
+      "role": "editable_object",
+      "transform": {
+        "rotation": [
+          0,
+          0,
+          0,
+          1
+        ],
+        "scale": [
+          1,
+          1,
+          1
+        ],
+        "translation": [
+          0.25,
+          0,
+          -1.5
+        ]
+      },
+      "visual": {
+        "mesh": {
+          "mesh": "chair-mesh"
+        }
+      }
+    }
+  ],
+  "audio": [
+    {
+      "ambient": true,
+      "clip": "audio",
+      "id": "ambience",
+      "provenance": "authored"
+    }
+  ],
+  "cameras": [
+    {
+      "authority": "registered_geometry",
+      "id": "cam-0",
+      "source_frame": 0,
+      "transform": {
+        "rotation": [
+          0,
+          0,
+          0,
+          1
+        ],
+        "scale": [
+          1,
+          1,
+          1
+        ],
+        "translation": [
+          0,
+          0,
+          0
+        ]
+      }
+    }
+  ],
+  "frame": {
+    "handedness": "right_handed",
+    "unit": "meters",
+    "up_axis": "positive_y"
+  },
+  "resources": [
+    {
+      "content_hash": "sha256:499b262cbf449d2755a8a1ee80a8a7fe26ce65d6fc250f8b0e8899e2b5b950c2",
+      "id": "audio",
+      "kind": "audio_clip",
+      "path": "payloads/sha256-499b262cbf449d2755a8a1ee80a8a7fe26ce65d6fc250f8b0e8899e2b5b950c2.ogg",
+      "provenance": [
+        "authored"
+      ]
+    },
+    {
+      "confidence": 0.875,
+      "content_hash": "sha256:ebc1de69553c94c1c10caa7706bc62ec358f66e8d7ec601907100265919f1b72",
+      "id": "env-mesh",
+      "kind": "mesh",
+      "path": "payloads/sha256-ebc1de69553c94c1c10caa7706bc62ec358f66e8d7ec601907100265919f1b72.glb",
+      "provenance": [
+        "geometric_multi_view"
+      ],
+      "source_frames": [
+        0
+      ]
+    },
+    {
+      "content_hash": "sha256:6d0e6e30b99df63399d2fc12a6451d112c23f3448199c08149f63d59bd680013",
+      "id": "chair-mesh",
+      "kind": "mesh",
+      "path": "payloads/sha256-6d0e6e30b99df63399d2fc12a6451d112c23f3448199c08149f63d59bd680013.glb",
+      "provenance": [
+        "generative_completion"
+      ]
+    },
+    {
+      "confidence": 0.875,
+      "content_hash": "sha256:e5bb9b8fa22d658643eb2ee6f1e61acfdfb28030106cbfc2df49f6934c975135",
+      "id": "env-splat",
+      "kind": "splat_field",
+      "path": "payloads/sha256-e5bb9b8fa22d658643eb2ee6f1e61acfdfb28030106cbfc2df49f6934c975135.ply",
+      "provenance": [
+        "geometric_multi_view"
+      ],
+      "source_frames": [
+        0
+      ]
+    }
+  ],
+  "schema_version": 1
+}
