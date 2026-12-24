@@ -9,6 +9,7 @@ const AUDIO: &[u8] = b"OggS ambient payload";
 
 struct Fixture {
     root: PathBuf,
+    audio: std::cell::Cell<AudioExport>,
 }
 
 impl Drop for Fixture {
@@ -146,7 +147,10 @@ impl Fixture {
             ]
         });
         write("project.json", manifest.to_string().as_bytes());
-        Self { root }
+        Self {
+            root,
+            audio: std::cell::Cell::new(AudioExport::Include),
+        }
     }
 
     fn manifest_path(&self) -> PathBuf {
@@ -177,7 +181,13 @@ impl Fixture {
         );
         manifest.artifacts.push(scene.clone());
         edit(&mut manifest);
-        export_project_web_bundle(&store, &manifest, &self.manifest_path(), &scene)
+        export_project_web_bundle(
+            &store,
+            &manifest,
+            &self.manifest_path(),
+            &scene,
+            self.audio.get(),
+        )
     }
 
     fn export(&self) -> Result<WebBundleReceipt, ExportError> {
@@ -449,4 +459,35 @@ fn committed_hybrid_bundle_fixture_matches_the_exporter() {
         );
     }
     verify_web_bundle(&golden).unwrap();
+}
+
+#[test]
+fn audio_can_be_omitted_from_the_bundle() {
+    let fixture = Fixture::new("omit-audio", true, true);
+    fixture.audio.set(AudioExport::Omit);
+    let receipt = fixture.export().unwrap();
+    assert_eq!(receipt.audio, AudioExport::Omit);
+    let verified = verify_web_bundle(&fixture.bundle()).unwrap();
+    assert!(verified.scene.audio.is_empty());
+    assert!(!verified.manifest.resources.contains_key("audio"));
+    let source = AssembledScene::from_json(
+        &fs::read_to_string(fixture.root.join("artifacts/scene.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(verified.scene.assets, source.assets);
+    assert_eq!(
+        verified.scene.resources.len() + 1,
+        source.resources.len(),
+        "only the audio clip is dropped"
+    );
+    assert!(bundle_files(&fixture.bundle())
+        .unwrap()
+        .iter()
+        .all(|path| !path.ends_with(".ogg")));
+
+    // Including it again restores the clip in the same destination.
+    fixture.audio.set(AudioExport::Include);
+    fixture.export().unwrap();
+    let verified = verify_web_bundle(&fixture.bundle()).unwrap();
+    assert_eq!(verified.scene.audio, source.audio);
 }

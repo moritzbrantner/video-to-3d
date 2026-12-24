@@ -591,6 +591,7 @@ impl BuiltInExecutor {
                 provenance,
                 confidence: None,
                 source_frames,
+                generation: None,
             }],
             materials: Vec::new(),
             assets: vec![SceneAsset {
