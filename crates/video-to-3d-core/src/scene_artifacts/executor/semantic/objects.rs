@@ -3,7 +3,6 @@
 //! read their inputs only.
 
 use super::super::*;
-use super::finished;
 use crate::semantic_inventory::SemanticInventoryArtifact;
 
 impl BuiltInExecutor {

@@ -13,20 +13,10 @@ impl BuiltInExecutor {
         request: &OperationRequest,
         cancel: &CancellationToken,
     ) -> AttemptOutcome {
-        if cancel.is_canceled() {
-            return AttemptOutcome::Canceled;
-        }
-        let directory = format!("artifacts/native/{}", request.operation.id);
-        match self.collision(&request.operation.id, &directory) {
-            Ok(Some(path)) => {
-                return AttemptOutcome::Unsupported(format!(
-                    "scene edit output would overwrite declared path {}",
-                    path.as_str()
-                ))
-            }
-            Err(message) => return AttemptOutcome::Failed(message),
-            Ok(None) => {}
-        }
+        let directory = match self.output_directory(request, "scene edit", cancel) {
+            Ok(directory) => directory,
+            Err(outcome) => return outcome,
+        };
         let run = || -> Result<ProducedArtifact, String> {
             let record = self.input(request, ArtifactKind::AssembledScene)?;
             let scene = AssembledScene::from_json(&self.document(record, cancel)?)
@@ -53,20 +43,14 @@ impl BuiltInExecutor {
                 Ok(copy)
             };
             let edited = apply_edits(&scene, &request.operation.edits, &mut place)?;
-            let output = ProjectPath::new(format!("{directory}/artifact.json"))
-                .map_err(|error| error.to_string())?;
             let document = edited
                 .to_canonical_json()
                 .map_err(|error| error.to_string())?;
             if cancel.is_canceled() {
                 return Err("scene edit canceled".into());
             }
-            write_atomically(&output.resolve(&self.root), document.as_bytes())?;
-            let mut produced = ProducedArtifact::new(
-                output,
-                ContentHash::of_bytes(document.as_bytes()),
-                Reproducibility::Deterministic,
-            );
+            let mut produced =
+                self.publish_document(&directory, &document, Reproducibility::Deterministic)?;
             let count = |action: SceneEditAction| {
                 edited
                     .edits

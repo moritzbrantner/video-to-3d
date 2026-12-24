@@ -2,7 +2,7 @@
 
 use super::super::sidecar::{run_sidecar, Exchange, SidecarRun};
 use super::super::*;
-use super::{finished, generated, sidecar_program};
+use super::{generated, sidecar_program};
 use crate::semantic_inventory::{SemanticInventoryArtifact, SemanticModel, SemanticRuntime};
 use serde::Deserialize;
 use std::collections::BTreeMap;

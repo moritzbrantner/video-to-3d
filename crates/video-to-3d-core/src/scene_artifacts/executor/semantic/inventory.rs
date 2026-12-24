@@ -15,7 +15,7 @@
 //! build stays usable.
 use super::super::sidecar::{run_sidecar, Exchange, SidecarRun};
 use super::super::*;
-use super::{finished, generated, sidecar_program};
+use super::{generated, sidecar_program};
 use crate::semantic_inventory::{
     default_room_vocabulary, SegmentationStatus, SemanticFrame, SemanticInventoryArtifact,
     SemanticMeasurements, SemanticModel, SemanticObservation, SemanticProvider, SemanticRuntime,

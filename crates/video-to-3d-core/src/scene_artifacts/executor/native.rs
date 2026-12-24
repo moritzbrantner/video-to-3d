@@ -275,26 +275,13 @@ impl BuiltInExecutor {
                 "native classic stage has unsupported extra or missing inputs".into(),
             ));
         }
-        if cancel.is_canceled() {
-            return Some(AttemptOutcome::Canceled);
+        if let Err(outcome) = self.output_directory(request, "native", cancel) {
+            return Some(outcome);
         }
-        let directory = format!("artifacts/native/{}", request.operation.id);
-        match self.collision(&request.operation.id, &directory) {
-            Ok(Some(path)) => {
-                return Some(AttemptOutcome::Unsupported(format!(
-                    "native output would overwrite declared path {}",
-                    path.as_str()
-                )))
-            }
-            Err(message) => return Some(AttemptOutcome::Failed(message)),
-            Ok(None) => {}
-        }
-        let result = self.run_native_stage(request, cancel);
-        Some(match result {
-            Ok(produced) => AttemptOutcome::Succeeded(produced),
-            Err(_) if cancel.is_canceled() => AttemptOutcome::Canceled,
-            Err(message) => AttemptOutcome::Failed(message),
-        })
+        Some(finished(
+            self.run_native_stage(request, cancel).map(Some),
+            cancel,
+        ))
     }
 
     fn run_native_stage(
