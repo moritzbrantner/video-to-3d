@@ -620,8 +620,7 @@ fn glb_export_rejects_a_bake_for_different_topology() {
     assert!(encode_textured_glb(&fixture.evidence(), &bake).is_err());
 }
 
-#[path = "native_glb_cancel_acceptance_tests.rs"]
-mod native_glb_cancel_acceptance;
+mod canceled_glb;
 
 #[test]
 fn attributed_faces_move_to_a_separate_visual_node_and_keep_materials() {

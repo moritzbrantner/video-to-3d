@@ -1,4 +1,4 @@
-//! Supplemental independent coverage authored after production repair 88ce75d.
+//! Canceling a GLB export stops inside the triangle and attribute work.
 use super::*;
 use crate::textured_glb::encode_textured_glb_with_cancel;
 

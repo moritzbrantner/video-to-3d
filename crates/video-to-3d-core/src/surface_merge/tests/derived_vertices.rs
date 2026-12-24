@@ -1,5 +1,4 @@
-//! Independent owned-result contract. Routine names/record spelling may be
-//! translated by the acceptance author; geometric expectations are protected.
+//! An owned merge returns derived vertices with exact source-triangle lineage.
 use super::*;
 
 fn partial_overlap(sloped: bool) -> SeamFixture {

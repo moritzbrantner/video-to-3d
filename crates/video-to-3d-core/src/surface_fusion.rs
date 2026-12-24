@@ -1141,7 +1141,5 @@ mod tests {
     }
 }
 
-// Independent test-only prepass acceptance; routine API translation is allowed.
 #[cfg(test)]
-#[path = "fusion_prepass_acceptance_tests.rs"]
-mod fusion_prepass_acceptance_tests;
+mod prepass_tests;
