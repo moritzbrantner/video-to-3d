@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { derivedPointCount, type ReconstructionResult } from "./reconstruction";
+import { derivedPointCount, type ReconstructionResult } from "./reconstruction/result";
 import {
   affineTriangleTransform,
   buildDensePointReferenceFrames,

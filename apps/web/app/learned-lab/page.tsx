@@ -9,7 +9,8 @@ import {
   type LearnedBenchmarkSuite,
   type LearnedReconstructionMode,
 } from "../../src/learnedDepth";
-import { reconstructFrames, type ReconstructionResult } from "../../src/reconstruction";
+import { reconstructFrames } from "../../src/reconstruction";
+import type { ReconstructionResult } from "../../src/reconstruction/result";
 import { sampleVideo } from "../../src/video";
 
 type LabPhase = "idle" | "sampling" | "reconstructing" | "learned" | "done" | "error";

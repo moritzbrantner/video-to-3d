@@ -1,5 +1,6 @@
 import { sourceCameraView } from "./sourceView";
-import { reconstructFrames, type EvidenceCamera, type ReconstructionResult, type SampledFrame } from "./reconstruction";
+import { reconstructFrames, type SampledFrame } from "./reconstruction";
+import type { EvidenceCamera, ReconstructionResult } from "./reconstruction/result";
 
 export const localStudio = () => document.querySelector('meta[name="video-to-3d-local-studio"]') !== null &&
   location.hostname === "127.0.0.1";

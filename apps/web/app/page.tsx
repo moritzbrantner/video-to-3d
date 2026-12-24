@@ -10,6 +10,7 @@ import {
   type LearnedBenchmarkSuite,
   type LearnedReconstructionMode,
 } from "../src/learnedDepth";
+import type { SampledFrame } from "../src/reconstruction";
 import {
   describeClipSegments,
   describeFrameSelection,
@@ -20,10 +21,8 @@ import {
   describeGeometryConfidence,
   describeSeedRejections,
   describeSegmentSolves,
-  type FrameCameraState,
-  type ReconstructionResult,
-  type SampledFrame,
-} from "../src/reconstruction";
+} from "../src/reconstruction/describe";
+import type { FrameCameraState, ReconstructionResult } from "../src/reconstruction/result";
 import { observedPointCloudPly, observedPointCount } from "../src/pointCloud";
 import { SceneCanvas } from "../src/SceneCanvas";
 import {

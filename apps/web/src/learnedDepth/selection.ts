@@ -1,4 +1,4 @@
-import type { ReconstructionResult } from "../reconstruction";
+import type { ReconstructionResult } from "../reconstruction/result";
 
 const DEFAULT_LEARNED_FRAME_CAP = 8;
 

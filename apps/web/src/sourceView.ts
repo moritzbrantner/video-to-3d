@@ -1,4 +1,4 @@
-import type { EvidenceCamera, ReconstructionResult } from "./reconstruction";
+import type { EvidenceCamera, ReconstructionResult } from "./reconstruction/result";
 
 type Pose = Pick<EvidenceCamera, "rotation" | "translation">;
 

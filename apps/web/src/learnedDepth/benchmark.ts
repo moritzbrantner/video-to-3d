@@ -1,4 +1,5 @@
-import type { ReconstructionResult, SampledFrame } from "../reconstruction";
+import type { SampledFrame } from "../reconstruction";
+import type { ReconstructionResult } from "../reconstruction/result";
 import {
   learnedProviderDescriptor,
   learnedProvidersForMode,
