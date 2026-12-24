@@ -1023,6 +1023,7 @@ impl SurfaceTexturesArtifact {
                 provenance,
                 confidence: None,
                 source_frames: material.source_frames.clone(),
+                generation: None,
             });
             materials.push(Material {
                 id: surface_material_id(namespace, material.reference_frame),

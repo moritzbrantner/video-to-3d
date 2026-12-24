@@ -222,6 +222,70 @@ pub struct SceneResource {
     /// is camera-free (generative completion must stay camera-free).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub source_frames: Vec<usize>,
+    /// Provider receipt of generated content. Only generative completion may
+    /// carry one, so provider/source provenance survives serialization and
+    /// export next to the payload it describes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation: Option<GenerationReceipt>,
+}
+
+/// Whether a generator promises byte-identical output on replay.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GenerationReproducibility {
+    Exact,
+    Approximate,
+}
+
+/// Longest free-text value a generation receipt may carry.
+pub const MAX_GENERATION_TEXT_LENGTH: usize = 512;
+
+/// Which provider operation produced a generated resource, from what request.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GenerationReceipt {
+    /// Provider-neutral operation, `<id>@<version>` (for example
+    /// `audio.model.generate@1`).
+    pub operation: String,
+    /// Adapter that executed the operation, `<id>@<version>`.
+    pub provider: String,
+    /// Model the adapter ran, `<id>@<revision>`.
+    pub model: String,
+    pub reproducibility: GenerationReproducibility,
+    /// The semantic request the content answers.
+    pub prompt: String,
+    /// Content identities of every operation input (model bundle, conditioning).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub source_inputs: Vec<ContentHash>,
+}
+
+impl GenerationReceipt {
+    fn validate(&self, owner: &str) -> Result<(), SceneProjectError> {
+        for (field, value) in [
+            ("operation", &self.operation),
+            ("provider", &self.provider),
+            ("model", &self.model),
+            ("prompt", &self.prompt),
+        ] {
+            if value.trim().is_empty()
+                || value.len() > MAX_GENERATION_TEXT_LENGTH
+                || value.chars().any(char::is_control)
+            {
+                return invalid(format!(
+                    "resource `{owner}` generation {field} must be 1..={MAX_GENERATION_TEXT_LENGTH} bytes of printable text"
+                ));
+            }
+            let versioned = value
+                .split_once('@')
+                .is_some_and(|(id, version)| !id.is_empty() && !version.is_empty());
+            if field != "prompt" && !versioned {
+                return invalid(format!(
+                    "resource `{owner}` generation {field} must be `<id>@<version>`"
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -552,6 +616,18 @@ impl AssembledScene {
             validate_confidence(&resource.id, resource.confidence)?;
             if resource.provenance.is_empty() {
                 return invalid(format!("resource `{}` declares no provenance", resource.id));
+            }
+            if let Some(generation) = &resource.generation {
+                if !resource
+                    .provenance
+                    .contains(&SceneProvenance::GenerativeCompletion)
+                {
+                    return invalid(format!(
+                        "resource `{}` has a generation receipt but no generative-completion provenance",
+                        resource.id
+                    ));
+                }
+                generation.validate(&resource.id)?;
             }
             let mut classes = BTreeSet::new();
             for provenance in &resource.provenance {
