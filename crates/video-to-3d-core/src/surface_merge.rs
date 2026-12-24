@@ -38,6 +38,16 @@
 //!   triangle across its boundary edge. A gap no removed triangle observed is
 //!   never bridged, and a seam whose lower side still overlaps the owner (an
 //!   overlap seam, not a gap) stays disconnected.
+//! - **Hybrid clip (#213).** In an owned merge, a trimmed seam triangle that
+//!   no accepted stitch covers any part of is clipped against its owner
+//!   instead of removed (`surface_merge_clip.rs`), so its unowned remainder
+//!   is kept and zippered onto the owner's boundary with derived,
+//!   lineage-carrying vertices. A clip that cannot be verified leaves the
+//!   seam removed. A seam a stitch covers in part stays removed: its
+//!   remainder would overlap the stitch. The clip subtracts the owner only
+//!   within its own, tighter depth bound (#137), so the remainder also keeps
+//!   area whose depth differs by more than that bound but by less than
+//!   ownership's; the fixtures' duplicated-coverage gate limits that area.
 //!
 //! Patch priority is deterministic: more accepted triangles first, then the
 //! lower support-group index.
@@ -184,7 +194,14 @@ pub(super) struct MergeStats {
     /// Retained, partially owned overlap triangles clipped against their
     /// owner (owned merges only; see `surface_merge_clip.rs`).
     pub clipped_overlap_triangles: usize,
-    /// Remainder triangles those clips left, appended after the stitches.
+    /// Trimmed seam triangles whose unowned area no stitch covered, clipped
+    /// against their owner instead of removed (hybrid clip, owned merges
+    /// only). They count neither as removed nor as trimmed.
+    pub hybrid_clipped_seam_triangles: usize,
+    /// Trimmed seam triangles a hybrid clip could not verify; they stay
+    /// removed (and trimmed).
+    pub hybrid_clip_failures: usize,
+    /// Remainder triangles all clips left, appended after the stitches.
     pub clip_pieces: usize,
     /// Vertices derived on owner edges by the clips, appended after every
     /// observed point with source-triangle and barycentric lineage.
@@ -196,6 +213,10 @@ pub(super) struct MergeStats {
     /// Triangles that needed such a split but could not be split; an owned
     /// merge with any is rejected rather than published with T-junctions.
     pub conformance_failures: usize,
+    /// Conformed triangles whose boundary pinched at one derived vertex that
+    /// neighbouring clips recorded inside two of their edges; the corner the
+    /// pinch enclosed is left to the neighbours that share its edges.
+    pub pinched_conformed_triangles: usize,
     /// Retained triangles that canonicalization re-indexed, with the corners they were
     /// triangulated over, sorted by their index in the merged triangle buffer.
     pub triangle_sources: Vec<crate::TriangleSourceCorners>,
@@ -204,7 +225,7 @@ pub(super) struct MergeStats {
 impl MergeStats {
     pub fn diagnostic(&self, support_groups: usize) -> String {
         format!(
-            "Overlapping reference patches: {} fused seam pair(s) became shared vertices ({} shared vertices, {} cross-reference triangles) and {} kept separate vertices because their endpoints carry different evidence origins; {} duplicated overlap triangle(s) were dropped in favour of the patch already meshing that surface, {} of them seam triangles owned only in part, trimming {:.2}% of the accepted mesh area; {} seam stitch triangle(s) over existing vertices closed the gaps trimmed seams left, only where the removed triangles observed the surface at the owner's depth; and {} partially overlapping triangle(s) were retained to preserve supported geometry. {} linked patch pair(s) had too few anchored overlap samples to calibrate their relative depth scale and were compared uncalibrated. {} candidate lookup(s) hit the posting bound of {} owner triangles (at most {} processed by one lookup) and {} triangle(s) exhausted the clipping budget of {} fragments; both were retained unjudged. {} of {} camera-support group(s) carry triangles, forming {} connected patch component(s). {} partially owned overlap triangle(s) were clipped against their owner at the same depth into {} remainder triangle(s), deriving {} vertex(es) on owner edges with source-triangle and barycentric lineage (derived geometry, not new observations) and splitting {} triangle(s) at them so no vertex lies inside another edge; {} could not be clipped verifiably and were kept whole. Only fusion-accepted pairs were merged; no observed vertex was created or moved, and gaps no patch observed stay open.",
+            "Overlapping reference patches: {} fused seam pair(s) became shared vertices ({} shared vertices, {} cross-reference triangles) and {} kept separate vertices because their endpoints carry different evidence origins; {} duplicated overlap triangle(s) were dropped in favour of the patch already meshing that surface, {} of them seam triangles owned only in part, trimming {:.2}% of the accepted mesh area; {} seam stitch triangle(s) over existing vertices closed the gaps trimmed seams left, only where the removed triangles observed the surface at the owner's depth; and {} partially overlapping triangle(s) were retained to preserve supported geometry. {} linked patch pair(s) had too few anchored overlap samples to calibrate their relative depth scale and were compared uncalibrated. {} candidate lookup(s) hit the posting bound of {} owner triangles (at most {} processed by one lookup) and {} triangle(s) exhausted the clipping budget of {} fragments; both were retained unjudged. {} of {} camera-support group(s) carry triangles, forming {} connected patch component(s). {} partially owned overlap triangle(s) and {} trimmed seam triangle(s) whose unowned area no stitch covered (hybrid clips) were clipped against their owner at the same depth into {} remainder triangle(s), deriving {} vertex(es) on owner edges with source-triangle and barycentric lineage (derived geometry, not new observations) and splitting {} triangle(s) at them so no vertex lies inside another edge ({} of them pinched at a vertex recorded inside two of their edges); {} overlap triangle(s) could not be clipped verifiably and were kept whole, and {} hybrid clip(s) could not be verified and stayed removed. Only fusion-accepted pairs were merged; no observed vertex was created or moved, and gaps no patch observed stay open.",
             self.fused_pairs,
             self.shared_vertices,
             self.cross_reference_triangles,
@@ -224,10 +245,13 @@ impl MergeStats {
             support_groups,
             self.patch_components,
             self.clipped_overlap_triangles,
+            self.hybrid_clipped_seam_triangles,
             self.clip_pieces,
             self.derived_vertices,
             self.conformed_triangles,
+            self.pinched_conformed_triangles,
             self.unclipped_overlap_triangles,
+            self.hybrid_clip_failures,
         )
     }
 }
@@ -537,8 +561,6 @@ fn merge_impl(
     let mut remaining_overlap_triangles = 0;
     let mut clipping_budget_exhausted = 0;
     let mut tally = PostingTally::default();
-    let mut trimmed_seam_triangles = 0;
-    let mut trimmed_seam_area = 0.0;
     let mut uncalibrated_patch_pairs = Vec::new();
     // Triangles removed because one owner's image owned them, in removal order.
     let mut image_removals: Vec<ImageRemoval> = Vec::new();
@@ -725,11 +747,9 @@ fn merge_impl(
                         triangle: index,
                         footprint: owner_slot,
                         scale: owner_scale,
+                        unowned_area: (owned.image_share < 1.0 - OWNERSHIP_EPSILON)
+                            .then(|| (candidate.area() - owned.surface_area).max(0.0)),
                     });
-                    if owned.image_share < 1.0 - OWNERSHIP_EPSILON {
-                        trimmed_seam_triangles += 1;
-                        trimmed_seam_area += (candidate.area() - owned.surface_area).max(0.0);
-                    }
                     continue;
                 }
                 // A linked owner that judged this triangle in its image keeps
@@ -854,11 +874,37 @@ fn merge_impl(
         &|triangle, component| components_linked(triangle, component),
         &mut tally,
     );
-    // Clip the retained overlap seams (owned merges only).
+    // Hybrid clip: a trimmed seam whose unowned area no accepted stitch
+    // covers would leave that area as a gap, so it is clipped against its
+    // owner instead of removed (owned merges only). One a stitch covers stays
+    // removed: its remainder would overlap the stitch.
+    let hybrid_jobs: Vec<(usize, ClipJob)> = if clip_overlaps {
+        image_removals
+            .iter()
+            .zip(&stitches.covered)
+            .enumerate()
+            .filter(|(_, (removal, covered))| removal.unowned_area.is_some() && !**covered)
+            .map(|(slot, (removal, _))| {
+                (
+                    slot,
+                    ClipJob {
+                        triangle: removal.triangle,
+                        footprint: removal.footprint,
+                        scale: removal.scale,
+                    },
+                )
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    // Clip the retained overlap seams, then the hybrid seams.
     let mut clip_state = ClipState::new(points.len());
     let mut clipped: Vec<(usize, clip::Pieces)> = Vec::new();
     let mut clip_failures = 0;
-    if !clip_jobs.is_empty() {
+    let mut hybrid_clipped = vec![false; image_removals.len()];
+    let mut hybrid_clip_failures = 0;
+    if !clip_jobs.is_empty() || !hybrid_jobs.is_empty() {
         let source_corners = |mesh_index: usize| {
             reindexed
                 .binary_search_by_key(&mesh_index, |(index, _)| *index)
@@ -888,12 +934,36 @@ fn merge_impl(
                 Err(_) => clip_failures += 1,
             }
         }
+        // A hybrid clip that fails leaves the seam removed, as before.
+        for (slot, job) in &hybrid_jobs {
+            if control.is_canceled() {
+                return Default::default();
+            }
+            match clip::clip_overlap(&inputs, &mut clip_state, job, &mut tally) {
+                Ok(pieces) => {
+                    clipped.push((job.triangle, pieces));
+                    hybrid_clipped[*slot] = true;
+                }
+                Err(_) => hybrid_clip_failures += 1,
+            }
+        }
     }
-    drop(clip_jobs);
+    drop((clip_jobs, hybrid_jobs));
+    let hybrid_clipped_seam_triangles = hybrid_clipped.iter().filter(|&&done| done).count();
+    removed_duplicate_triangles -= hybrid_clipped_seam_triangles;
+    let mut trimmed_seam_triangles = 0;
+    let mut trimmed_seam_area = 0.0;
+    for (removal, hybrid) in image_removals.iter().zip(&hybrid_clipped) {
+        if let (Some(area), false) = (removal.unowned_area, hybrid) {
+            trimmed_seam_triangles += 1;
+            trimmed_seam_area += area;
+        }
+    }
     drop((footprints, kept_grid, all_kept, image_removals));
     for (index, _) in &clipped {
         keep[*index] = false;
     }
+    let stitches = stitches.triangles;
     let stitched_seam_triangles = stitches.len();
     let group_count = membership
         .iter()
@@ -957,7 +1027,7 @@ fn merge_impl(
     // retained one: they carry no source corners.
     triangles.extend(stitches);
     // Clipped remainders follow, also without source corners.
-    let clipped_overlap_triangles = clipped.len();
+    let clipped_overlap_triangles = clipped.len() - hybrid_clipped_seam_triangles;
     let mut clip_pieces = 0;
     for (index, pieces) in clipped {
         let confidence = original_confidence[&index];
@@ -972,6 +1042,7 @@ fn merge_impl(
     // Zipper: split every edge a clip placed a vertex inside.
     let mut conformed_triangles = 0;
     let mut conformance_failures = 0;
+    let mut pinched_conformed_triangles = 0;
     if clip_state.has_records() {
         let derived_position = |vertex: usize| {
             if vertex < points.len() {
@@ -981,14 +1052,15 @@ fn merge_impl(
                 Vector3::new(f64::from(p.x), f64::from(p.y), f64::from(p.z))
             }
         };
-        let Some((split, failures)) =
+        let Some(conformance) =
             clip::conform_edges(&clip_state, triangles, &derived_position, control)
         else {
             return Default::default();
         };
-        conformance_failures = failures;
-        conformed_triangles = split.len();
-        let split: BTreeSet<usize> = split.into_iter().collect();
+        conformance_failures = conformance.failures;
+        conformed_triangles = conformance.split.len();
+        pinched_conformed_triangles = conformance.pinched;
+        let split: BTreeSet<usize> = conformance.split.into_iter().collect();
         triangle_sources.retain(|source| !split.contains(&source.triangle));
     }
     let derived_groups: Vec<Option<usize>> =
@@ -1040,8 +1112,11 @@ fn merge_impl(
         clip_pieces,
         derived_vertices: clip_state.derived.len(),
         unclipped_overlap_triangles: clip_failures,
+        hybrid_clipped_seam_triangles,
+        hybrid_clip_failures,
         conformed_triangles,
         conformance_failures,
+        pinched_conformed_triangles,
         fused_pairs,
         shared_vertices,
         cross_reference_triangles,
@@ -1098,6 +1173,7 @@ pub(crate) fn working_set_bytes(vertices: usize, triangles: usize) -> usize {
         + size_of::<Option<TriangleGeometry>>()
         + 2 * size_of::<usize>() // all kept, patch members
         + size_of::<ImageRemoval>() // image removals, kept for the stitch pass
+        + size_of::<(usize, ClipJob)>() + size_of::<bool>() // hybrid clip jobs and outcomes
         + size_of::<ProjectedTriangle>() + size_of::<usize>() + size_of::<[usize; 3]>() // footprint
         + 2 * size_of::<usize>() // image posting or exact-list entry, 3D likewise
         + hash_entry(size_of::<(i32, [i64; 2])>() + size_of::<Vec<usize>>()) // image bucket

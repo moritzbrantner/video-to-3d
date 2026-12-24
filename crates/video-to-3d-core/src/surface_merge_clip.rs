@@ -6,7 +6,12 @@
 //! owned only in part stays, so it still covers part of the owner's surface
 //! twice and is not connected to it: an *overlap seam*. This pass clips such
 //! a triangle against the owner and zippers what remains onto the owner's
-//! boundary, fail-closed:
+//! boundary, fail-closed. The same clip also takes the *hybrid* jobs (#213):
+//! trimmed seam triangles that image ownership removed but no stitch covered,
+//! whose unowned area would otherwise be left as a gap. Ownership counts area
+//! up to [`MAX_RELATIVE_DEPTH_DISAGREEMENT`], a clip subtracts only up to
+//! [`MAX_CLIP_DEPTH_DISAGREEMENT`]: a hybrid remainder can therefore be larger
+//! than the area ownership left unowned.
 //!
 //! - **Only observed, same-surface ownership is subtracted.** In the owner
 //!   camera's image the triangle loses the owner triangles of linked
@@ -63,6 +68,9 @@ const _: () = assert!(MAX_CLIP_DEPTH_DISAGREEMENT <= MAX_RELATIVE_DEPTH_DISAGREE
 /// for coincidence and point-on-segment decisions: above the single-precision
 /// noise of the stored points, far below any accepted triangle.
 const RELATIVE_TOLERANCE: f64 = 1.0e-5;
+/// Largest difference of edge parameters (0..1 along an owner edge) at which
+/// two crossings on the same owner edge are one point and share one vertex.
+const COINCIDENT_PARAMETER: f64 = 1.0e-9;
 /// Relative tolerance on the clip's area balance.
 const AREA_TOLERANCE: f64 = 1.0e-4;
 
@@ -659,6 +667,7 @@ pub(super) fn clip_overlap(
     let used_nodes: BTreeSet<usize> = kept.iter().flatten().copied().collect();
     let mut ids: HashMap<usize, usize> = HashMap::new();
     let mut fresh: Vec<(usize, DerivedPoint, (EdgeKey, EdgeKey))> = Vec::new();
+    let mut fresh_on_edge: HashMap<EdgeKey, Vec<(f64, usize)>> = HashMap::new();
     let mut next_index = state.base + state.derived.len();
     for &node in &used_nodes {
         let id = match nodes[node].kind {
@@ -671,14 +680,30 @@ pub(super) fn clip_overlap(
                 ..
             } => {
                 let crossing = (key(p, q), key(a, b));
+                let s = world_parameter(owner_t, [owner_depth[&a], owner_depth[&b]]);
+                let owner_edge = key(a, b);
+                let carrier_parameter = if owner_edge.0 == a { s } else { 1.0 - s };
+                // Different subject edges can cross the owner edge at exactly
+                // the same point (a subject vertex on the owner edge). They
+                // must share one vertex: two coincident vertices inside one
+                // edge cannot be zipped without a zero-length edge.
+                let coincident = state
+                    .carriers
+                    .get(&owner_edge)
+                    .into_iter()
+                    .flatten()
+                    .chain(fresh_on_edge.get(&owner_edge).into_iter().flatten())
+                    .find(|(t, _)| (t - carrier_parameter).abs() <= COINCIDENT_PARAMETER)
+                    .map(|&(_, id)| id);
                 if let Some(&existing) = state.crossings.get(&crossing) {
+                    existing
+                } else if let Some(existing) = coincident {
                     existing
                 } else {
                     let origin = inputs.point_origins.get(a).copied().flatten();
                     if origin != inputs.point_origins.get(b).copied().flatten() {
                         return Err(ClipFailure::MixedOrigins);
                     }
-                    let s = world_parameter(owner_t, [owner_depth[&a], owner_depth[&b]]);
                     let mesh_index = footprint.mesh_indices[owner_triangle];
                     let current = footprint.vertices[owner_triangle];
                     let barycentric = current.map(|corner| {
@@ -709,6 +734,10 @@ pub(super) fn clip_overlap(
                     };
                     let id = next_index;
                     next_index += 1;
+                    fresh_on_edge
+                        .entry(owner_edge)
+                        .or_default()
+                        .push((carrier_parameter, id));
                     fresh.push((
                         id,
                         DerivedPoint {
@@ -755,6 +784,8 @@ pub(super) fn clip_overlap(
                 corners
             }
         })
+        // Coincident crossings share a vertex, so a sliver between them collapses.
+        .filter(|[a, b, c]| a != b && b != c && a != c)
         .collect())
 }
 
@@ -765,19 +796,100 @@ fn signed_area(polygon: &[Vector2<f64>]) -> f64 {
         * 0.5
 }
 
+/// What [`conform_edges`] did.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct Conformance {
+    /// Slots of the triangles that were split.
+    pub split: Vec<usize>,
+    /// Triangles that needed a split but could not be split (left with a
+    /// T-junction: the caller must not publish such a result).
+    pub failures: usize,
+    /// Split triangles whose boundary pinched at one vertex recorded inside
+    /// two of their edges (see [`split_pinches`]).
+    pub pinched: usize,
+}
+
+/// A conformed triangle's boundary, cut at its pinch vertices into simple
+/// loops.
+struct PinchLoops {
+    /// Loops of (vertex, position in the triangle's frame) with at least three
+    /// vertices, each counter-clockwise like the boundary.
+    polygons: Vec<Vec<(usize, Vector2<f64>)>>,
+    /// Whether the boundary repeated a vertex.
+    pinched: bool,
+}
+
+/// Cut a boundary that visits a vertex more than once into simple loops.
+///
+/// Neighbouring clips can record one derived vertex inside two edges of a
+/// triangle (each carrier at its own image parameter, although in space the
+/// vertex lies on at most one of them). The boundary then passes through the
+/// vertex twice and encloses the corner between the two edges with it. Every
+/// boundary edge is shared with the neighbour that recorded the vertex, so
+/// the boundary is cut at the vertex into loops that each keep their edges: a
+/// two-vertex loop is a back-and-forth edge that the two neighbours close
+/// between themselves (dropped); a longer loop is triangulated on its own. A
+/// repeated vertex sits at the mean of its frame positions in every loop.
+/// `None` when a loop shrinks below two vertices.
+fn split_pinches(boundary: &[(usize, Vector2<f64>)]) -> Option<PinchLoops> {
+    let mut sums: HashMap<usize, (Vector2<f64>, f64)> = HashMap::new();
+    for &(vertex, at) in boundary {
+        let entry = sums.entry(vertex).or_insert((Vector2::zeros(), 0.0));
+        entry.0 += at;
+        entry.1 += 1.0;
+    }
+    let pinched = sums.values().any(|&(_, count)| count > 1.0);
+    if !pinched {
+        return Some(PinchLoops {
+            polygons: vec![boundary.to_vec()],
+            pinched,
+        });
+    }
+    let mut pending: Vec<Vec<usize>> = vec![boundary.iter().map(|(vertex, _)| *vertex).collect()];
+    let mut polygons = Vec::new();
+    while let Some(ring) = pending.pop() {
+        let mut first_seen: HashMap<usize, usize> = HashMap::new();
+        let repeat = ring.iter().enumerate().find_map(|(index, vertex)| {
+            first_seen
+                .insert(*vertex, index)
+                .map(|first| (first, index))
+        });
+        match repeat {
+            Some((first, second)) => {
+                let inner = ring[first..second].to_vec();
+                let outer = ring[..first]
+                    .iter()
+                    .chain(&ring[second..])
+                    .copied()
+                    .collect();
+                pending.push(inner);
+                pending.push(outer);
+            }
+            None if ring.len() >= 3 => polygons.push(
+                ring.into_iter()
+                    .map(|vertex| {
+                        let (sum, count) = sums[&vertex];
+                        (vertex, sum / count)
+                    })
+                    .collect(),
+            ),
+            None if ring.len() == 2 => {}
+            None => return None,
+        }
+    }
+    Some(PinchLoops { polygons, pinched })
+}
+
 /// Split every triangle at the vertices recorded inside its edges, so no
 /// vertex lies inside another triangle's edge. A split triangle keeps its slot
-/// for its first piece and appends the rest; returns the split slots and the
-/// number of triangles that needed a split but could not be split (left with
-/// a T-junction: the caller must not publish such a result). `None` when
-/// canceled.
+/// for its first piece and appends the rest. `None` when canceled.
 #[allow(clippy::needless_range_loop)] // slots are rewritten in place
 pub(super) fn conform_edges(
     state: &ClipState,
     triangles: &mut Vec<MeshTriangle>,
     position: &dyn Fn(usize) -> Vector3<f64>,
     control: &mut crate::ReconstructionControl<'_>,
-) -> Option<(Vec<usize>, usize)> {
+) -> Option<Conformance> {
     let parameter_on = |edge: EdgeKey, vertex: usize| -> Option<f64> {
         if vertex == edge.0 {
             Some(0.0)
@@ -795,6 +907,7 @@ pub(super) fn conform_edges(
     let mut split = Vec::new();
     let mut appended = Vec::new();
     let mut failures = 0;
+    let mut pinched = 0;
     for slot in 0..triangles.len() {
         if slot % 256 == 0 && control.is_canceled() {
             return None;
@@ -850,24 +963,40 @@ pub(super) fn conform_edges(
         if !inserted {
             continue;
         }
-        let polygon: Vec<Vector2<f64>> = boundary.iter().map(|(_, at)| *at).collect();
-        let Some(ears) = ear_clip(&polygon, 1.0e-12) else {
+        let Some(loops) = split_pinches(&boundary) else {
             failures += 1;
             continue;
         };
+        if loops.pinched {
+            pinched += 1;
+        }
+        let mut ears: Vec<[usize; 3]> = Vec::new();
+        let mut clipped = true;
+        for polygon in &loops.polygons {
+            let positions: Vec<Vector2<f64>> = polygon.iter().map(|(_, at)| *at).collect();
+            let Some(local) = ear_clip(&positions, 1.0e-12) else {
+                clipped = false;
+                break;
+            };
+            ears.extend(
+                local
+                    .into_iter()
+                    .map(|ear| ear.map(|corner| polygon[corner].0)),
+            );
+        }
         // A split whose pieces would be degenerate in space is a failure too.
         let degenerate = ears.iter().any(|ear| {
-            let [a, b, c] = ear.map(|corner| position(boundary[corner].0));
+            let [a, b, c] = ear.map(position);
             (b - a).cross(&(c - a)).norm() <= f64::EPSILON
         });
-        if degenerate {
+        if !clipped || ears.is_empty() || degenerate {
             failures += 1;
             continue;
         }
-        let mut pieces = ears.into_iter().map(|ear| MeshTriangle {
-            a: boundary[ear[0]].0,
-            b: boundary[ear[1]].0,
-            c: boundary[ear[2]].0,
+        let mut pieces = ears.into_iter().map(|[a, b, c]| MeshTriangle {
+            a,
+            b,
+            c,
             confidence: triangle.confidence,
         });
         triangles[slot] = pieces.next()?;
@@ -875,5 +1004,138 @@ pub(super) fn conform_edges(
         split.push(slot);
     }
     triangles.extend(appended);
-    Some((split, failures))
+    Some(Conformance {
+        split,
+        failures,
+        pinched,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    fn triangle(a: usize, b: usize, c: usize) -> MeshTriangle {
+        MeshTriangle {
+            a,
+            b,
+            c,
+            confidence: 1.0,
+        }
+    }
+
+    /// Undirected edge -> directed uses.
+    fn edge_uses(triangles: &[MeshTriangle]) -> BTreeMap<EdgeKey, Vec<(usize, usize)>> {
+        let mut uses: BTreeMap<EdgeKey, Vec<(usize, usize)>> = BTreeMap::new();
+        for t in triangles {
+            for (u, v) in [(t.a, t.b), (t.b, t.c), (t.c, t.a)] {
+                uses.entry(key(u, v)).or_default().push((u, v));
+            }
+        }
+        uses
+    }
+
+    fn conform(
+        state: &ClipState,
+        triangles: &mut Vec<MeshTriangle>,
+        positions: &[Vector3<f64>],
+    ) -> Conformance {
+        let position = |vertex: usize| positions[vertex];
+        conform_edges(
+            state,
+            triangles,
+            &position,
+            &mut crate::ReconstructionControl::new(&mut || false),
+        )
+        .expect("not canceled")
+    }
+
+    /// Triangle A=0, B=1, C=2 with its neighbours across BC (vertex 4) and
+    /// CA (vertex 5); derived vertex 3 near C is recorded inside both BC and
+    /// CA, at different image parameters (the #329 boundary
+    /// `[A, B, 3 @ (0.057, 0.943), C, 3 @ (0, 0.89)]`).
+    fn pinched_fixture(derived: Vector3<f64>) -> (ClipState, Vec<MeshTriangle>, Vec<Vector3<f64>>) {
+        let mut state = ClipState::new(3);
+        state.record(key(1, 2), 0.943, 3);
+        state.record(key(0, 2), 0.89, 3);
+        let triangles = vec![triangle(0, 1, 2), triangle(2, 1, 4), triangle(0, 2, 5)];
+        let positions = vec![
+            Vector3::new(0.0, 0.0, 0.0),
+            Vector3::new(1.0, 0.0, 0.0),
+            Vector3::new(0.0, 1.0, 0.0),
+            derived,
+            Vector3::new(1.0, 1.0, 0.0),
+            Vector3::new(-1.0, 0.5, 0.0),
+        ];
+        (state, triangles, positions)
+    }
+
+    #[test]
+    fn a_vertex_recorded_inside_two_edges_of_a_triangle_is_conformed_without_t_junctions() {
+        let (state, mut triangles, positions) = pinched_fixture(Vector3::new(0.04, 0.93, 0.01));
+        let conformance = conform(&state, &mut triangles, &positions);
+        assert_eq!(conformance.failures, 0);
+        assert_eq!(conformance.pinched, 1);
+        assert_eq!(conformance.split, vec![0, 1, 2]);
+        // The pinched triangle keeps A, B and the shared vertex; its corner C
+        // is left to the two neighbours, which now share the edge 3-C.
+        assert_eq!(triangles[0], triangle(0, 1, 3));
+        let uses = edge_uses(&triangles);
+        for (edge, directed) in &uses {
+            assert!(directed.len() <= 2, "edge {edge:?} used {directed:?}");
+            if let [first, second] = directed[..] {
+                assert_eq!(first, (second.1, second.0), "edge {edge:?} is not manifold");
+            }
+        }
+        let boundary: Vec<EdgeKey> = uses
+            .iter()
+            .filter(|(_, directed)| directed.len() == 1)
+            .map(|(edge, _)| *edge)
+            .collect();
+        assert_eq!(
+            boundary,
+            vec![key(0, 1), key(0, 5), key(1, 4), key(2, 4), key(2, 5)],
+            "only the outer boundary stays open: no vertex lies inside an edge"
+        );
+        assert!(uses.contains_key(&key(2, 3)));
+    }
+
+    #[test]
+    fn a_pinch_enclosing_more_vertices_triangulates_the_enclosed_corner() {
+        let (mut state, mut triangles, mut positions) =
+            pinched_fixture(Vector3::new(0.04, 0.93, 0.01));
+        // Vertex 6 lies inside BC between the pinch and C.
+        state.record(key(1, 2), 0.97, 6);
+        positions.push(Vector3::new(0.03, 0.97, 0.0));
+        let conformance = conform(&state, &mut triangles, &positions);
+        assert_eq!(conformance.failures, 0);
+        assert_eq!(conformance.pinched, 1);
+        let uses = edge_uses(&triangles);
+        assert!(uses.values().all(|directed| directed.len() <= 2));
+        // The enclosed corner (3, 6, C) is still covered by the triangle.
+        assert!(triangles.iter().any(|t| [t.a, t.b, t.c]
+            .iter()
+            .filter(|v| [2, 3, 6].contains(v))
+            .count()
+            == 3));
+        assert_eq!(
+            uses.values().filter(|directed| directed.len() == 1).count(),
+            5
+        );
+    }
+
+    #[test]
+    fn a_pinch_that_would_leave_a_degenerate_piece_still_fails_closed() {
+        // The derived vertex lies on AB's line in space: piece (A, B, 3) is
+        // degenerate, so the triangle counts as a failure (the owned merge is
+        // then rejected rather than published with a T-junction).
+        let (state, mut triangles, positions) = pinched_fixture(Vector3::new(0.5, 0.0, 0.0));
+        let original = triangles[0];
+        let conformance = conform(&state, &mut triangles, &positions);
+        assert_eq!(conformance.failures, 1);
+        assert_eq!(conformance.pinched, 1);
+        assert_eq!(triangles[0], original);
+        assert!(!conformance.split.contains(&0));
+    }
 }

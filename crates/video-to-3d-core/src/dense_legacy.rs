@@ -5,6 +5,13 @@ use std::{cmp::Ordering, collections::BTreeMap};
 
 const MAX_SOURCE_VIEWS: usize = 4;
 const DEPTH_HYPOTHESES: usize = 24;
+/// Sub-steps per coarse hypothesis step when refining the winning hypothesis.
+const DEPTH_REFINEMENT_STEPS: usize = 4;
+/// Preferred source baseline as a share of the reference's median landmark depth
+/// (about 7° of triangulation angle). Sources are ranked by how close their
+/// baseline is to it on a log scale, so a slow pan's dense depth is not limited
+/// to the adjacent frames' sub-pixel disparities (#138).
+const PREFERRED_SOURCE_BASELINE_RATIO: f64 = 0.12;
 const MIN_VISIBLE_SPARSE_POINTS: usize = 8;
 const PATCH_RADIUS: i32 = 1;
 const MIN_REFERENCE_CONTRAST: f64 = 14.0;
@@ -83,6 +90,7 @@ impl DenseAnalysis {
 
 #[derive(Clone, Copy)]
 struct Candidate {
+    index: usize,
     depth: f64,
     position: Vector3<f64>,
     support: usize,
@@ -222,10 +230,19 @@ pub(super) fn estimate_depth_points_with_control(
             Some((camera, frame, source_min_depth, source_max_depth))
         })
         .collect();
+    let baseline_preference = |camera: &RegisteredCamera| {
+        let ratio = (camera.camera_center() - reference.camera_center()).norm() / median_depth;
+        (ratio / PREFERRED_SOURCE_BASELINE_RATIO).ln().abs()
+    };
     sources.sort_by(|(left, _, _, _), (right, _, _, _)| {
-        left.frame_index
-            .abs_diff(reference.frame_index)
-            .cmp(&right.frame_index.abs_diff(reference.frame_index))
+        baseline_preference(left)
+            .partial_cmp(&baseline_preference(right))
+            .unwrap_or(Ordering::Equal)
+            .then_with(|| {
+                left.frame_index
+                    .abs_diff(reference.frame_index)
+                    .cmp(&right.frame_index.abs_diff(reference.frame_index))
+            })
             .then_with(|| left.frame_index.cmp(&right.frame_index))
     });
     sources.truncate(MAX_SOURCE_VIEWS);
@@ -281,19 +298,7 @@ pub(super) fn estimate_depth_points_with_control(
             }
             sampled_pixels += 1;
 
-            let mut candidates = Vec::with_capacity(DEPTH_HYPOTHESES);
-            for hypothesis in 0..DEPTH_HYPOTHESES {
-                let t = if DEPTH_HYPOTHESES == 1 {
-                    0.0
-                } else {
-                    hypothesis as f64 / (DEPTH_HYPOTHESES - 1) as f64
-                };
-                let inverse_depth =
-                    (1.0 / search_min_depth) * (1.0 - t) + (1.0 / search_max_depth) * t;
-                let depth = 1.0 / inverse_depth;
-                let position =
-                    unproject(reference, x as f64, y as f64, depth, width, height, focal);
-
+            let score = |depth: f64| -> Option<(usize, f64)> {
                 let mut source_errors = Vec::new();
                 for source in &source_views {
                     let Some(error) = patch_error(
@@ -317,15 +322,29 @@ pub(super) fn estimate_depth_points_with_control(
                     }
                 }
                 if source_errors.is_empty() {
-                    continue;
+                    return None;
                 }
                 source_errors
                     .sort_by(|left, right| left.partial_cmp(right).unwrap_or(Ordering::Equal));
+                Some((source_errors.len(), quantile(&source_errors, 0.50)))
+            };
+            let mut candidates = Vec::with_capacity(DEPTH_HYPOTHESES);
+            for hypothesis in 0..DEPTH_HYPOTHESES {
+                let depth = 1.0
+                    / hypothesis_inverse_depth(
+                        search_min_depth,
+                        search_max_depth,
+                        hypothesis as f64,
+                    );
+                let Some((support, error)) = score(depth) else {
+                    continue;
+                };
                 candidates.push(Candidate {
+                    index: hypothesis,
                     depth,
-                    position,
-                    support: source_errors.len(),
-                    error: quantile(&source_errors, 0.50),
+                    position: unproject(reference, x as f64, y as f64, depth, width, height, focal),
+                    support,
+                    error,
                 });
             }
 
@@ -359,6 +378,17 @@ pub(super) fn estimate_depth_points_with_control(
                 comparable_second.map_or(f64::INFINITY, |second| second.error - best.error);
             if ambiguity_margin < MIN_AMBIGUITY_MARGIN {
                 continue;
+            }
+            let mut best = best;
+            if let Some(depth) =
+                refine_hypothesis_depth(search_min_depth, search_max_depth, best.index, |depth| {
+                    score(depth)
+                        .and_then(|(support, error)| (support >= best.support).then_some(error))
+                })
+            {
+                best.depth = depth;
+                best.position =
+                    unproject(reference, x as f64, y as f64, depth, width, height, focal);
             }
             reciprocal_checked_points += 1;
             let reciprocal_positions = reciprocal_depth_observations(
@@ -467,6 +497,60 @@ pub(super) fn estimate_depth_points_with_control(
         grid_sites,
         point_attributes,
     }
+}
+
+/// Inverse depth of hypothesis `index` on the uniform inverse-depth sweep.
+fn hypothesis_inverse_depth(search_min_depth: f64, search_max_depth: f64, index: f64) -> f64 {
+    let t = index / (DEPTH_HYPOTHESES - 1) as f64;
+    (1.0 / search_min_depth) * (1.0 - t) + (1.0 / search_max_depth) * t
+}
+
+/// Refines a winning sweep hypothesis below the coarse hypothesis spacing.
+///
+/// The coarse sweep spaces hypotheses uniformly in inverse depth; on a small
+/// baseline one step can span several centimetres at the reference depth, so
+/// the winning hypothesis alone quantizes depth far above the mesh support
+/// tolerance. This samples `cost` at `DEPTH_REFINEMENT_STEPS` sub-steps per
+/// coarse step within one coarse step either side of the winner, then fits a
+/// parabola through the best sub-step and its neighbours. Returns the refined
+/// depth, or `None` when no sub-step has a finite cost.
+fn refine_hypothesis_depth(
+    search_min_depth: f64,
+    search_max_depth: f64,
+    best_index: usize,
+    mut cost: impl FnMut(f64) -> Option<f64>,
+) -> Option<f64> {
+    let last = (DEPTH_HYPOTHESES - 1) as f64;
+    let steps = DEPTH_REFINEMENT_STEPS as isize;
+    // Sub-steps beyond the sweep's ends are skipped, so the parabola never
+    // extrapolates past the search envelope.
+    let samples: Vec<(f64, Option<f64>)> = (-steps..=steps)
+        .map(|offset| best_index as f64 + offset as f64 / steps as f64)
+        .filter(|index| (0.0..=last).contains(index))
+        .map(|index| {
+            let inverse_depth = hypothesis_inverse_depth(search_min_depth, search_max_depth, index);
+            (inverse_depth, cost(1.0 / inverse_depth))
+        })
+        .collect();
+    let (best, _) = samples
+        .iter()
+        .enumerate()
+        .filter_map(|(position, (_, error))| error.map(|error| (position, error)))
+        .min_by(|(_, left), (_, right)| left.partial_cmp(right).unwrap_or(Ordering::Equal))?;
+    let mut inverse_depth = samples[best].0;
+    if best > 0 && best + 1 < samples.len() {
+        if let (Some(left), Some(center), Some(right)) =
+            (samples[best - 1].1, samples[best].1, samples[best + 1].1)
+        {
+            let curvature = left - 2.0 * center + right;
+            let half_step = (samples[best + 1].0 - samples[best - 1].0) * 0.5;
+            if curvature > 1.0e-9 && half_step.is_finite() {
+                let offset = (0.5 * (left - right) / curvature).clamp(-0.5, 0.5);
+                inverse_depth += offset * half_step;
+            }
+        }
+    }
+    (inverse_depth.is_finite() && inverse_depth > 0.0).then(|| 1.0 / inverse_depth)
 }
 
 /// Normalized depth-hypothesis margin: `1` without a comparable rival hypothesis.
@@ -905,16 +989,8 @@ fn estimate_single_view_depth(
         return None;
     }
 
-    let mut candidates = Vec::with_capacity(DEPTH_HYPOTHESES);
-    for hypothesis in 0..DEPTH_HYPOTHESES {
-        let t = if DEPTH_HYPOTHESES == 1 {
-            0.0
-        } else {
-            hypothesis as f64 / (DEPTH_HYPOTHESES - 1) as f64
-        };
-        let inverse_depth = (1.0 / search_min_depth) * (1.0 - t) + (1.0 / search_max_depth) * t;
-        let depth = 1.0 / inverse_depth;
-        let Some(error) = patch_error(
+    let error_at = |depth: f64| {
+        patch_error(
             reference_camera,
             source_camera,
             reference_luma,
@@ -927,15 +1003,19 @@ fn estimate_single_view_depth(
             y,
             depth,
             focal,
-        ) else {
-            continue;
-        };
-        if error <= MAX_PHOTOMETRIC_ERROR {
-            candidates.push((depth, error));
+        )
+        .filter(|error| *error <= MAX_PHOTOMETRIC_ERROR)
+    };
+    let mut candidates = Vec::with_capacity(DEPTH_HYPOTHESES);
+    for hypothesis in 0..DEPTH_HYPOTHESES {
+        let depth =
+            1.0 / hypothesis_inverse_depth(search_min_depth, search_max_depth, hypothesis as f64);
+        if let Some(error) = error_at(depth) {
+            candidates.push((hypothesis, depth, error));
         }
     }
 
-    candidates.sort_by(|(left_depth, left_error), (right_depth, right_error)| {
+    candidates.sort_by(|(_, left_depth, left_error), (_, right_depth, right_error)| {
         left_error
             .partial_cmp(right_error)
             .unwrap_or(Ordering::Equal)
@@ -945,7 +1025,11 @@ fn estimate_single_view_depth(
                     .unwrap_or(Ordering::Equal)
             })
     });
-    candidates.first().map(|(depth, _)| *depth)
+    let &(index, depth, _) = candidates.first()?;
+    Some(
+        refine_hypothesis_depth(search_min_depth, search_max_depth, index, error_at)
+            .unwrap_or(depth),
+    )
 }
 
 fn reciprocal_depth_agrees(expected: f64, estimated: f64) -> bool {
@@ -1387,6 +1471,30 @@ mod tests {
 
         let mut underconstrained = [4.0, 4.01];
         assert!(surface_depth_prediction(&mut underconstrained).is_none());
+    }
+
+    #[test]
+    fn refinement_resolves_depth_between_coarse_hypotheses() {
+        let (minimum, maximum) = (4.0, 8.0);
+        // A true inverse depth a third of the way between hypotheses 9 and 10.
+        let truth_inverse = hypothesis_inverse_depth(minimum, maximum, 9.0 + 1.0 / 3.0);
+        let cost = |depth: f64| Some(1.0e4 * (1.0 / depth - truth_inverse).powi(2));
+        let coarse = 1.0 / hypothesis_inverse_depth(minimum, maximum, 9.0);
+        let refined = refine_hypothesis_depth(minimum, maximum, 9, cost).expect("refined depth");
+        let truth = 1.0 / truth_inverse;
+        assert!((coarse - truth).abs() > 0.02, "coarse {coarse} vs {truth}");
+        assert!((refined - truth).abs() < 1.0e-6, "refined {refined} vs {truth}");
+    }
+
+    #[test]
+    fn refinement_stays_inside_the_sweep_and_needs_a_finite_cost() {
+        let (minimum, maximum) = (4.0, 8.0);
+        let last = DEPTH_HYPOTHESES - 1;
+        // The cost keeps falling beyond the far end: the refinement clamps to it.
+        let refined = refine_hypothesis_depth(minimum, maximum, last, |depth| Some(-depth))
+            .expect("refined depth");
+        assert!((refined - maximum).abs() < 1.0e-9, "refined {refined}");
+        assert_eq!(refine_hypothesis_depth(minimum, maximum, 3, |_| None), None);
     }
 
     #[test]

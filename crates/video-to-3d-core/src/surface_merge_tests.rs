@@ -1649,5 +1649,149 @@ fn a_partial_overlap_seam_preserves_the_union_without_double_coverage() {
     );
 }
 
+/// Rows of an owner finer than the lower patch: each trimmed seam triangle
+/// then offers more owner boundary vertices than a stitch may use
+/// (`MAX_SEAM_VERTICES`), so stitches cannot close the gap.
+const FINE_ROWS: [f32; 11] = [-1.0, -0.8, -0.6, -0.4, -0.2, 0.0, 0.2, 0.4, 0.6, 0.8, 1.0];
+
+/// [`trimmed_seam_fixture`] with a finer owner: the seam column of patch 1
+/// (x ∈ [-0.46, 0.04]) is still at least 80 % owned and trimmed, but no
+/// stitch covers it.
+fn unstitchable_seam_fixture() -> (SeamFixture, Vec<Vec<usize>>, Vec<Vec<usize>>) {
+    let mut fixture = SeamFixture::default();
+    let owner = push_grid(&mut fixture, &OWNER_XS, &FINE_ROWS, 5.0, 0);
+    let lower = push_grid(&mut fixture, &[-0.46, 0.04, 0.54, 1.04], &SEAM_ROWS, 5.0, 1);
+    fixture.pairs = (0..SEAM_ROWS.len())
+        .map(|row| (owner[5 * row][3], lower[row][0]))
+        .collect();
+    fixture.cameras = vec![Some(identity_camera(0.0)), Some(identity_camera(0.4))];
+    (fixture, owner, lower)
+}
+
+fn owned_merge(fixture: &SeamFixture) -> OwnedMerge {
+    merge_fused_patches_owned(
+        fixture.points.clone(),
+        fixture.triangles.clone(),
+        &fixture.membership,
+        &fixture.pairs,
+        &fixture.cameras,
+        &fixture.origins,
+    )
+    .expect("verifiable owned merge")
+}
+
+#[test]
+fn hybrid_clip_connects_a_trimmed_seam_no_stitch_covers() {
+    let (fixture, owner, lower) = unstitchable_seam_fixture();
+    // Precondition: the borrowed merge (remove and stitch only) trims the
+    // seam column and leaves the gap open.
+    let (removed, stats) = fixture.merge();
+    assert_eq!(stats.trimmed_seam_triangles, 4, "{stats:?}");
+    assert_eq!(stats.hybrid_clipped_seam_triangles, 0, "{stats:?}");
+    assert_eq!(
+        vertex_components(&removed, fixture.points.len()).0,
+        2,
+        "{stats:?}"
+    );
+
+    let output = owned_merge(&fixture);
+    let stats = &output.stats;
+    assert!(stats.hybrid_clipped_seam_triangles > 0, "{stats:?}");
+    assert_eq!(stats.hybrid_clip_failures, 0, "{stats:?}");
+    assert_eq!(
+        stats.trimmed_seam_triangles,
+        4 - stats.hybrid_clipped_seam_triangles,
+        "{stats:?}"
+    );
+    assert_eq!(stats.conformance_failures, 0, "{stats:?}");
+    // Observed points are immutable; appended ones carry lineage.
+    assert_eq!(&output.points[..fixture.points.len()], &fixture.points[..]);
+    assert_eq!(
+        output.derived_vertices.len(),
+        output.points.len() - fixture.points.len()
+    );
+    // One connected surface that tiles the observed rectangle exactly once.
+    assert_eq!(
+        vertex_components(&output.triangles, output.points.len()).0,
+        1,
+        "{stats:?}"
+    );
+    let [left, right] = [owner[0][0], lower[0][3]].map(|v| f64::from(fixture.points[v].x));
+    assert_tiles_owner_image_over(&fixture, &output.points, &output.triangles, left, right);
+    let diagnostic = stats.diagnostic(2);
+    assert!(
+        diagnostic.contains(&format!(
+            "{} trimmed seam triangle(s) whose unowned area no stitch covered (hybrid clips)",
+            stats.hybrid_clipped_seam_triangles
+        )),
+        "{diagnostic}"
+    );
+}
+
+#[test]
+fn hybrid_clipping_is_deterministic() {
+    let (fixture, _, _) = unstitchable_seam_fixture();
+    let (first, second) = (owned_merge(&fixture), owned_merge(&fixture));
+    assert_eq!(signature(&first.triangles), signature(&second.triangles));
+    assert_eq!(first.points, second.points);
+    assert_eq!(first.derived_vertices, second.derived_vertices);
+    assert_eq!(first.stats, second.stats);
+}
+
+#[test]
+fn a_stitched_seam_is_not_hybrid_clipped_and_creates_no_points() {
+    // Stitches cover the trimmed seam of the coarse fixture, so the owned
+    // merge keeps remove-and-stitch: no clip, no derived point.
+    let (fixture, owner, lower) = trimmed_seam_fixture();
+    let output = owned_merge(&fixture);
+    let stats = &output.stats;
+    assert_eq!(stats.hybrid_clipped_seam_triangles, 0, "{stats:?}");
+    assert_eq!(stats.trimmed_seam_triangles, 4, "{stats:?}");
+    assert!(stats.stitched_seam_triangles > 0, "{stats:?}");
+    assert_eq!(output.points.len(), fixture.points.len());
+    assert!(output.derived_vertices.is_empty());
+    assert_eq!(
+        vertex_components(&output.triangles, output.points.len()).0,
+        1
+    );
+    let [left, right] = [owner[0][0], lower[0][3]].map(|v| f64::from(fixture.points[v].x));
+    assert_tiles_owner_image(&fixture, &output.triangles, left, right);
+}
+
+#[test]
+fn a_hybrid_clip_that_would_mix_evidence_origins_leaves_the_seam_removed() {
+    // The owner's boundary column alternates evidence origins, so every
+    // crossing a hybrid clip would derive on an owner edge joins corners of
+    // different origins. Those clips fail closed: the seam stays removed
+    // (and trimmed), no point is derived, and the merge is still published.
+    let (mut fixture, owner, _) = unstitchable_seam_fixture();
+    for row in owner.iter().skip(1).step_by(2) {
+        fixture.origins[row[4]] = Some(crate::EvidenceOrigin::RevalidatedCompletion);
+    }
+    let output = owned_merge(&fixture);
+    let stats = &output.stats;
+    assert!(stats.hybrid_clip_failures > 0, "{stats:?}");
+    assert_eq!(
+        stats.hybrid_clipped_seam_triangles + stats.hybrid_clip_failures,
+        4,
+        "{stats:?}"
+    );
+    assert_eq!(
+        stats.trimmed_seam_triangles, stats.hybrid_clip_failures,
+        "{stats:?}"
+    );
+    for derived in &output.derived_vertices {
+        let mut origins: Vec<_> = derived
+            .source_corners
+            .iter()
+            .zip(derived.barycentric)
+            .filter(|(_, weight)| *weight > 0.0)
+            .map(|(&corner, _)| fixture.origins[corner])
+            .collect();
+        origins.dedup();
+        assert_eq!(origins.len(), 1, "{derived:?}");
+    }
+}
+
 #[path = "surface_merge_derived_acceptance_tests.rs"]
 mod derived_acceptance;

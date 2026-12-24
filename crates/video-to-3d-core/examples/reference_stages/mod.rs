@@ -620,6 +620,7 @@ fn pose_errors(cameras: &[EstimatedCamera], truth: &[Pose], alignment: &Alignmen
 fn dense_stage(inputs: &StageInputs<'_>, aligned: &Aligned<'_>) -> Value {
     let mut rows = Vec::new();
     let (mut worst_error, mut worst_coverage) = (0.0_f64, f64::INFINITY);
+    let mut worst_absolute = 0.0_f64;
     for patch in &inputs.result.reconstruction.dense.reference_patches {
         let frame = patch.reference_frame;
         let depths = aligned.depths.get(&frame).map_or(&[][..], Vec::as_slice);
@@ -634,6 +635,13 @@ fn dense_stage(inputs: &StageInputs<'_>, aligned: &Aligned<'_>) -> Value {
             .iter()
             .filter(|&&error| error <= DEPTH_TOLERANCE)
             .count();
+        let absolute_error = median(ratio.map_or_else(Vec::new, |ratio| {
+            depths
+                .iter()
+                .map(|(depth, truth)| (depth / ratio - truth).abs())
+                .collect()
+        }));
+        worst_absolute = worst_absolute.max(absolute_error.unwrap_or(f64::INFINITY));
         let sampled = patch.sampled_pixels.max(1) as f64;
         let points = depths.len();
         let median_error = median(errors);
@@ -649,6 +657,7 @@ fn dense_stage(inputs: &StageInputs<'_>, aligned: &Aligned<'_>) -> Value {
             "median_relative_depth_error": rounded(median_error),
             "coverage": round6(points as f64 / sampled),
             "accurate_coverage": round6(accurate_coverage),
+            "median_depth_error_m": rounded(absolute_error),
         }));
     }
     let any = !rows.is_empty();
@@ -664,6 +673,7 @@ fn dense_stage(inputs: &StageInputs<'_>, aligned: &Aligned<'_>) -> Value {
             "max_median_relative_depth_error": rounded(any.then_some(worst_error)),
             "min_accurate_coverage": round6(if any { worst_coverage } else { 0.0 }),
             "max_reference_scale_bias": rounded(max_bias),
+            "max_median_depth_error_m": rounded(any.then_some(worst_absolute)),
         },
         "references": rows,
     })
