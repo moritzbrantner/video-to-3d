@@ -210,6 +210,10 @@ pub(super) struct MergeStats {
     /// Triangles that needed such a split but could not be split; an owned
     /// merge with any is rejected rather than published with T-junctions.
     pub conformance_failures: usize,
+    /// Conformed triangles whose boundary pinched at one derived vertex that
+    /// neighbouring clips recorded inside two of their edges; the corner the
+    /// pinch enclosed is left to the neighbours that share its edges.
+    pub pinched_conformed_triangles: usize,
     /// Retained triangles that canonicalization re-indexed, with the corners they were
     /// triangulated over, sorted by their index in the merged triangle buffer.
     pub triangle_sources: Vec<crate::TriangleSourceCorners>,
@@ -218,7 +222,7 @@ pub(super) struct MergeStats {
 impl MergeStats {
     pub fn diagnostic(&self, support_groups: usize) -> String {
         format!(
-            "Overlapping reference patches: {} fused seam pair(s) became shared vertices ({} shared vertices, {} cross-reference triangles) and {} kept separate vertices because their endpoints carry different evidence origins; {} duplicated overlap triangle(s) were dropped in favour of the patch already meshing that surface, {} of them seam triangles owned only in part, trimming {:.2}% of the accepted mesh area; {} seam stitch triangle(s) over existing vertices closed the gaps trimmed seams left, only where the removed triangles observed the surface at the owner's depth; and {} partially overlapping triangle(s) were retained to preserve supported geometry. {} linked patch pair(s) had too few anchored overlap samples to calibrate their relative depth scale and were compared uncalibrated. {} candidate lookup(s) hit the posting bound of {} owner triangles (at most {} processed by one lookup) and {} triangle(s) exhausted the clipping budget of {} fragments; both were retained unjudged. {} of {} camera-support group(s) carry triangles, forming {} connected patch component(s). {} partially owned overlap triangle(s) and {} trimmed seam triangle(s) whose unowned area no stitch covered (hybrid clips) were clipped against their owner at the same depth into {} remainder triangle(s), deriving {} vertex(es) on owner edges with source-triangle and barycentric lineage (derived geometry, not new observations) and splitting {} triangle(s) at them so no vertex lies inside another edge; {} overlap triangle(s) could not be clipped verifiably and were kept whole, and {} hybrid clip(s) could not be verified and stayed removed. Only fusion-accepted pairs were merged; no observed vertex was created or moved, and gaps no patch observed stay open.",
+            "Overlapping reference patches: {} fused seam pair(s) became shared vertices ({} shared vertices, {} cross-reference triangles) and {} kept separate vertices because their endpoints carry different evidence origins; {} duplicated overlap triangle(s) were dropped in favour of the patch already meshing that surface, {} of them seam triangles owned only in part, trimming {:.2}% of the accepted mesh area; {} seam stitch triangle(s) over existing vertices closed the gaps trimmed seams left, only where the removed triangles observed the surface at the owner's depth; and {} partially overlapping triangle(s) were retained to preserve supported geometry. {} linked patch pair(s) had too few anchored overlap samples to calibrate their relative depth scale and were compared uncalibrated. {} candidate lookup(s) hit the posting bound of {} owner triangles (at most {} processed by one lookup) and {} triangle(s) exhausted the clipping budget of {} fragments; both were retained unjudged. {} of {} camera-support group(s) carry triangles, forming {} connected patch component(s). {} partially owned overlap triangle(s) and {} trimmed seam triangle(s) whose unowned area no stitch covered (hybrid clips) were clipped against their owner at the same depth into {} remainder triangle(s), deriving {} vertex(es) on owner edges with source-triangle and barycentric lineage (derived geometry, not new observations) and splitting {} triangle(s) at them so no vertex lies inside another edge ({} of them pinched at a vertex recorded inside two of their edges); {} overlap triangle(s) could not be clipped verifiably and were kept whole, and {} hybrid clip(s) could not be verified and stayed removed. Only fusion-accepted pairs were merged; no observed vertex was created or moved, and gaps no patch observed stay open.",
             self.fused_pairs,
             self.shared_vertices,
             self.cross_reference_triangles,
@@ -242,6 +246,7 @@ impl MergeStats {
             self.clip_pieces,
             self.derived_vertices,
             self.conformed_triangles,
+            self.pinched_conformed_triangles,
             self.unclipped_overlap_triangles,
             self.hybrid_clip_failures,
         )
@@ -1034,6 +1039,7 @@ fn merge_impl(
     // Zipper: split every edge a clip placed a vertex inside.
     let mut conformed_triangles = 0;
     let mut conformance_failures = 0;
+    let mut pinched_conformed_triangles = 0;
     if clip_state.has_records() {
         let derived_position = |vertex: usize| {
             if vertex < points.len() {
@@ -1043,14 +1049,15 @@ fn merge_impl(
                 Vector3::new(f64::from(p.x), f64::from(p.y), f64::from(p.z))
             }
         };
-        let Some((split, failures)) =
+        let Some(conformance) =
             clip::conform_edges(&clip_state, triangles, &derived_position, control)
         else {
             return Default::default();
         };
-        conformance_failures = failures;
-        conformed_triangles = split.len();
-        let split: BTreeSet<usize> = split.into_iter().collect();
+        conformance_failures = conformance.failures;
+        conformed_triangles = conformance.split.len();
+        pinched_conformed_triangles = conformance.pinched;
+        let split: BTreeSet<usize> = conformance.split.into_iter().collect();
         triangle_sources.retain(|source| !split.contains(&source.triangle));
     }
     let derived_groups: Vec<Option<usize>> =
@@ -1106,6 +1113,7 @@ fn merge_impl(
         hybrid_clip_failures,
         conformed_triangles,
         conformance_failures,
+        pinched_conformed_triangles,
         fused_pairs,
         shared_vertices,
         cross_reference_triangles,
