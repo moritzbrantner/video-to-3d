@@ -190,8 +190,9 @@ pub enum OperationState {
         attempts: u32,
         provider: Option<String>,
     },
-    /// The last attempt failed with a transient error and the attempt bound is
-    /// exhausted; a later run may retry.
+    /// The last attempt failed with a transient error and this run's attempt
+    /// bound is exhausted. Transient attempts are released from the persisted
+    /// budget, so a later run retries once the provider recovers.
     RetryableFailure { attempts: u32, message: String },
     /// Every reachable provider failed permanently or the bound is exhausted.
     Failed { attempts: u32, message: String },
@@ -232,7 +233,7 @@ impl OperationState {
                 None => format!("{operation}: succeeded after {attempts} attempt(s)"),
             },
             Self::RetryableFailure { attempts, message } => format!(
-                "{operation}: transient failure after {attempts} attempt(s): {message}"
+                "{operation}: transient failure after {attempts} attempt(s): {message}; rerun the build to retry once the provider recovers"
             ),
             Self::Failed { attempts, message } => {
                 format!("{operation}: failed after {attempts} attempt(s): {message}")
@@ -241,7 +242,7 @@ impl OperationState {
                 "{operation}: unsupported by every reachable provider after {attempts} attempt(s): {message}"
             ),
             Self::Canceled { attempts } => {
-                format!("{operation}: canceled after {attempts} attempt(s)")
+                format!("{operation}: canceled after {attempts} attempt(s); rerun the build to resume")
             }
             Self::Blocked { upstream } => format!(
                 "{operation}: blocked by incomplete upstream {}",
@@ -600,7 +601,8 @@ fn execute_wave(
 /// rejected outputs and unsupported outcomes advance to the next provider.
 /// Returns the final state, the accepted output, and the number of attempts
 /// that count against the budget (unsupported outcomes do not: no provider or
-/// build performed work).
+/// build performed work; nor do transient failures when the run ends on one,
+/// so a later run retries once the provider recovers).
 fn execute_operation(
     executor: &dyn OperationExecutor,
     cancel: &CancellationToken,
@@ -617,6 +619,8 @@ fn execute_operation(
     let mut provider_index = 0;
     let mut attempts = base.attempt;
     let mut charged = 0;
+    // Charged attempts that ended in a transient failure.
+    let mut transient = 0;
     let mut last: Option<AttemptOutcome> = None;
     // The budget bounds charged attempts; unsupported probes advance the
     // provider walk without consuming it.
@@ -680,7 +684,7 @@ fn execute_operation(
             AttemptOutcome::Canceled => {
                 return (OperationState::Canceled { attempts }, None, charged)
             }
-            AttemptOutcome::RetryableFailure(_) => {}
+            AttemptOutcome::RetryableFailure(_) => transient += 1,
             AttemptOutcome::Failed(_) | AttemptOutcome::Unsupported(_) => {
                 if providers.len() <= 1 {
                     last = Some(outcome);
@@ -693,6 +697,12 @@ fn execute_operation(
     }
     let state = match last {
         Some(AttemptOutcome::RetryableFailure(message)) => {
+            // Timeouts, exhausted quotas and interrupted downloads say nothing
+            // about the operation itself: release them so recovery is not
+            // refused as an exhausted budget. Permanent failures stay charged.
+            charged -= transient;
+            let _ =
+                lock().reserve_attempt(&base.operation.id, &base.identity, base.attempt + charged);
             OperationState::RetryableFailure { attempts, message }
         }
         Some(AttemptOutcome::Unsupported(message)) => {
@@ -786,5 +796,4 @@ pub(crate) fn artifact_id(
 }
 
 #[cfg(test)]
-#[path = "scene_runner_tests.rs"]
 mod tests;

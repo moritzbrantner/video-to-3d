@@ -1144,5 +1144,7 @@ impl HashCache {
 }
 
 #[cfg(test)]
-#[path = "scene_store_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod fault_injection_tests;

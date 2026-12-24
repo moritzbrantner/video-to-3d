@@ -118,6 +118,9 @@ pub struct ColmapTrackElement {
 }
 
 /// Reads `cameras.txt`, `images.txt`, and `points3D.txt` from a COLMAP sparse directory.
+/// Records are parsed in file order. Internal image name whitespace is preserved.
+/// The returned dataset owns its geometry. Temporary text storage scales with
+/// the longest record, including the observations for a single image.
 pub fn read_colmap_text_dir(path: impl AsRef<Path>) -> ColmapResult<ColmapDataset> {
     let path = path.as_ref();
     Ok(ColmapDataset {
@@ -128,25 +131,22 @@ pub fn read_colmap_text_dir(path: impl AsRef<Path>) -> ColmapResult<ColmapDatase
 }
 
 fn read_cameras(path: PathBuf) -> ColmapResult<Vec<ColmapCamera>> {
-    data_lines(&path)?
-        .into_iter()
-        .map(|(line_number, line)| {
-            let parts = line.split_whitespace().collect::<Vec<_>>();
-            if parts.len() < 5 {
-                return parse_error(&path, line_number, "camera line requires at least 5 fields");
-            }
-            Ok(ColmapCamera {
-                id: parse(&path, line_number, parts[0], "camera id")?,
-                raw_model: parts[1].to_string(),
-                width: parse(&path, line_number, parts[2], "camera width")?,
-                height: parse(&path, line_number, parts[3], "camera height")?,
-                params: parts[4..]
-                    .iter()
-                    .map(|value| parse(&path, line_number, value, "camera parameter"))
-                    .collect::<ColmapResult<Vec<_>>>()?,
-            })
+    read_records(&path, |line_number, line| {
+        let parts = line.split_whitespace().collect::<Vec<_>>();
+        if parts.len() < 5 {
+            return parse_error(&path, line_number, "camera line requires at least 5 fields");
+        }
+        Ok(ColmapCamera {
+            id: parse(&path, line_number, parts[0], "camera id")?,
+            raw_model: parts[1].to_string(),
+            width: parse(&path, line_number, parts[2], "camera width")?,
+            height: parse(&path, line_number, parts[3], "camera height")?,
+            params: parts[4..]
+                .iter()
+                .map(|value| parse(&path, line_number, value, "camera parameter"))
+                .collect::<ColmapResult<Vec<_>>>()?,
         })
-        .collect()
+    })
 }
 
 fn read_images(path: PathBuf) -> ColmapResult<Vec<ColmapImage>> {
@@ -162,13 +162,20 @@ fn read_images(path: PathBuf) -> ColmapResult<Vec<ColmapImage>> {
         }
 
         let metadata_line = metadata_index + 1;
-        let parts = metadata.split_whitespace().collect::<Vec<_>>();
-        if parts.len() < 10 {
-            return parse_error(
-                &path,
-                metadata_line,
-                "image metadata line requires at least 10 fields",
-            );
+        // Only the first nine fields are tokens. Rejoining a split filename
+        // would alias distinct source images containing repeated whitespace.
+        let mut parts = [""; 9];
+        let mut name = metadata;
+        for part in &mut parts {
+            let Some((field, rest)) = name.split_once(char::is_whitespace) else {
+                return parse_error(
+                    &path,
+                    metadata_line,
+                    "image metadata line requires at least 10 fields",
+                );
+            };
+            *part = field;
+            name = rest.trim_start();
         }
 
         let mut points_line = None;
@@ -193,7 +200,7 @@ fn read_images(path: PathBuf) -> ColmapResult<Vec<ColmapImage>> {
             ty: parse(&path, metadata_line, parts[6], "ty")?,
             tz: parse(&path, metadata_line, parts[7], "tz")?,
             camera_id: parse(&path, metadata_line, parts[8], "camera id")?,
-            name: parts[9..].join(" "),
+            name: name.to_owned(),
             points2d: parse_points2d(&path, points_line_number, &points)?,
         });
     }
@@ -203,10 +210,8 @@ fn read_images(path: PathBuf) -> ColmapResult<Vec<ColmapImage>> {
 
 fn parse_points2d(path: &Path, line_number: usize, line: &str) -> ColmapResult<Vec<ColmapPoint2d>> {
     let parts = line.split_whitespace().collect::<Vec<_>>();
-    if parts.is_empty() {
-        return Ok(Vec::new());
-    }
-    if parts.len() % 3 != 0 {
+    let (observations, remainder) = parts.as_chunks::<3>();
+    if !remainder.is_empty() {
         return parse_error(
             path,
             line_number,
@@ -214,89 +219,90 @@ fn parse_points2d(path: &Path, line_number: usize, line: &str) -> ColmapResult<V
         );
     }
 
-    parts
-        .as_chunks::<3>()
-        .0
-        .iter()
-        .map(|chunk| {
-            let point3d_id = if chunk[2] == "-1" {
-                None
-            } else {
-                Some(parse(path, line_number, chunk[2], "point3D id")?)
-            };
-            Ok(ColmapPoint2d {
-                xy: Vec2 {
-                    x: parse(path, line_number, chunk[0], "point2D x")?,
-                    y: parse(path, line_number, chunk[1], "point2D y")?,
-                },
-                point3d_id,
-            })
-        })
-        .collect()
+    let mut points = Vec::with_capacity(observations.len());
+    for chunk in observations {
+        let point3d_id = if chunk[2] == "-1" {
+            None
+        } else {
+            Some(parse(path, line_number, chunk[2], "point3D id")?)
+        };
+        points.push(ColmapPoint2d {
+            xy: Vec2 {
+                x: parse(path, line_number, chunk[0], "point2D x")?,
+                y: parse(path, line_number, chunk[1], "point2D y")?,
+            },
+            point3d_id,
+        });
+    }
+    Ok(points)
 }
 
 fn read_points(path: PathBuf) -> ColmapResult<Vec<ColmapPoint3d>> {
-    data_lines(&path)?
-        .into_iter()
-        .map(|(line_number, line)| {
-            let parts = line.split_whitespace().collect::<Vec<_>>();
-            if parts.len() < 8 {
-                return parse_error(
-                    &path,
-                    line_number,
-                    "point3D line requires at least 8 fields",
-                );
-            }
-            if (parts.len() - 8) % 2 != 0 {
-                return parse_error(
-                    &path,
-                    line_number,
-                    "point3D track must contain image-id/point2D-index pairs",
-                );
-            }
+    read_records(&path, |line_number, line| {
+        let parts = line.split_whitespace().collect::<Vec<_>>();
+        if parts.len() < 8 {
+            return parse_error(
+                &path,
+                line_number,
+                "point3D line requires at least 8 fields",
+            );
+        }
+        let (pairs, remainder) = parts[8..].as_chunks::<2>();
+        if !remainder.is_empty() {
+            return parse_error(
+                &path,
+                line_number,
+                "point3D track must contain image-id/point2D-index pairs",
+            );
+        }
 
-            let track = parts[8..]
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|chunk| {
-                    Ok(ColmapTrackElement {
-                        image_id: parse(&path, line_number, chunk[0], "track image id")?,
-                        point2d_index: parse(&path, line_number, chunk[1], "track point2D index")?,
-                    })
-                })
-                .collect::<ColmapResult<Vec<_>>>()?;
+        let mut track = Vec::with_capacity(pairs.len());
+        for [image_id, point_index] in pairs {
+            track.push(ColmapTrackElement {
+                image_id: parse(&path, line_number, image_id, "track image id")?,
+                point2d_index: parse(&path, line_number, point_index, "track point2D index")?,
+            });
+        }
 
-            Ok(ColmapPoint3d {
-                id: parse(&path, line_number, parts[0], "point3D id")?,
-                xyz: Vec3 {
-                    x: parse(&path, line_number, parts[1], "point3D x")?,
-                    y: parse(&path, line_number, parts[2], "point3D y")?,
-                    z: parse(&path, line_number, parts[3], "point3D z")?,
-                },
-                color: [
-                    parse(&path, line_number, parts[4], "red")?,
-                    parse(&path, line_number, parts[5], "green")?,
-                    parse(&path, line_number, parts[6], "blue")?,
-                ],
-                error: parse(&path, line_number, parts[7], "reprojection error")?,
-                track,
-            })
+        Ok(ColmapPoint3d {
+            id: parse(&path, line_number, parts[0], "point3D id")?,
+            xyz: Vec3 {
+                x: parse(&path, line_number, parts[1], "point3D x")?,
+                y: parse(&path, line_number, parts[2], "point3D y")?,
+                z: parse(&path, line_number, parts[3], "point3D z")?,
+            },
+            color: [
+                parse(&path, line_number, parts[4], "red")?,
+                parse(&path, line_number, parts[5], "green")?,
+                parse(&path, line_number, parts[6], "blue")?,
+            ],
+            error: parse(&path, line_number, parts[7], "reprojection error")?,
+            track,
         })
-        .collect()
+    })
 }
 
-fn data_lines(path: &Path) -> ColmapResult<Vec<(usize, String)>> {
-    let file = File::open(path)?;
-    BufReader::new(file)
-        .lines()
-        .enumerate()
-        .filter_map(|(index, line)| match line {
-            Ok(line) if line.trim().is_empty() || line.trim_start().starts_with('#') => None,
-            Ok(line) => Some(Ok((index + 1, line))),
-            Err(error) => Some(Err(ColmapError::Io(error))),
-        })
-        .collect()
+/// Cameras and 3D points each occupy one line. Reuse its buffer and stop at
+/// the first malformed record without retaining the rest of the text file.
+fn read_records<T>(
+    path: &Path,
+    mut parse_record: impl FnMut(usize, &str) -> ColmapResult<T>,
+) -> ColmapResult<Vec<T>> {
+    let mut reader = BufReader::new(File::open(path)?);
+    let mut records = Vec::new();
+    let mut line = String::new();
+    let mut line_number = 0;
+    loop {
+        line.clear();
+        if reader.read_line(&mut line)? == 0 {
+            return Ok(records);
+        }
+        line_number += 1;
+        let record = line.trim_start();
+        if !record.is_empty() && !record.starts_with('#') {
+            records.push(parse_record(line_number, record)?);
+        }
+    }
 }
 
 fn parse<T>(path: &Path, line: usize, value: &str, field: &str) -> ColmapResult<T>
@@ -397,6 +403,35 @@ mod tests {
             }
         );
         assert_eq!(dataset.points[0].track.len(), 2);
+    }
+
+    #[test]
+    fn keeps_distinct_image_names_with_internal_whitespace() {
+        let directory = TestDir::new("image-names");
+        write_empty_sparse_files(&directory,
+            "1  1 0 0 0 0 0 0 1 frame  1.png\r\n\r\n2\t1 0 0 0 0 0 0 1 frame 1.png\n\n3 1 0 0 0 0 0 0 1 sub/left\tview.png\n\n");
+        let dataset = read_colmap_text_dir(directory.path()).unwrap();
+        let names: Vec<_> = dataset
+            .images
+            .iter()
+            .map(|image| image.name.as_str())
+            .collect();
+        assert_eq!(names, ["frame  1.png", "frame 1.png", "sub/left\tview.png"]);
+    }
+
+    #[test]
+    fn reports_the_first_bad_record_before_reading_later_invalid_utf8() {
+        let directory = TestDir::new("first-error");
+        for file in ["cameras.txt", "points3D.txt"] {
+            write_empty_sparse_files(&directory, "");
+            let path = directory.path().join(file);
+            fs::write(&path, b"# header\r\n\ninvalid\n\xff\n").unwrap();
+            let error = read_colmap_text_dir(directory.path()).unwrap_err();
+            assert!(
+                matches!(error, ColmapError::Parse { path: ref source, line: 3, .. } if *source == path),
+                "{error}"
+            );
+        }
     }
 
     #[test]

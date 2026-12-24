@@ -222,6 +222,70 @@ pub struct SceneResource {
     /// is camera-free (generative completion must stay camera-free).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub source_frames: Vec<usize>,
+    /// Provider receipt of generated content. Only generative completion may
+    /// carry one, so provider/source provenance survives serialization and
+    /// export next to the payload it describes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation: Option<GenerationReceipt>,
+}
+
+/// Whether a generator promises byte-identical output on replay.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GenerationReproducibility {
+    Exact,
+    Approximate,
+}
+
+/// Longest free-text value a generation receipt may carry.
+pub const MAX_GENERATION_TEXT_LENGTH: usize = 512;
+
+/// Which provider operation produced a generated resource, from what request.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GenerationReceipt {
+    /// Provider-neutral operation, `<id>@<version>` (for example
+    /// `audio.model.generate@1`).
+    pub operation: String,
+    /// Adapter that executed the operation, `<id>@<version>`.
+    pub provider: String,
+    /// Model the adapter ran, `<id>@<revision>`.
+    pub model: String,
+    pub reproducibility: GenerationReproducibility,
+    /// The semantic request the content answers.
+    pub prompt: String,
+    /// Content identities of every operation input (model bundle, conditioning).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub source_inputs: Vec<ContentHash>,
+}
+
+impl GenerationReceipt {
+    fn validate(&self, owner: &str) -> Result<(), SceneProjectError> {
+        for (field, value) in [
+            ("operation", &self.operation),
+            ("provider", &self.provider),
+            ("model", &self.model),
+            ("prompt", &self.prompt),
+        ] {
+            if value.trim().is_empty()
+                || value.len() > MAX_GENERATION_TEXT_LENGTH
+                || value.chars().any(char::is_control)
+            {
+                return invalid(format!(
+                    "resource `{owner}` generation {field} must be 1..={MAX_GENERATION_TEXT_LENGTH} bytes of printable text"
+                ));
+            }
+            let versioned = value
+                .split_once('@')
+                .is_some_and(|(id, version)| !id.is_empty() && !version.is_empty());
+            if field != "prompt" && !versioned {
+                return invalid(format!(
+                    "resource `{owner}` generation {field} must be `<id>@<version>`"
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -402,6 +466,10 @@ pub struct AssembledScene {
     pub lights: Vec<SceneLight>,
     #[serde(default)]
     pub audio: Vec<AudioAnchor>,
+    /// User edits (#90) that derived this scene from an upstream one, in
+    /// declaration order. Empty for an unedited scene.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub edits: Vec<crate::scene_edit::AppliedSceneEdit>,
 }
 
 /// Which representations an asset carries and where they came from.
@@ -432,6 +500,7 @@ impl AssembledScene {
             assets: Vec::new(),
             lights: Vec::new(),
             audio: Vec::new(),
+            edits: Vec::new(),
         }
     }
 
@@ -547,6 +616,18 @@ impl AssembledScene {
             validate_confidence(&resource.id, resource.confidence)?;
             if resource.provenance.is_empty() {
                 return invalid(format!("resource `{}` declares no provenance", resource.id));
+            }
+            if let Some(generation) = &resource.generation {
+                if !resource
+                    .provenance
+                    .contains(&SceneProvenance::GenerativeCompletion)
+                {
+                    return invalid(format!(
+                        "resource `{}` has a generation receipt but no generative-completion provenance",
+                        resource.id
+                    ));
+                }
+                generation.validate(&resource.id)?;
             }
             let mut classes = BTreeSet::new();
             for provenance in &resource.provenance {
@@ -942,6 +1023,52 @@ impl AssembledScene {
                 ));
             }
         }
+
+        let mut previous = 0;
+        for record in &self.edits {
+            poll().map_err(SceneProjectError::Malformed)?;
+            if record.edit <= previous {
+                return invalid("scene edit records must be numbered in increasing order");
+            }
+            previous = record.edit;
+            validate_identifier(&record.asset)?;
+            let removed = record.action == crate::scene_edit::SceneEditAction::Remove;
+            if removed != !record.removed_assets.is_empty()
+                || removed == record.resource.is_some()
+                || (removed && !record.removed_assets.contains(&record.asset))
+            {
+                return invalid(format!(
+                    "scene edit {} is not a well-formed {:?} record",
+                    record.edit, record.action
+                ));
+            }
+            if let Some(asset) = record
+                .removed_assets
+                .iter()
+                .find(|asset| assets.contains_key(asset.as_str()))
+            {
+                return invalid(format!(
+                    "scene edit {} removed `{asset}`, which is still in the scene",
+                    record.edit
+                ));
+            }
+            // A later edit of the same object may supersede a replacement.
+            if let Some(resource) = &record.resource {
+                if resources.contains_key(resource.as_str()) {
+                    let resource = resource_of(&record.asset, resource, ResourceKind::Mesh)?;
+                    if resource
+                        .provenance
+                        .iter()
+                        .any(|provenance| provenance.requires_camera_evidence())
+                    {
+                        return invalid(format!(
+                            "scene edit {} replacement cannot claim camera-backed provenance",
+                            record.edit
+                        ));
+                    }
+                }
+            }
+        }
         Ok(())
     }
 
@@ -1018,5 +1145,4 @@ fn validate_confidence(owner: &str, confidence: Option<f32>) -> Result<(), Scene
 }
 
 #[cfg(test)]
-#[path = "scene_model_tests.rs"]
 mod tests;

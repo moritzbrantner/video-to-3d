@@ -13,50 +13,17 @@ const MAX_EXPANSION_ROUNDS: usize = 64;
 /// Known-landmark correspondences a frame needs before an expansion PnP attempt.
 const MIN_EXPANSION_CORRESPONDENCES: usize = 12;
 
-/// Seed, register, triangulate and bundle-adjust one clip segment in its own frame.
-pub(super) struct SegmentSolve {
-    pub(super) multi_view_analysis: multi_view::MultiViewAnalysis,
-    pub(super) revisits: RevisitStats,
-    pub(super) registered_views: Vec<RegisteredViewStats>,
-    pub(super) registered_cameras: Vec<CameraPose>,
-    pub(super) registered_geometry: Vec<multi_view::RegisteredCamera>,
-    pub(super) new_landmarks: Vec<multi_view::NewLandmark>,
-    pub(super) optimized_seed_points: Vec<nalgebra::Vector3<f64>>,
-    pub(super) optimized_new_landmark_positions: Vec<nalgebra::Vector3<f64>>,
-    /// Views registered by incremental expansion rather than the seed's tracks.
-    pub(super) expanded_views: usize,
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn solve_segment(
-    seed: Option<&([usize; 2], two_view::TwoViewEstimate)>,
-    keyframe_selection: &keyframe_selection::KeyframeSelection,
+/// The adjacent matches that agree with their pair's essential geometry. Tracks extend only
+/// through these, so registration does not inherit descriptor mismatches. The result covers
+/// the whole clip and is shared by all of its segment solves.
+pub(super) fn verify_adjacent_matches(
     adjacent_matches: &[Vec<FeatureMatch>],
     features: &[Vec<Feature>],
-    revisit_context: &revisit::RevisitContext<'_>,
     width: u32,
     height: u32,
     focal: f64,
-    secondary: bool,
-    control: &mut ReconstructionControl<'_>,
-) -> Result<SegmentSolve, String> {
-    let seed_landmarks = seed.map(|(seed_frames, estimate)| {
-        (
-            *seed_frames,
-            estimate
-                .points
-                .iter()
-                .enumerate()
-                .map(|(point_index, point)| multi_view::SeedLandmark {
-                    point_index,
-                    source_feature_index: point.source_feature_index,
-                })
-                .collect::<Vec<_>>(),
-        )
-    });
-    // Tracks extend only through adjacent matches that agree with that pair's
-    // essential geometry, so registration does not inherit descriptor mismatches.
-    let verified_matches: Vec<Vec<FeatureMatch>> = adjacent_matches
+) -> Vec<Vec<FeatureMatch>> {
+    adjacent_matches
         .iter()
         .enumerate()
         .map(|(pair, matches)| {
@@ -89,11 +56,53 @@ pub(super) fn solve_segment(
                 _ => matches.clone(),
             }
         })
-        .collect();
-    let adjacent_matches = verified_matches.as_slice();
+        .collect()
+}
+
+/// Seed, register, triangulate and bundle-adjust one clip segment in its own frame.
+pub(super) struct SegmentSolve {
+    pub(super) multi_view_analysis: multi_view::MultiViewAnalysis,
+    pub(super) revisits: RevisitStats,
+    pub(super) registered_views: Vec<RegisteredViewStats>,
+    pub(super) registered_cameras: Vec<CameraPose>,
+    pub(super) registered_geometry: Vec<multi_view::RegisteredCamera>,
+    pub(super) new_landmarks: Vec<multi_view::NewLandmark>,
+    pub(super) optimized_seed_points: Vec<nalgebra::Vector3<f64>>,
+    pub(super) optimized_new_landmark_positions: Vec<nalgebra::Vector3<f64>>,
+    /// Views registered by incremental expansion rather than the seed's tracks.
+    pub(super) expanded_views: usize,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn solve_segment(
+    seed: Option<&([usize; 2], two_view::TwoViewEstimate)>,
+    keyframe_selection: &keyframe_selection::KeyframeSelection,
+    verified_matches: &[Vec<FeatureMatch>],
+    features: &[Vec<Feature>],
+    revisit_context: &revisit::RevisitContext<'_>,
+    width: u32,
+    height: u32,
+    focal: f64,
+    secondary: bool,
+    control: &mut ReconstructionControl<'_>,
+) -> Result<SegmentSolve, String> {
+    let seed_landmarks = seed.map(|(seed_frames, estimate)| {
+        (
+            *seed_frames,
+            estimate
+                .points
+                .iter()
+                .enumerate()
+                .map(|(point_index, point)| multi_view::SeedLandmark {
+                    point_index,
+                    source_feature_index: point.source_feature_index,
+                })
+                .collect::<Vec<_>>(),
+        )
+    });
     let mut multi_view_analysis = multi_view::analyze(
         keyframe_selection,
-        adjacent_matches,
+        verified_matches,
         seed_landmarks
             .as_ref()
             .map(|(seed_frames, landmarks)| (*seed_frames, landmarks.as_slice())),
@@ -257,6 +266,7 @@ pub(super) fn solve_segment(
             });
         }
     }
+    let mut triangulations = multi_view::TriangulationCache::default();
     let mut expanded_views = 0;
     // Incremental expansion (#230): frames the seed's tracks cannot reach register
     // against landmarks triangulated from the cameras registered so far, round by
@@ -267,13 +277,14 @@ pub(super) fn solve_segment(
         let segment_frames = keyframe_selection.segment_keyframes(seed_frames[0]);
         for _round in 0..MAX_EXPANSION_ROUNDS {
             control.check()?;
-            let landmarks = multi_view::triangulate_new_landmarks(
+            let landmarks = multi_view::triangulate_new_landmarks_cached(
                 &multi_view_analysis,
                 &registered_geometry,
                 features,
                 width,
                 height,
                 focal,
+                &mut triangulations,
             )
             .landmarks;
             let registered: HashSet<usize> = registered_geometry
@@ -353,13 +364,14 @@ pub(super) fn solve_segment(
     registered_cameras.sort_by_key(|camera| camera.frame_index);
     registered_geometry.sort_by_key(|camera| camera.frame_index);
 
-    let new_landmark_analysis = multi_view::triangulate_new_landmarks(
+    let new_landmark_analysis = multi_view::triangulate_new_landmarks_cached(
         &multi_view_analysis,
         &registered_geometry,
         features,
         width,
         height,
         focal,
+        &mut triangulations,
     );
     multi_view_analysis.stats.new_landmarks = new_landmark_analysis.stats.clone();
     let mut new_landmarks = new_landmark_analysis.landmarks;

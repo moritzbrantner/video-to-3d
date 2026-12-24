@@ -17,7 +17,12 @@ use crate::scene_artifacts::KeyframesArtifact;
 use crate::scene_project::ContentHash;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+mod frame_tracks;
 mod passes;
+pub use frame_tracks::{
+    frame_detections_document, FrameDetectionRequest, FrameDetections, FrameProvider,
+    FRAME_TRACK_IOU, FRAME_TRACK_MAX_GAP, FRAME_WEAK_MASK,
+};
 
 pub const SEMANTIC_INVENTORY_SCHEMA_VERSION: u32 = 1;
 
