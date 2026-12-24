@@ -254,6 +254,7 @@ pub fn apply_edits(
                     provenance: vec![*provenance],
                     confidence: None,
                     source_frames: Vec::new(),
+                    generation: None,
                 });
                 let target = scene
                     .assets
