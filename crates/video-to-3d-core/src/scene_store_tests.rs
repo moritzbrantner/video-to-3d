@@ -308,6 +308,7 @@ fn reconciled_stale_artifacts_release_their_output_reservations() {
             max_attempts: 1,
             vocabulary: None,
             corrections: None,
+            edits: Vec::new(),
         });
     manifest
         .operations
@@ -375,6 +376,7 @@ fn a_stale_file_at_the_bake_directory_is_removed_when_released() {
             max_attempts: 1,
             vocabulary: None,
             corrections: None,
+            edits: Vec::new(),
         });
     manifest
         .operations
@@ -451,6 +453,7 @@ fn stale_artifacts_whose_sidecars_obstruct_a_bake_are_released() {
             max_attempts: 1,
             vocabulary: None,
             corrections: None,
+            edits: Vec::new(),
         });
     // Changing the declaration makes ingest stale.
     manifest
@@ -483,6 +486,7 @@ fn bake_declaration() -> crate::scene_project::OperationDeclaration {
         max_attempts: 1,
         vocabulary: None,
         corrections: None,
+        edits: Vec::new(),
     }
 }
 

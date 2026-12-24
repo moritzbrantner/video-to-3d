@@ -56,6 +56,7 @@ const USAGE: &str = "usage:
   video-to-3d accept <project.json> [<project.json>...]
   video-to-3d detect <keyframes.json> [object labels...]
   video-to-3d provider-benchmark <runs.json>
+  video-to-3d native-provider <parity.json> <real-video-corpus.json>
   video-to-3d learned-surface <keyframes.json> <predictions.json> <output.glb> [--registration registered.json] [inventory.json]
   video-to-3d object-library <object-directory> <output.glb>
   video-to-3d complete-scene <observed.glb> <object-directory> <completed.glb>
@@ -64,6 +65,7 @@ const USAGE: &str = "usage:
   video-to-3d audio-request <scene.json> <request.json> [--objects <id,id,...>]
   video-to-3d attach-audio <scene.json> <request.json> <results.json> <project-root> <output-scene.json>
   video-to-3d review <project.json> <corrections.json>
+  video-to-3d edit <project.json> <edits.json> | --undo
   video-to-3d status <project.json>
   video-to-3d inspect <project.json>
   video-to-3d export <project.json> --target web|glb [--scene-mode completed|observed] [--audio include|omit]
@@ -138,6 +140,34 @@ fn provider_benchmark(path: &std::path::Path) -> Outcome {
     Ok((
         json!({ "command": "provider-benchmark", "report": report }),
         exit,
+    ))
+}
+
+/// Pick the preferred native provider from a Rust/COLMAP parity record measured on
+/// the corpus's first-release videos (#204). Rust wins only at parity on all of them.
+fn native_provider(record: &std::path::Path, corpus: &std::path::Path) -> Outcome {
+    use video_to_3d_core::native_provider::{prefer, ParityLimits};
+    let read = |path: &std::path::Path| {
+        std::fs::read_to_string(path).map_err(|e| (format!("{}: {e}", path.display()), Exit::Usage))
+    };
+    let record =
+        serde_json::from_str(&read(record)?).map_err(|e| (e.to_string(), Exit::InvalidProject))?;
+    let corpus: Value =
+        serde_json::from_str(&read(corpus)?).map_err(|e| (e.to_string(), Exit::InvalidProject))?;
+    let required: Vec<String> = corpus["subsets"]["first-release"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|id| id.as_str().map(String::from))
+        .collect();
+    let preference = prefer(&record, &required, ParityLimits::default())
+        .map_err(|e| (e, Exit::InvalidProject))?;
+    eprintln!("{:?}: {}", preference.provider, preference.reason);
+    let preference =
+        serde_json::to_value(preference).map_err(|e| (e.to_string(), Exit::Internal))?;
+    Ok((
+        json!({ "command": "native-provider", "preference": preference }),
+        Exit::Success,
     ))
 }
 
@@ -237,6 +267,127 @@ fn review(manifest_path: &std::path::Path, corrections: &std::path::Path) -> Out
     ))
 }
 
+/// Records semantic scene edits (#90) in the manifest, or with `--undo`
+/// withdraws the most recent one. Reconstruction and assembly keep their
+/// identity, so the next `build` reuses them and recomputes only the edit and
+/// its consumers, which are listed. Replacement meshes omitting a content
+/// hash are pinned to the file's current bytes.
+fn edit(manifest_path: &std::path::Path, source: EditSource) -> Outcome {
+    use video_to_3d_core::scene_edit::{SceneEdit, SceneEditsDocument};
+    use video_to_3d_core::scene_project::ContentHash;
+    let (store, mut manifest) = open(manifest_path)?;
+    let before = manifest.operation_identities().map_err(project_error)?;
+    let (operation, result) = match source {
+        EditSource::Undo => {
+            let (operation, edit) = manifest.undo_scene_edit().map_err(project_error)?;
+            let edit = serde_json::to_value(edit).map_err(|e| (e.to_string(), Exit::Internal))?;
+            (operation, json!({ "undone": edit }))
+        }
+        EditSource::Document(path) => {
+            let document =
+                std::fs::read_to_string(path).map_err(|e| (e.to_string(), Exit::Usage))?;
+            let mut edits = SceneEditsDocument::from_json(&document)
+                .map_err(|e| (e, Exit::InvalidProject))?
+                .edits;
+            for edit in &mut edits {
+                if let SceneEdit::Replace {
+                    mesh, content_hash, ..
+                } = edit
+                {
+                    if content_hash.is_none() {
+                        let bytes = std::fs::read(store.resolve(mesh)).map_err(|e| {
+                            (
+                                format!("cannot read `{}`: {e}", mesh.as_str()),
+                                Exit::InvalidProject,
+                            )
+                        })?;
+                        *content_hash = Some(ContentHash::of_bytes(&bytes));
+                    }
+                }
+            }
+            let count = edits.len();
+            let operation = manifest.edit_scene(edits).map_err(project_error)?;
+            check_edits(&store, &manifest, &before, &operation)?;
+            (operation, json!({ "edits": count }))
+        }
+    };
+    let after = manifest.operation_identities().map_err(project_error)?;
+    store.save_manifest(&manifest).map_err(project_error)?;
+    let invalidated: Vec<&String> = after
+        .iter()
+        .filter(|(id, identity)| before.get(*id) != Some(*identity))
+        .map(|(id, _)| id)
+        .collect();
+    let declared = manifest
+        .operations
+        .iter()
+        .find(|declaration| declaration.id == operation)
+        .map_or(0, |declaration| declaration.edits.len());
+    let mut output = json!({
+        "command": "edit",
+        "edit_operation": operation,
+        "declared_edits": declared,
+        "invalidated_operations": invalidated,
+    });
+    for (key, value) in result.as_object().into_iter().flatten() {
+        output[key] = value.clone();
+    }
+    Ok((output, Exit::Success))
+}
+
+/// Applies the declared edits to the recorded upstream scene, when there is a
+/// current one, so edits that do not fit fail now instead of at the next
+/// build. Nothing is written.
+fn check_edits(
+    store: &ProjectStore,
+    manifest: &SceneProjectManifest,
+    identities: &BTreeMap<String, video_to_3d_core::scene_project::ContentHash>,
+    operation: &str,
+) -> Result<(), (String, Exit)> {
+    use video_to_3d_core::scene_project::{ContentHash, OperationInput, ProjectPath};
+    let declaration = manifest
+        .operations
+        .iter()
+        .find(|declaration| declaration.id == operation)
+        .ok_or_else(|| ("edit operation vanished".to_owned(), Exit::Internal))?;
+    let [OperationInput::Operation(upstream)] = declaration.inputs.as_slice() else {
+        return Ok(());
+    };
+    let Some(record) = manifest.artifacts.iter().find(|artifact| {
+        artifact.produced_by == *upstream
+            && Some(&artifact.operation_identity) == identities.get(upstream)
+    }) else {
+        return Ok(());
+    };
+    let scene = std::fs::read_to_string(store.resolve(&record.path))
+        .map_err(|e| e.to_string())
+        .and_then(|document| AssembledScene::from_json(&document).map_err(|e| e.to_string()))
+        .map_err(|e| (e, Exit::InvalidProject))?;
+    let mut verify = |number: usize, asset: &str, mesh: &ProjectPath, hash: &ContentHash| {
+        let bytes = std::fs::read(store.resolve(mesh))
+            .map_err(|e| format!("cannot read `{}`: {e}", mesh.as_str()))?;
+        if ContentHash::of_bytes(&bytes) != *hash {
+            return Err(format!(
+                "`{}` does not match the content hash pinned by the edit",
+                mesh.as_str()
+            ));
+        }
+        // Where the build will copy it; nothing is written here.
+        ProjectPath::new(format!(
+            "artifacts/native/{operation}/{asset}-edit-{number}.glb"
+        ))
+        .map_err(|e| e.to_string())
+    };
+    video_to_3d_core::scene_edit::apply_edits(&scene, &declaration.edits, &mut verify)
+        .map(|_| ())
+        .map_err(|e| (e, Exit::InvalidProject))
+}
+
+enum EditSource<'a> {
+    Document(&'a std::path::Path),
+    Undo,
+}
+
 fn dispatch(args: &[String]) -> Outcome {
     let usage = |message: &str| Err((message.to_owned(), Exit::Usage));
     let Some(command) = args.first() else {
@@ -326,10 +477,19 @@ fn dispatch(args: &[String]) -> Outcome {
             _ => usage("colmap-surface needs keyframes.json, registered.json, depth grids, a GLB destination and optionally an inventory"),
         },
         "provider-benchmark" if options.is_empty() => provider_benchmark(&manifest),
+        "native-provider" => match options {
+            [corpus] => native_provider(&manifest, corpus.as_ref()),
+            _ => usage("native-provider needs parity.json and real-video-corpus.json"),
+        },
         "detect" => detect(&manifest, options),
         "review" => match options {
             [corrections] => review(&manifest, corrections.as_ref()),
             _ => usage("review needs one corrections.json"),
+        },
+        "edit" => match options {
+            [flag] if flag == "--undo" => edit(&manifest, EditSource::Undo),
+            [edits] => edit(&manifest, EditSource::Document(edits.as_ref())),
+            _ => usage("edit needs one edits.json or --undo"),
         },
         "build" => {
             let jobs = match options {
@@ -661,7 +821,7 @@ fn inspect(manifest_path: &std::path::Path) -> Outcome {
                 "path": artifact.path.as_str(),
                 "content_hash": artifact.content_hash.as_str(),
             });
-            if artifact.kind == ArtifactKind::AssembledScene
+            if is_final_scene(manifest, artifact)
                 && artifact.operation_identity == identities[&operation.id]
             {
                 scene = scene_summary(&store, artifact.path.as_str(), &artifact.path);
@@ -724,7 +884,7 @@ fn scene_summary(
             })
         })
         .collect();
-    json!({ "path": label, "unit": scene.frame.unit, "assets": assets })
+    json!({ "path": label, "unit": scene.frame.unit, "assets": assets, "edits": scene.edits })
 }
 
 fn export_error(error: ExportError) -> (String, Exit) {
@@ -735,6 +895,19 @@ fn export_error(error: ExportError) -> (String, Exit) {
         ExportError::Io(_) => Exit::Internal,
     };
     (error.to_string(), exit)
+}
+
+/// An assembled scene no `scene_edit` derives another scene from: the
+/// edited scene when edits are declared, else the assembly itself.
+fn is_final_scene(manifest: &SceneProjectManifest, artifact: &ArtifactRecord) -> bool {
+    use video_to_3d_core::scene_project::{OperationInput, OperationKind};
+    artifact.kind == ArtifactKind::AssembledScene
+        && !manifest.operations.iter().any(|operation| {
+            operation.kind == OperationKind::SceneEdit
+                && operation
+                    .inputs
+                    .contains(&OperationInput::Operation(artifact.produced_by.clone()))
+        })
 }
 
 /// Shared export precondition: a complete build with one current scene.
@@ -765,7 +938,7 @@ fn current_scene(
         .verified
         .artifacts
         .iter()
-        .filter(|artifact| artifact.kind == ArtifactKind::AssembledScene)
+        .filter(|artifact| is_final_scene(&status.verified, artifact))
         .cloned()
         .collect::<Vec<_>>();
     let [artifact] = artifacts.as_slice() else {
