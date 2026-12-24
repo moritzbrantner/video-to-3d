@@ -515,6 +515,21 @@ pub fn validate_semantic_inventory(value: JsValue) -> Result<(), JsValue> {
         .map_err(|error| JsValue::from_str(&error))
 }
 
+/// The default room vocabulary the semantic providers prompt with (#60).
+#[wasm_bindgen]
+pub fn default_semantic_vocabulary() -> Vec<String> {
+    video_to_3d_core::semantic_inventory::default_room_vocabulary()
+}
+
+/// Build the versioned semantic inventory from in-browser per-frame
+/// detections (#214, a JSON `FrameDetectionRequest`): core links tracks,
+/// records gaps and validates. Returns the artifact JSON.
+#[wasm_bindgen]
+pub fn semantic_inventory_from_frame_detections(request: &str) -> Result<String, JsValue> {
+    video_to_3d_core::semantic_inventory::frame_detections_document(request)
+        .map_err(|error| JsValue::from_str(&error))
+}
+
 /// Apply user corrections (a JSON list of `SemanticCorrection`) to provider
 /// object detections with the core review semantics (#72). Returns JSON
 /// `[corrections, inventory]`: the versioned corrections document, bound to

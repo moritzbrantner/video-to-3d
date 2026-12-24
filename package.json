@@ -17,6 +17,7 @@
     "room": "python3 tools/gaussian-splat/automatic/run.py",
     "reconstruct": "bun scripts/video-to-scene.ts",
     "test:browser-contract": "bun scripts/test-browser-contract.ts",
+    "test:browser-objects-real": "bun scripts/test-browser-objects-real.ts",
     "test:learned-provider-contract": "bun scripts/test-learned-provider-contract.ts",
     "test:scripts": "bun test ./scripts --path-ignore-patterns '**/video-to-scene.test.ts'",
     "test:texture-projection": "bun scripts/test-texture-projection.ts",
