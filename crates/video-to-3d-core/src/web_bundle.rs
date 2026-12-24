@@ -683,5 +683,4 @@ pub fn verify_web_bundle(directory: &Path) -> Result<VerifiedWebBundle, ExportEr
 }
 
 #[cfg(test)]
-#[path = "web_bundle_tests.rs"]
 mod tests;

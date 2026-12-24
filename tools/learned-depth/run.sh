@@ -11,8 +11,30 @@ cache="${XDG_CACHE_HOME:-$HOME/.cache}/video-to-3d"
 python=${MAPANYTHING_PYTHON:-${MAPANYTHING_VENV:-$cache/mapanything-venv}/bin/python}
 binary=${VIDEO_TO_3D_CLI:-"$root/target/release/video-to-3d"}
 profile=${VIDEO_TO_3D_LEARNED_DEPTH:-int8}
+case $profile in
+  int8 | bf16 | da3-base | dvlt) ;;
+  *)
+    echo "VIDEO_TO_3D_LEARNED_DEPTH must be int8, bf16, da3-base or dvlt, not $profile" >&2
+    exit 1
+    ;;
+esac
+case ${VIDEO_TO_3D_LEARNED_WINDOWS:-0} in
+  0 | 1) ;;
+  *)
+    echo "VIDEO_TO_3D_LEARNED_WINDOWS must be 0 or 1, not $VIDEO_TO_3D_LEARNED_WINDOWS" >&2
+    exit 1
+    ;;
+esac
+if [ ! -x "$python" ] && [ -n "${MAPANYTHING_PYTHON:-}" ]; then
+  echo "MAPANYTHING_PYTHON names $python, which is not an executable file" >&2
+  exit 1
+fi
 if [ ! -x "$python" ]; then
   echo "Local learned preview unavailable. Run scripts/setup_mapanything.sh to install the optional runtime." >&2
+  exit 1
+fi
+if [ ! -x "$binary" ] && [ -n "${VIDEO_TO_3D_CLI:-}" ]; then
+  echo "VIDEO_TO_3D_CLI names $binary, which is not an executable file" >&2
   exit 1
 fi
 if [ ! -x "$binary" ]; then

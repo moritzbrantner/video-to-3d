@@ -925,5 +925,4 @@ fn placed_transform(
 }
 
 #[cfg(test)]
-#[path = "object_placement_tests.rs"]
 mod tests;

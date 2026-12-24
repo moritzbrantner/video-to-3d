@@ -59,7 +59,7 @@ function nextPresentedMediaTime(video: FrameCallbackVideo): Promise<number | nul
   });
 }
 
-/** Read the decoded frame directly when a paused seek does not trigger a compositor callback. */
+/** Media time of the frame the element holds now; a paused seek need not present it. */
 function decodedFrameTime(video: HTMLVideoElement): number | null {
   if (typeof VideoFrame === "undefined") return null;
   try {
@@ -71,6 +71,24 @@ function decodedFrameTime(video: HTMLVideoElement): number | null {
     // Older implementations can expose VideoFrame without supporting a video element source.
     return null;
   }
+}
+
+/** Readings of one frame differ by rounding only: far less than any frame lasts. */
+const SAME_FRAME_SECONDS = 0.001;
+
+/**
+ * Media time of the frame shown after seeking to `seek`. Under load a presentation
+ * callback can still belong to the seek before, and some browsers give the decoded
+ * frame no usable timestamp, so the reading clearly nearer to the seek position counts.
+ */
+export function shownFrameTime(
+  seek: number,
+  presented: number | null,
+  decoded: number | null,
+): number | null {
+  if (presented === null || decoded === null) return presented ?? decoded;
+  const decodedIsNearer = Math.abs(decoded - seek) + SAME_FRAME_SECONDS < Math.abs(presented - seek);
+  return decodedIsNearer ? decoded : presented;
 }
 
 export async function sampleVideo(
@@ -116,7 +134,7 @@ export async function sampleVideoWithInfo(
         const presented = nextPresentedMediaTime(video as FrameCallbackVideo);
         video.currentTime = time;
         await waitFor(video, "seeked");
-        decodedTime = (await presented) ?? decodedFrameTime(video);
+        decodedTime = shownFrameTime(time, await presented, decodedFrameTime(video));
       }
 
       context.drawImage(video, 0, 0, plan.analysisWidth, plan.analysisHeight);

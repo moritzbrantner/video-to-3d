@@ -162,7 +162,7 @@ Sources seeded into this atlas:
       - [x] The native semantic_inventory operation records validated, provider-neutral semantic evidence from a local sidecar — test: crates/video-to-3d-cli/tests/semantic_inventory_native.rs::local_provider_records_validated_evidence_with_receipt_and_reuse
       - [x] Without a usable provider the operation records an honest unavailable result and the observation-only build completes — test: crates/video-to-3d-cli/tests/semantic_inventory_native.rs::missing_sidecar_records_unavailable_evidence_and_build_stays_usable
       - [ ] In-process ONNX inference in Rust (#216)
-      - [ ] In-browser WebGPU / ONNX Runtime Web inference (#214)
+      - [x] In-browser WebGPU inference (Transformers.js, pinned Grounding DINO tiny + SAM 2.1 small ONNX) produces Rust-validated per-frame evidence with Rust-linked tracks, reuses cached weights, and reports unavailable without a hardware adapter (#214) — test: crates/video-to-3d-core/src/semantic_inventory/frame_tracks.rs, scripts/test-browser-objects-real.ts
 
   - **8.9** Local clean-plate provider.
     - **8.9.1** [decision] Owner answer on #64 (2026-10-17): clean plates (object removal) use **LaMa (big-lama)**, Apache-2.0, run locally under 4.1.1, in a GPU or CPU sidecar. video-to-3d builds this now as a Rust operation plus a local sidecar. Its contract is shaped so that asset-tooling#182 can wrap it later without changing consumers. Clean plates are generated or edited appearance, never observed evidence. Original frames stay immutable and remain the validation source (5.2, 2.3).

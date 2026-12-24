@@ -34,6 +34,7 @@ import {
 } from "../src/surfaceMaterials";
 import { assessReadiness, type ReadinessReport } from "../src/readiness";
 import { sampleVideoWithInfo } from "../src/video";
+import { assertSameFrames, detectInBrowser } from "../src/browserObjects";
 import { completeLocalScene, detectInLocalStudio, estimateStudioSurface, localStudio, needsLearnedSurface, reconstructLocalObjects, reconstructStudioFrames, type CatalogReview, type OutlineReview, type ObjectModels as ModelRun } from "../src/localObjects";
 import { catalogCameraView, sceneCameraView, type CameraView } from "../src/sourceView";
 import { DEFAULT_SAMPLING_FPS, MAX_SAMPLED_FRAMES, MAX_SAMPLING_FPS } from "../src/videoSampling";
@@ -64,6 +65,7 @@ type VideoRun = {
   objectInventory: ImportedInventory | null;
   detectingObjects: boolean;
   detectionError: string;
+  detectionProgress?: string;
   cameraRegistration: string;
   reconstruction: ReconstructionResult | null;
   error: string;
@@ -426,6 +428,27 @@ export default function Home() {
     }
   }
 
+  /** In-browser Grounding DINO + SAM 2.1 on the run's own sampled frames (#214). */
+  async function detectObjectsInBrowser(run: VideoRun) {
+    if (!run.file || run.detectingObjects) { return; }
+    updateRun(run.id, { detectingObjects: true, detectionError: "", detectionProgress: "Decoding the sampled frames again…" });
+    try {
+      const { frames } = await sampleVideoWithInfo(run.file, {
+        framesPerSecond: run.samplingFps, maxFrames: run.frameCap ?? undefined, profile: "browser",
+      });
+      const previews = await previewFrames(frames);
+      assertSameFrames(previews, run.frames);
+      const json = await detectInBrowser(frames, previews.map((frame) => frame.contentHash),
+        (detectionProgress) => updateRun(run.id, { detectionProgress }));
+      await importObjectInventory(run, await readInventory(json, run.frames));
+    } catch (cause) {
+      const message = cause instanceof Error ? cause.message : String(cause);
+      updateRun(run.id, { detectionError: `In-browser object detection failed. ${message}` });
+    } finally {
+      updateRun(run.id, { detectingObjects: false, detectionProgress: undefined });
+    }
+  }
+
   async function exportTexturedSurface(run: VideoRun, action: "completed" | "observed" | "preview" = "completed") {
     if (!run.reconstruction || run.materialExport?.busy || run.detectingObjects || run.generating) return;
     if (action === "completed" && run.scenePreview) {
@@ -781,7 +804,8 @@ export default function Home() {
         <ObjectDetections key={activeRun.id} frames={frames} imported={activeRun.objectInventory}
           frameIndex={selectedFrameIndex} onSelectFrame={setSelectedFrameIndex}
           busy={activeRun.materialExport?.busy === true || activeRun.generating} detecting={activeRun.detectingObjects}
-          detectionError={activeRun.detectionError}
+          detectionError={activeRun.detectionError} detectionProgress={activeRun.detectionProgress}
+          onDetect={localStudio() || !activeRun.file || !activeRun.reconstruction ? undefined : () => void detectObjectsInBrowser(activeRun)}
           onSave={() => {
             if (activeRun.objectInventory) {
               downloadFile(new Blob([activeRun.objectInventory.json], { type: "application/json" }),

@@ -1,16 +1,23 @@
 //! Verify external geometric or learned depth against another registered view, then pass the retained
 //! reference grids to the shared topology, provenance, material and GLB exporters.
 use crate::multi_view::RegisteredCamera;
-use crate::registered_sparse::RegisteredSparseInput;
+use crate::registered_sparse::{RegisteredSparseInput, COLMAP_VERSION};
 use crate::surface_materials::{bake_verified_grids, ReferenceImage, SeamProjection};
 use crate::textured_glb::{build_textured_surface, CameraProviderMetadata, GridCalibration};
 use crate::*;
 pub use learned::{export_learned, LearnedDepth};
-use nalgebra::Vector3;
-use serde::{Deserialize, Serialize};
+use report::surface_topology;
+pub use report::{
+    FusionDiagnostics, MeshingFunnel, Preview, SurfaceDiagnostics, SurfaceReport, SurfaceTopology,
+    VerificationFunnel, WindowDiagnostics, SMALL_ISLAND_TRIANGLES,
+};
+use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
+use verification::{verified_union, verify_patch, View};
 
 mod learned;
+mod report;
+mod verification;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -47,378 +54,6 @@ impl Grid {
             self.photometric.as_ref().map_or(0., |p| p[index])
         }
     }
-}
-
-#[derive(Serialize)]
-pub struct SurfaceReport {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub preview: Option<Preview>,
-
-    pub registered_views: usize,
-    pub reference_views: usize,
-    pub verified_points: usize,
-    pub triangles: usize,
-    pub textured_triangles: usize,
-    pub object_surfaces: usize,
-    pub object_triangles: usize,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub catalog: Vec<crate::object_catalog::Match>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub outlines: Vec<crate::multi_view_objects::outlines::Outline>,
-    #[serde(skip)]
-    pub outline_glb: Option<Vec<u8>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub outline_error: Option<String>,
-    #[serde(skip)]
-    pub catalog_glb: Option<Vec<u8>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub catalog_error: Option<String>,
-    /// Where accepted geometry was lost on its way from depth samples to the exported surface.
-    pub diagnostics: SurfaceDiagnostics,
-}
-
-/// Initial camera for a standalone learned preview in its own coordinate system.
-#[derive(Serialize)]
-pub struct Preview {
-    anchored: bool,
-    camera: EvidenceCamera,
-    focal_pixels: f64,
-    depth: f64,
-}
-
-/// Stage funnel for one export. Counts are deterministic for identical inputs.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
-pub struct SurfaceDiagnostics {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub learned_windows: Option<WindowDiagnostics>,
-    /// Whether every depth map carried per-sample provider confidence.
-    pub model_confidence: bool,
-    /// Reference-grid depth samples checked against each supporting source view.
-    pub verification: VerificationFunnel,
-    pub meshing: MeshingFunnel,
-    pub topology: SurfaceTopology,
-    pub fusion: FusionDiagnostics,
-    /// The verification check that rejected the most reference samples.
-    pub dominant_rejection: Option<&'static str>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub struct WindowDiagnostics {
-    pub batches: usize,
-    pub predictions: usize,
-    pub unique_frames: usize,
-}
-
-/// One reference sample is counted once per source view that attempted to verify it.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
-pub struct VerificationFunnel {
-    pub reference_samples: usize,
-    pub missing_reference_depth: usize,
-    pub insufficient_parallax: usize,
-    pub behind_source: usize,
-    pub outside_source: usize,
-    pub missing_source_depth: usize,
-    pub depth_disagreement: usize,
-    pub color_disagreement: usize,
-    pub accepted: usize,
-    /// Accepted samples that the learned provider itself scored below one half.
-    /// Always zero when the provider reports no per-sample confidence.
-    pub accepted_low_model_confidence: usize,
-}
-
-impl VerificationFunnel {
-    fn add(&mut self, other: &Self) {
-        self.accepted_low_model_confidence += other.accepted_low_model_confidence;
-        self.reference_samples += other.reference_samples;
-        self.missing_reference_depth += other.missing_reference_depth;
-        self.insufficient_parallax += other.insufficient_parallax;
-        self.behind_source += other.behind_source;
-        self.outside_source += other.outside_source;
-        self.missing_source_depth += other.missing_source_depth;
-        self.depth_disagreement += other.depth_disagreement;
-        self.color_disagreement += other.color_disagreement;
-        self.accepted += other.accepted;
-    }
-
-    fn dominant_rejection(&self) -> Option<&'static str> {
-        [
-            ("missing_reference_depth", self.missing_reference_depth),
-            ("insufficient_parallax", self.insufficient_parallax),
-            ("behind_source", self.behind_source),
-            ("outside_source", self.outside_source),
-            ("missing_source_depth", self.missing_source_depth),
-            ("depth_disagreement", self.depth_disagreement),
-            ("color_disagreement", self.color_disagreement),
-        ]
-        .into_iter()
-        .filter(|(_, count)| *count > 0)
-        .max_by_key(|(name, count)| (*count, std::cmp::Reverse(*name)))
-        .map(|(name, _)| name)
-    }
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
-pub struct MeshingFunnel {
-    /// Depth maps available for validation, and how many were meshed as references.
-    pub depth_views: usize,
-    pub meshed_reference_views: usize,
-    /// Unique sites tested for meshing, counted once regardless of source count.
-    pub reference_sites: usize,
-    pub candidate_cells: usize,
-    pub rejected_discontinuities: usize,
-    pub rejected_degenerate: usize,
-    /// Reference samples that more than one source camera verified (meshed once).
-    pub multiply_verified_samples: usize,
-    pub exported_triangles: usize,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
-pub struct FusionDiagnostics {
-    pub recovered_samples: usize,
-    pub rejected_single_source: usize,
-    pub input_triangles: usize,
-    pub fused_pairs: usize,
-    pub removed_duplicate_triangles: usize,
-    pub remaining_overlap_triangles: usize,
-    pub stitched_seam_triangles: usize,
-}
-
-/// Connectivity before the GLB encoder splits vertices at material and object boundaries.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
-pub struct SurfaceTopology {
-    pub islands: usize,
-    /// Islands with fewer than [`SMALL_ISLAND_TRIANGLES`] triangles.
-    pub small_islands: usize,
-    pub small_island_triangles: usize,
-    pub largest_island_triangles: usize,
-    pub boundary_edges: usize,
-}
-
-pub const SMALL_ISLAND_TRIANGLES: usize = 32;
-
-fn surface_topology(vertex_count: usize, triangles: &[MeshTriangle]) -> SurfaceTopology {
-    fn root(parent: &mut [usize], mut i: usize) -> usize {
-        while parent[i] != i {
-            parent[i] = parent[parent[i]];
-            i = parent[i];
-        }
-        i
-    }
-    let mut parent: Vec<usize> = (0..vertex_count).collect();
-    let mut edges = BTreeMap::<(usize, usize), usize>::new();
-    for t in triangles {
-        for (a, b) in [(t.a, t.b), (t.b, t.c), (t.c, t.a)] {
-            *edges.entry((a.min(b), a.max(b))).or_default() += 1;
-            let (ra, rb) = (root(&mut parent, a), root(&mut parent, b));
-            if ra != rb {
-                parent[ra.max(rb)] = ra.min(rb);
-            }
-        }
-    }
-    let mut sizes = BTreeMap::<usize, usize>::new();
-    for t in triangles {
-        *sizes.entry(root(&mut parent, t.a)).or_default() += 1;
-    }
-    let small = || sizes.values().filter(|&&n| n < SMALL_ISLAND_TRIANGLES);
-    SurfaceTopology {
-        islands: sizes.len(),
-        small_islands: small().count(),
-        small_island_triangles: small().sum(),
-        largest_island_triangles: sizes.values().copied().max().unwrap_or(0),
-        boundary_edges: edges.values().filter(|&&n| n == 1).count(),
-    }
-}
-
-struct View<'a> {
-    grid: &'a Grid,
-    camera: &'a RegisteredCamera,
-    image: &'a FrameInput,
-}
-
-impl View<'_> {
-    fn rgb(&self, x: usize, y: usize) -> [u8; 3] {
-        let offset = (y * self.image.width as usize + x) * 4;
-        [
-            self.image.rgba[offset],
-            self.image.rgba[offset + 1],
-            self.image.rgba[offset + 2],
-        ]
-    }
-}
-
-fn verify_patch(
-    reference: &View<'_>,
-    source: &View<'_>,
-    stride: usize,
-    reference_stride: usize,
-    focal: f64,
-    origin: EvidenceOrigin,
-    funnel: &mut VerificationFunnel,
-) -> Vec<(Point3, DenseGridSite)> {
-    let width = reference.image.width as usize;
-    let height = reference.image.height as usize;
-    let cols = width.div_ceil(stride);
-    let rows = height.div_ceil(stride);
-    let cx = width as f64 / 2.0;
-    let cy = height as f64 / 2.0;
-    let mut points = Vec::new();
-    let source_center = source.camera.camera_center();
-    let ref_center = reference.camera.camera_center();
-    let learned = origin == EvidenceOrigin::LearnedMultiView;
-    // The learned preview only needs resolvable image displacement to test
-    // consistency. Stereo still needs its stronger triangulation baseline.
-    let min_parallax_cos = if learned {
-        (1. / focal).atan().cos()
-    } else {
-        0.5_f64.to_radians().cos()
-    };
-    for i in 0..reference.grid.depth.len() {
-        let x = (i % cols) * stride;
-        let y = (i / cols) * stride;
-        if !x.is_multiple_of(reference_stride) || !y.is_multiple_of(reference_stride) {
-            continue;
-        }
-        funnel.reference_samples += 1;
-        let z = reference.grid.sample(i);
-        if z <= 0. {
-            funnel.missing_reference_depth += 1;
-            continue;
-        }
-        let ray = Vector3::new(
-            (x as f64 + 0.5 - cx) / focal,
-            (y as f64 + 0.5 - cy) / focal,
-            1.,
-        );
-        let world = reference.camera.rotation.transpose()
-            * (ray * f64::from(z) - reference.camera.translation);
-        let direction = world - ref_center;
-        let from_source = world - source_center;
-        if direction.dot(&from_source) >= min_parallax_cos * direction.norm() * from_source.norm() {
-            funnel.insufficient_parallax += 1;
-            continue;
-        }
-        let q = source.camera.rotation * world + source.camera.translation;
-        if q.z <= 0. {
-            funnel.behind_source += 1;
-            continue;
-        }
-        let u = focal * q.x / q.z + cx - 0.5;
-        let v = focal * q.y / q.z + cy - 0.5;
-        let col = (u / stride as f64).round() as usize;
-        let row = (v / stride as f64).round() as usize;
-        if !(0.0..width as f64).contains(&u)
-            || !(0.0..height as f64).contains(&v)
-            || col >= cols
-            || row >= rows
-        {
-            funnel.outside_source += 1;
-            continue;
-        }
-        let other = f64::from(source.grid.sample(row * cols + col));
-        // Require an independent measurement in the source map. A foreground/background
-        // transition, an unobserved pixel, or an inconsistent depth cannot create topology.
-        if other <= 0. {
-            funnel.missing_source_depth += 1;
-            continue;
-        }
-        let disagreement = (other - q.z).abs() / q.z;
-        // Estimates share a network, so depth agreement cannot prove geometry.
-        // For the separate learned preview, bound the effect of depth error in
-        // image space as well. Following the source ray back at its predicted
-        // depth must return to the same grid footprint, even at wide baselines.
-        let consistent = if learned {
-            let at_source_depth = source_center + from_source * (other / q.z);
-            let back = reference.camera.rotation * at_source_depth + reference.camera.translation;
-            let error = (back.xy() / back.z - ray.xy()).norm() * focal;
-            disagreement <= 0.08 && back.z > 0. && error <= reference_stride as f64
-        } else {
-            disagreement <= 0.02
-        };
-        if !consistent {
-            funnel.depth_disagreement += 1;
-            continue;
-        }
-        let [r, g, b] = reference.rgb(x, y);
-        let rgb = source.rgb(
-            (u.round() as usize).min(width - 1),
-            (v.round() as usize).min(height - 1),
-        );
-        let color_error = u32::from(r.abs_diff(rgb[0]))
-            + u32::from(g.abs_diff(rgb[1]))
-            + u32::from(b.abs_diff(rgb[2]));
-        if color_error > 105 {
-            funnel.color_disagreement += 1;
-            continue;
-        }
-        funnel.accepted += 1;
-        // Both depths are model claims, so the weaker one bounds the sample.
-        let model = reference
-            .grid
-            .model_confidence(i)
-            .min(source.grid.model_confidence(row * cols + col));
-        if model < 0.5 {
-            funnel.accepted_low_model_confidence += 1;
-        }
-        points.push((
-            Point3 {
-                x: world.x as f32,
-                y: world.y as f32,
-                z: world.z as f32,
-                r,
-                g,
-                b,
-                confidence: if learned {
-                    (0.5 * (1. - disagreement / 0.08)) as f32 * model
-                } else {
-                    (1. - disagreement) as f32
-                },
-            },
-            DenseGridSite {
-                x: x as u32,
-                y: y as u32,
-            },
-        ));
-    }
-    points
-}
-
-struct VerifiedSample {
-    point: Point3,
-    site: DenseGridSite,
-    /// Every source camera that independently verified this reference sample.
-    sources: Vec<usize>,
-}
-
-/// Merge the samples each source verified into one reference grid. A sample's position comes
-/// from the reference depth alone, so every verifying source agrees on it; meshing the union
-/// once keeps one reference view a connected surface instead of source-wise islands (the TUM
-/// diagnosis of 2026-11-21 measured 3,586 islands before, 466 after). Confidence keeps the
-/// strongest agreement. Output is ordered by grid row, then column.
-fn verified_union(candidates: Vec<(usize, Vec<(Point3, DenseGridSite)>)>) -> Vec<VerifiedSample> {
-    let mut union = BTreeMap::<(u32, u32), VerifiedSample>::new();
-    for (source, patch) in candidates {
-        for (point, site) in patch {
-            union
-                .entry((site.y, site.x))
-                .and_modify(|sample| {
-                    sample.point.confidence = sample.point.confidence.max(point.confidence);
-                    sample.sources.push(source);
-                })
-                .or_insert(VerifiedSample {
-                    point,
-                    site,
-                    sources: vec![source],
-                });
-        }
-    }
-    union
-        .into_values()
-        .map(|mut sample| {
-            sample.sources.sort_unstable();
-            sample.sources.dedup();
-            sample
-        })
-        .collect()
 }
 
 pub(crate) type Inventory<'a> = Option<(
@@ -476,13 +111,13 @@ fn export_grids(
             ReconstructionProviderDescriptor::new(
                 "colmap-patch-match",
                 ReconstructionProviderClass::GeometricMultiView,
-                Some("4.2.1".into()),
+                Some(COLMAP_VERSION.into()),
             )?,
             EvidenceOrigin::GeometricMultiView,
             EvidenceCameraAuthority::RegisteredGeometry,
             Some(CameraProviderMetadata {
                 id: "colmap".into(),
-                version: "4.2.1".into(),
+                version: COLMAP_VERSION.into(),
             }),
         ),
         Source::Learned { provider, anchored } => (
@@ -491,7 +126,7 @@ fn export_grids(
             EvidenceCameraAuthority::ProviderEstimated,
             anchored.then(|| CameraProviderMetadata {
                 id: "colmap".into(),
-                version: "4.2.1".into(),
+                version: COLMAP_VERSION.into(),
             }),
         ),
     };
@@ -850,6 +485,7 @@ fn export_grids(
 mod tests {
     use super::*;
     use nalgebra::Matrix3;
+    use nalgebra::Vector3;
 
     #[test]
     fn sources_verifying_one_sample_share_one_vertex() {

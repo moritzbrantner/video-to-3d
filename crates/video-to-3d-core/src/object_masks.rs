@@ -340,5 +340,4 @@ pub fn check_object_masks(
 }
 
 #[cfg(test)]
-#[path = "object_masks_tests.rs"]
 mod tests;

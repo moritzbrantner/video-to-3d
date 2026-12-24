@@ -4,6 +4,7 @@ import { constants } from "node:fs";
 import { copyFile, mkdir, stat } from "node:fs/promises";
 import { basename, extname, resolve } from "node:path";
 import { startLocalStudio } from "./local-studio";
+import { blenderProgram, repository } from "./settings";
 import { chromium } from "playwright-core";
 
 const [video, outputDirectory = "target/video-to-scene", ...extra] = process.argv.slice(2);
@@ -12,7 +13,7 @@ assert((await stat(video)).isFile(), `Expected a local video file: ${video}`);
 const stem = basename(video, extname(video));
 await mkdir(outputDirectory, { recursive: true });
 const inventory = resolve(outputDirectory, stem + ".objects.json");
-const blender = process.env.VIDEO_TO_3D_BLENDER;
+const blender = blenderProgram(process.env);
 const learnedPath = resolve(outputDirectory, stem + ".learned.glb");
 const variants = ["observed", "learned"].flatMap(source => ["catalog", "outlines"].map(kind => ({
   source, kind, path: resolve(outputDirectory, [stem, source, kind, "glb"].join(".")),
@@ -159,7 +160,7 @@ try {
     if (!blender) { break; }
     const blendPath = path.replace(/\.glb$/, ".blend");
     const child = Bun.spawn([blender, "--background", "--factory-startup", "--python-exit-code", "1",
-      "--python", resolve("tools/blender/open_surface.py"), "--", path, blendPath],
+      "--python", resolve(repository, "tools/blender/open_surface.py"), "--", path, blendPath],
       { stdout: "inherit", stderr: "inherit" });
     assert(await child.exited === 0 && await Bun.file(blendPath).exists(), "Blender could not pack the scene.");
     console.log("Editable scene with source cameras: " + blendPath);

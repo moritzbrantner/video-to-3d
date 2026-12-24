@@ -737,6 +737,8 @@ type WasmModule = {
   reconstruct_sequence_with_registered_geometry: (request: unknown, geometry: unknown) => unknown;
   validate_semantic_inventory: (inventory: unknown) => void;
   review_semantic_inventory: (inventory: string, corrections: string) => string[];
+  default_semantic_vocabulary: () => string[];
+  semantic_inventory_from_frame_detections: (request: string) => string;
   bake_textured_surface: (request: unknown) => unknown;
 };
 
