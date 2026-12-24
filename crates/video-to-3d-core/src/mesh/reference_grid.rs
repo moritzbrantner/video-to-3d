@@ -1,10 +1,8 @@
-use crate::{
-    dense::{DenseGridSite, DenseStats},
-    multi_view::RegisteredCamera,
-    Point3,
-};
+//! Triangulates the dense points of one reference view on its sampling grid.
+
+use super::MeshTriangle;
+use crate::{dense::DenseGridSite, multi_view::RegisteredCamera, Point3};
 use nalgebra::Vector3;
-use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 
 const MAX_GRID_REPROJECTION_OFFSET_STRIDES: f64 = 0.5;
@@ -14,16 +12,18 @@ const MAX_MESH_EDGE_FOOTPRINT_MULTIPLIER: f64 = 3.0;
 const MIN_MESH_AREA_FOOTPRINT_RATIO: f64 = 0.05;
 const MIN_MESH_PROJECTED_AREA_FOOTPRINT_RATIO: f64 = 0.05;
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, serde::Deserialize)]
-pub struct MeshTriangle {
-    pub a: usize,
-    pub b: usize,
-    pub c: usize,
-    pub confidence: f32,
+/// The sampling grid the dense points were estimated on.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ReferenceGrid {
+    /// Whether dense reconstruction was attempted at all.
+    pub attempted: bool,
+    pub reference_frame: Option<usize>,
+    pub stride: usize,
+    pub border: u32,
 }
 
-#[derive(Clone, Debug, Default, Serialize)]
-pub struct MeshStats {
+#[derive(Clone, Debug, Default)]
+pub(super) struct GridMeshStats {
     pub attempted: bool,
     pub skip_reason: Option<String>,
     pub reference_frame: Option<usize>,
@@ -37,18 +37,18 @@ pub struct MeshStats {
 }
 
 #[derive(Clone, Debug, Default)]
-pub(super) struct MeshAnalysis {
-    pub stats: MeshStats,
+pub(super) struct GridMesh {
+    pub stats: GridMeshStats,
     pub triangles: Vec<MeshTriangle>,
 }
 
-impl MeshAnalysis {
+impl GridMesh {
     pub(super) fn skipped(reference_frame: Option<usize>, reason: impl Into<String>) -> Self {
         Self {
-            stats: MeshStats {
+            stats: GridMeshStats {
                 reference_frame,
                 skip_reason: Some(reason.into()),
-                ..MeshStats::default()
+                ..GridMeshStats::default()
             },
             triangles: Vec::new(),
         }
@@ -109,36 +109,36 @@ impl MeshBuildState {
 }
 
 #[cfg(test)]
-pub(super) fn reconstruct_dense_mesh(
+pub(super) fn triangulate(
     dense_points: &[Point3],
     grid_sites: &[DenseGridSite],
-    dense: &DenseStats,
+    reference: &ReferenceGrid,
     cameras: &[RegisteredCamera],
     width: u32,
     height: u32,
     focal: f64,
-) -> MeshAnalysis {
-    if !dense.attempted {
-        return MeshAnalysis::skipped(
-            dense.reference_frame,
+) -> GridMesh {
+    if !reference.attempted {
+        return GridMesh::skipped(
+            reference.reference_frame,
             "dense reconstruction was not attempted",
         );
     }
     if dense_points.len() < 3 {
-        return MeshAnalysis::skipped(
-            dense.reference_frame,
+        return GridMesh::skipped(
+            reference.reference_frame,
             "fewer than three accepted fused dense points are available",
         );
     }
     if dense_points.len() != grid_sites.len() {
-        return MeshAnalysis::skipped(
-            dense.reference_frame,
+        return GridMesh::skipped(
+            reference.reference_frame,
             "dense point and reference-grid evidence counts disagree",
         );
     }
-    reconstruct_dense_mesh_samples(
+    triangulate_samples(
         dense_points.iter().zip(grid_sites),
-        dense,
+        reference,
         cameras,
         width,
         height,
@@ -147,43 +147,43 @@ pub(super) fn reconstruct_dense_mesh(
     )
 }
 
-pub(super) fn reconstruct_dense_mesh_samples<'a>(
+pub(super) fn triangulate_samples<'a>(
     samples: impl ExactSizeIterator<Item = (&'a Point3, &'a DenseGridSite)>,
-    dense: &DenseStats,
+    reference: &ReferenceGrid,
     cameras: &[RegisteredCamera],
     width: u32,
     height: u32,
     focal: f64,
     control: &mut crate::ReconstructionControl<'_>,
-) -> MeshAnalysis {
+) -> GridMesh {
     let point_count = samples.len();
-    if !dense.attempted {
-        return MeshAnalysis::skipped(
-            dense.reference_frame,
+    if !reference.attempted {
+        return GridMesh::skipped(
+            reference.reference_frame,
             "dense reconstruction was not attempted",
         );
     }
     if point_count < 3 {
-        return MeshAnalysis::skipped(
-            dense.reference_frame,
+        return GridMesh::skipped(
+            reference.reference_frame,
             "fewer than three accepted fused dense points are available",
         );
     }
-    if dense.grid_stride == 0 {
-        return MeshAnalysis::skipped(
-            dense.reference_frame,
+    if reference.stride == 0 {
+        return GridMesh::skipped(
+            reference.reference_frame,
             "dense reconstruction did not expose a valid reference-grid stride",
         );
     }
     if width == 0 || height == 0 || !focal.is_finite() || focal <= 0.0 {
-        return MeshAnalysis::skipped(
-            dense.reference_frame,
+        return GridMesh::skipped(
+            reference.reference_frame,
             "the reference camera does not provide finite positive projection parameters",
         );
     }
 
-    let Some(reference_frame) = dense.reference_frame else {
-        return MeshAnalysis::skipped(
+    let Some(reference_frame) = reference.reference_frame else {
+        return GridMesh::skipped(
             None,
             "dense reconstruction did not select a reference frame",
         );
@@ -192,18 +192,18 @@ pub(super) fn reconstruct_dense_mesh_samples<'a>(
         .iter()
         .find(|camera| camera.frame_index == reference_frame)
     else {
-        return MeshAnalysis::skipped(
+        return GridMesh::skipped(
             Some(reference_frame),
             "the dense reference frame has no accepted registered camera",
         );
     };
 
-    let stride = dense.grid_stride as f64;
+    let stride = reference.stride as f64;
     let mut grid = BTreeMap::<(i32, i32), GridVertex>::new();
 
     for (point_index, (point, grid_site)) in samples.enumerate() {
         if control.is_canceled() {
-            return MeshAnalysis::skipped(dense.reference_frame, "mesh reconstruction canceled");
+            return GridMesh::skipped(reference.reference_frame, "mesh reconstruction canceled");
         }
         let position = Vector3::new(point.x as f64, point.y as f64, point.z as f64);
         let Some((projected_x, projected_y, depth)) =
@@ -211,17 +211,16 @@ pub(super) fn reconstruct_dense_mesh_samples<'a>(
         else {
             continue;
         };
-        if !within_original_grid_footprint(projected_x, projected_y, *grid_site, dense.grid_stride)
-        {
+        if !within_original_grid_footprint(projected_x, projected_y, *grid_site, reference.stride) {
             continue;
         }
         let Some(gx) =
-            original_grid_coordinate(grid_site.x, width, dense.grid_border, dense.grid_stride)
+            original_grid_coordinate(grid_site.x, width, reference.border, reference.stride)
         else {
             continue;
         };
         let Some(gy) =
-            original_grid_coordinate(grid_site.y, height, dense.grid_border, dense.grid_stride)
+            original_grid_coordinate(grid_site.y, height, reference.border, reference.stride)
         else {
             continue;
         };
@@ -243,8 +242,8 @@ pub(super) fn reconstruct_dense_mesh_samples<'a>(
     }
 
     if grid.len() < 3 {
-        return MeshAnalysis {
-            stats: MeshStats {
+        return GridMesh {
+            stats: GridMeshStats {
                 attempted: true,
                 skip_reason: Some(
                     "fewer than three fused dense points align with the reference sampling grid"
@@ -253,7 +252,7 @@ pub(super) fn reconstruct_dense_mesh_samples<'a>(
                 reference_frame: Some(reference_frame),
                 grid_vertices: grid.len(),
                 rejected_grid_vertices: point_count.saturating_sub(grid.len()),
-                ..MeshStats::default()
+                ..GridMeshStats::default()
             },
             triangles: Vec::new(),
         };
@@ -273,7 +272,7 @@ pub(super) fn reconstruct_dense_mesh_samples<'a>(
 
     for (gx, gy) in cell_origins {
         if control.is_canceled() {
-            return MeshAnalysis::skipped(dense.reference_frame, "mesh reconstruction canceled");
+            return GridMesh::skipped(reference.reference_frame, "mesh reconstruction canceled");
         }
         let corners = [
             grid.get(&(gx, gy)).copied(),
@@ -300,8 +299,8 @@ pub(super) fn reconstruct_dense_mesh_samples<'a>(
     if maximum_x - minimum_x >= 2 {
         for gx in minimum_x..=maximum_x - 2 {
             if control.is_canceled() {
-                return MeshAnalysis::skipped(
-                    dense.reference_frame,
+                return GridMesh::skipped(
+                    reference.reference_frame,
                     "mesh reconstruction canceled",
                 );
             }
@@ -321,8 +320,8 @@ pub(super) fn reconstruct_dense_mesh_samples<'a>(
     if maximum_y - minimum_y >= 2 {
         for gx in minimum_x..=maximum_x {
             if control.is_canceled() {
-                return MeshAnalysis::skipped(
-                    dense.reference_frame,
+                return GridMesh::skipped(
+                    reference.reference_frame,
                     "mesh reconstruction canceled",
                 );
             }
@@ -340,8 +339,8 @@ pub(super) fn reconstruct_dense_mesh_samples<'a>(
         }
     }
 
-    MeshAnalysis {
-        stats: MeshStats {
+    GridMesh {
+        stats: GridMeshStats {
             attempted: true,
             skip_reason: None,
             reference_frame: Some(reference_frame),
@@ -596,13 +595,12 @@ mod tests {
         ]
     }
 
-    fn dense_stats() -> DenseStats {
-        DenseStats {
+    fn reference_grid() -> ReferenceGrid {
+        ReferenceGrid {
             attempted: true,
             reference_frame: Some(0),
-            grid_stride: 4,
-            grid_border: 3,
-            ..DenseStats::default()
+            stride: 4,
+            border: 3,
         }
     }
 
@@ -622,10 +620,10 @@ mod tests {
             DenseGridSite { x: 3, y: 7 },
         ];
 
-        let result = reconstruct_dense_mesh(
+        let result = triangulate(
             &points,
             &sites,
-            &dense_stats(),
+            &reference_grid(),
             &[camera()],
             width,
             height,
@@ -651,10 +649,10 @@ mod tests {
             point_at_pixel(7.0, 7.0, 4.0, width, height, focal, 0.6),
         ];
 
-        let result = reconstruct_dense_mesh(
+        let result = triangulate(
             &points,
             &grid_sites(),
-            &dense_stats(),
+            &reference_grid(),
             &[camera()],
             width,
             height,
@@ -693,13 +691,15 @@ mod tests {
         ];
         let points = sites
             .iter()
-            .map(|site| point_at_pixel(site.x as f64, site.y as f64, 4.0, width, height, focal, 0.8))
+            .map(|site| {
+                point_at_pixel(site.x as f64, site.y as f64, 4.0, width, height, focal, 0.8)
+            })
             .collect::<Vec<_>>();
 
-        let result = reconstruct_dense_mesh(
+        let result = triangulate(
             &points,
             &sites,
-            &dense_stats(),
+            &reference_grid(),
             &[camera()],
             width,
             height,
@@ -736,10 +736,10 @@ mod tests {
             point_at_pixel(7.0, 7.0, 4.0, width, height, focal, 0.8),
         ];
 
-        let result = reconstruct_dense_mesh(
+        let result = triangulate(
             &points,
             &sites,
-            &dense_stats(),
+            &reference_grid(),
             &[camera()],
             width,
             height,
@@ -767,10 +767,10 @@ mod tests {
             point_at_pixel(7.0, 7.0, 7.0, width, height, focal, 0.8),
         ];
 
-        let result = reconstruct_dense_mesh(
+        let result = triangulate(
             &points,
             &grid_sites(),
-            &dense_stats(),
+            &reference_grid(),
             &[camera()],
             width,
             height,
@@ -800,10 +800,10 @@ mod tests {
             DenseGridSite { x: 3, y: 7 },
         ];
 
-        let result = reconstruct_dense_mesh(
+        let result = triangulate(
             &points,
             &sites,
-            &dense_stats(),
+            &reference_grid(),
             &[camera()],
             width,
             height,
@@ -827,10 +827,10 @@ mod tests {
             point_at_pixel(7.0, 7.0, 4.0, width, height, focal, 0.8),
         ];
 
-        let result = reconstruct_dense_mesh(
+        let result = triangulate(
             &points,
             &grid_sites(),
-            &dense_stats(),
+            &reference_grid(),
             &[camera()],
             width,
             height,
@@ -840,9 +840,10 @@ mod tests {
         assert!(result.stats.attempted);
         assert_eq!(result.stats.grid_vertices, 3);
         assert_eq!(result.stats.accepted_triangles, 1);
-        assert!(result.triangles.iter().all(|triangle| {
-            triangle.a != 0 && triangle.b != 0 && triangle.c != 0
-        }));
+        assert!(result
+            .triangles
+            .iter()
+            .all(|triangle| { triangle.a != 0 && triangle.b != 0 && triangle.c != 0 }));
     }
 
     #[test]
@@ -861,10 +862,10 @@ mod tests {
             DenseGridSite { x: 7, y: 7 },
         ];
 
-        let result = reconstruct_dense_mesh(
+        let result = triangulate(
             &points,
             &sites,
-            &dense_stats(),
+            &reference_grid(),
             &[camera()],
             width,
             height,
@@ -888,10 +889,10 @@ mod tests {
             point_at_pixel(7.0, 3.0, 4.0, width, height, focal, 0.8),
         ];
 
-        let result = reconstruct_dense_mesh(
+        let result = triangulate(
             &points,
             &grid_sites(),
-            &dense_stats(),
+            &reference_grid(),
             &[camera()],
             width,
             height,
