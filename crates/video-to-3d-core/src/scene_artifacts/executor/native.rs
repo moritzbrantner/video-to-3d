@@ -13,22 +13,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 
 impl BuiltInExecutor {
-    /// Prefer the repository's pinned local camera provider for staged native builds.
-    /// `VIDEO_TO_3D_CAMERA_SIDECAR` can select an installed runtime.
-    pub fn with_local_camera_registration(mut self) -> Self {
-        let bundled =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/colmap-sparse/run.sh");
-        self.camera_sidecar = Some(
-            std::env::var_os("VIDEO_TO_3D_CAMERA_SIDECAR")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| {
-                    if bundled.is_file() {
-                        bundled
-                    } else {
-                        "video-to-3d-camera-sidecar".into()
-                    }
-                }),
-        );
+    /// Register cameras with this program before the built-in solver. A program
+    /// that cannot run leaves registration to the built-in solver.
+    pub fn with_camera_sidecar(mut self, program: impl Into<PathBuf>) -> Self {
+        self.camera_sidecar = Some(program.into());
         self
     }
 

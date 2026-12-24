@@ -38,6 +38,8 @@ The example uses this workstation's `heavy --gpu` lock. On another machine witho
 
 For an independent surface estimate, run `tools/learned-depth/setup-dvlt.sh` after the shared setup and set `VIDEO_TO_3D_LEARNED_DEPTH=dvlt`. [Déjà View measurements and comparison commands](docs/automatic-room.md#checking-a-room-against-learned-depth) cover the office benchmark, the kitchen and the limits of fine detail.
 
+All environment variables, their defaults and their values are listed in [configuration](docs/configuration.md).
+
 Set `VIDEO_TO_3D_LEARNED_WINDOWS=1` to try overlapping batches for learned estimates with more than 36 samples and an available camera registration. Studio reports the batch and frame counts. Every frame needs reliable landmark scale or the estimate fails. Without registration, Studio uses one batch. See [capture tests and local Gaussian splatting](docs/capture-and-splats-2026-12-19.md) for the depth accuracy tradeoff and a separate offline viewer workflow.
 
 Run `bun run room out/my-run --video /path/to/room.mp4` to generate isolated models and furnished and empty room proposals. The runner fits shapes from tracked masks and registered video features by default. Repeat `--prompt` to target objects such as `--prompt chair --prompt vase`. Pass `--catalog profiles/room-catalog.json` to opt into the bundled furniture templates. Open `out/my-run/library/index.html` to compare each preview with its source crop. See [automatic room reconstruction](docs/automatic-room.md) for GPU and Blender requirements, catalog configuration and measured limits.

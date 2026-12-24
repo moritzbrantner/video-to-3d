@@ -3,12 +3,14 @@ import { rmSync } from "node:fs";
 import { link, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve, sep } from "node:path";
+import { repository, studioSettings } from "./settings";
 import { chooseNativeProvider, registerCameras, type NativeProviderChoice } from "./studio/cameras";
 import { detect, generate, nativeObjects, type ModelRun } from "./studio/objects";
 import { denseSurface, learnedSurface } from "./studio/surfaces";
 
 export async function startLocalStudio(savedInventory?: string) {
-  const site = resolve("apps/web/out");
+  const settings = studioSettings(process.env);
+  const site = resolve(repository, "apps/web/out");
   const index = Bun.file(join(site, "index.html"));
   if (!await index.exists()) { throw new Error("Build the browser app with bun run build first"); }
   const studioPage = (html: string) => new Response(
@@ -43,7 +45,7 @@ export async function startLocalStudio(savedInventory?: string) {
             const scratch = await mkdtemp(join(temporary, "library-"));
             try {
               const libraryFile = join(scratch, "library.glb");
-              await nativeObjects(["object-library", run.directory, libraryFile], scratch);
+              await nativeObjects(["object-library", run.directory, libraryFile], scratch, settings);
               await link(libraryFile, destination);
             } finally {
               await rm(scratch, { recursive: true, force: true });
@@ -59,7 +61,7 @@ export async function startLocalStudio(savedInventory?: string) {
         }
       }
       if (url.pathname === "/local/native-provider" && request.method === "GET") {
-        nativeProvider ??= chooseNativeProvider();
+        nativeProvider ??= chooseNativeProvider(settings.nativeProvider);
         try { return Response.json(await nativeProvider); }
         catch (error) { return new Response(error instanceof Error ? error.message : String(error), { status: 422 }); }
       }
@@ -93,23 +95,23 @@ export async function startLocalStudio(savedInventory?: string) {
         try {
           // A single studio shares one GPU between uploads and browser tabs.
           const result = pending.then(async () => {
-            if (url.pathname === "/local/learned-surface") { return learnedSurface(request, scratch); }
-            if (url.pathname === "/local/register-cameras") { return registerCameras(request, scratch, registrations); }
+            if (url.pathname === "/local/learned-surface") { return learnedSurface(request, scratch, settings); }
+            if (url.pathname === "/local/register-cameras") { return registerCameras(request, scratch, registrations, settings); }
             if (completion) {
               const run = modelRuns.get(completion[1]);
               if (!run) { throw new Error("The object reconstruction session has expired"); }
               const base = join(scratch, "observed.glb");
               const output = join(scratch, "completed.glb");
               await Bun.write(base, await request.arrayBuffer());
-              await nativeObjects(["complete-scene", base, run.directory, output], scratch);
+              await nativeObjects(["complete-scene", base, run.directory, output], scratch, settings);
               return new Response(await Bun.file(output).arrayBuffer(), { headers: { "Content-Type": "model/gltf-binary" } });
             }
             if (url.pathname === "/local/models") {
-              const run = await generate(request, scratch, modelRoot, savedInventory !== undefined);
+              const run = await generate(request, scratch, modelRoot, savedInventory !== undefined, settings);
               modelRuns.set(run.models.token, run);
               return Response.json(run.models);
             }
-            return detect(request, scratch, savedInventory);
+            return detect(request, scratch, settings, savedInventory);
           });
           pending = result.then(() => {}, () => {});
           return await result;

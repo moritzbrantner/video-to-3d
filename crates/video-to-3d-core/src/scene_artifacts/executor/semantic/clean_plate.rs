@@ -2,7 +2,7 @@
 
 use super::super::sidecar::{run_sidecar, Exchange, SidecarRun};
 use super::super::*;
-use super::{generated, sidecar_program};
+use super::generated;
 use crate::semantic_inventory::{SemanticInventoryArtifact, SemanticModel, SemanticRuntime};
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -10,7 +10,8 @@ use std::fs;
 
 /// Protocol of the local clean-plate (inpainting) sidecar.
 pub const CLEAN_PLATE_PROTOCOL: &str = "video-to-3d-clean-plate-sidecar/1";
-/// Environment variable naming the clean-plate sidecar executable.
+/// The variable in which the command line accepts the clean-plate sidecar
+/// executable. This crate does not read it.
 pub const CLEAN_PLATE_ENVIRONMENT: &str = "VIDEO_TO_3D_CLEAN_PLATE_SIDECAR";
 /// The clean-plate sidecar looked up on the `PATH` by default; the repository
 /// ships it as `tools/semantic-sidecar/video-to-3d-clean-plate-sidecar`.
@@ -41,8 +42,7 @@ struct PlateResponse {
 }
 
 impl BuiltInExecutor {
-    /// Run clean plates with this sidecar program instead of the environment
-    /// variable or the default.
+    /// Run clean plates with this sidecar program instead of the default.
     pub fn with_clean_plate_sidecar(mut self, program: impl Into<PathBuf>) -> Self {
         self.clean_plate_sidecar = Some(program.into());
         self
@@ -133,11 +133,10 @@ impl BuiltInExecutor {
                 .to_string(),
             )
             .map_err(|error| error.to_string())?;
-            let program = sidecar_program(
-                &self.clean_plate_sidecar,
-                CLEAN_PLATE_ENVIRONMENT,
-                DEFAULT_CLEAN_PLATE_SIDECAR,
-            );
+            let program = self
+                .clean_plate_sidecar
+                .clone()
+                .unwrap_or_else(|| PathBuf::from(DEFAULT_CLEAN_PLATE_SIDECAR));
             let results: BTreeMap<String, PlateEditResult> = match run_sidecar(
                 "semantic",
                 &program,

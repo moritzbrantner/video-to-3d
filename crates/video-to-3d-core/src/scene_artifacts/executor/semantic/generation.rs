@@ -2,7 +2,7 @@
 
 use super::super::sidecar::{run_sidecar, Exchange, SidecarRun};
 use super::super::*;
-use super::{generated, sidecar_program};
+use super::generated;
 use crate::semantic_inventory::{SemanticInventoryArtifact, SemanticModel, SemanticRuntime};
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -10,7 +10,8 @@ use std::fs;
 
 /// Protocol of the local object-generation (image-to-3D) sidecar.
 pub const GENERATION_PROTOCOL: &str = "video-to-3d-object-generation-sidecar/1";
-/// Environment variable naming the object-generation sidecar executable.
+/// The variable in which the command line and the local studio accept the
+/// object-generation sidecar executable. This crate does not read it.
 pub const GENERATION_ENVIRONMENT: &str = "VIDEO_TO_3D_OBJECT_GENERATION_SIDECAR";
 /// The object-generation sidecar looked up on the `PATH` by default; the
 /// repository ships it as `tools/semantic-sidecar/video-to-3d-object-generation-sidecar`.
@@ -45,8 +46,7 @@ struct GenerationResponse {
 }
 
 impl BuiltInExecutor {
-    /// Run object generation with this sidecar program instead of the
-    /// environment variable or the default.
+    /// Run object generation with this sidecar program instead of the default.
     pub fn with_object_generation_sidecar(mut self, program: impl Into<PathBuf>) -> Self {
         self.generation_sidecar = Some(program.into());
         self
@@ -89,11 +89,10 @@ impl BuiltInExecutor {
         let references = crate::object_references::ObjectReferencesArtifact::from_json(
             &self.document(references_record, cancel)?,
         )?;
-        let program = sidecar_program(
-            &self.generation_sidecar,
-            GENERATION_ENVIRONMENT,
-            DEFAULT_GENERATION_SIDECAR,
-        );
+        let program = self
+            .generation_sidecar
+            .clone()
+            .unwrap_or_else(|| PathBuf::from(DEFAULT_GENERATION_SIDECAR));
         let Some(artifact) = generate_object_candidates(
             &self.root,
             &keyframes,

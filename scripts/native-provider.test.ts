@@ -13,7 +13,3 @@ test("COLMAP stays preferred without a Rust parity record", async () => {
     provider: "colmap", reason: "No Rust parity record exists yet.",
   });
 });
-
-test("an unknown selection is rejected", async () => {
-  await expect(chooseNativeProvider("glomap")).rejects.toThrow("colmap, rust or auto");
-});

@@ -1,6 +1,7 @@
 //! Building a project and reporting what each operation did.
 
 use crate::outcome::{open, project_error, Exit, Outcome};
+use crate::settings;
 use crate::status::reconcile_json;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -13,8 +14,11 @@ pub(crate) fn run(manifest_path: &Path, jobs: usize) -> Outcome {
     // Imported browser keyframes feed independent classic reconstruction
     // stages and observed scene assembly; unavailable capabilities stay explicit.
     // Reservations come from the reconciled manifest the build persists.
-    let executor =
-        BuiltInExecutor::for_project(store.root(), manifest_path).with_local_camera_registration();
+    let executor = BuiltInExecutor::for_project(store.root(), manifest_path)
+        .with_camera_sidecar(settings::camera_sidecar())
+        .with_semantic_sidecar(settings::semantic_sidecar())
+        .with_clean_plate_sidecar(settings::clean_plate_sidecar())
+        .with_object_generation_sidecar(settings::object_generation_sidecar());
     let report = store
         .build(
             &mut manifest,

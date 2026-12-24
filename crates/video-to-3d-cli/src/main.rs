@@ -18,6 +18,7 @@ mod generate_objects;
 mod outcome;
 mod providers;
 mod revise;
+mod settings;
 mod status;
 
 use outcome::{Exit, Outcome};

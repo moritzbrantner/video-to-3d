@@ -3,10 +3,12 @@ import { createHash } from "node:crypto";
 import { link, mkdir, rename, writeFile } from "node:fs/promises";
 import { join, resolve, sep } from "node:path";
 import type { ModelCandidate, ObjectModels } from "../../apps/web/src/localObjects";
+import type { StudioSettings } from "../settings";
+import { runCli } from "./cli";
 import { receiveFrames } from "./frames";
 
-export async function detect(request: Request, scratch: string, savedInventory?: string): Promise<Response> {
-  const labels = (process.env.VIDEO_TO_3D_OBJECT_LABELS ?? "").split(",").map(label => label.trim()).filter(Boolean);
+export async function detect(request: Request, scratch: string, { objectLabels: labels, semanticSidecar }: StudioSettings,
+  savedInventory?: string): Promise<Response> {
   const { manifest, frames } = await receiveFrames(await request.formData(), scratch);
   if (savedInventory && await Bun.file(savedInventory).exists()) {
     const bytes = await Bun.file(savedInventory).arrayBuffer();
@@ -24,15 +26,8 @@ export async function detect(request: Request, scratch: string, savedInventory?:
     return new Response(bytes, { headers: { "Content-Type": "application/json" } });
   }
   const inventory = join(scratch, "objects.json");
-  const child = Bun.spawn(["cargo", "run", "--quiet", "--release", "-p", "video-to-3d-cli", "--", "detect", manifest, ...labels], {
-    env: { ...process.env, VIDEO_TO_3D_SEMANTIC_SIDECAR: process.env.VIDEO_TO_3D_SEMANTIC_SIDECAR
-      ?? resolve("tools/semantic-sidecar/video-to-3d-semantic-sidecar") },
-    stdout: Bun.file(inventory), stderr: "inherit",
-  });
-  if (await child.exited !== 0) {
-    const result = await Bun.file(inventory).text();
-    throw new Error(result ? JSON.parse(result).error : "Unable to start native object detection");
-  }
+  await runCli(["detect", manifest, ...labels], inventory,
+    { VIDEO_TO_3D_SEMANTIC_SIDECAR: semanticSidecar.path }, "Unable to start native object detection");
   // Publish a complete Rust-validated artifact before the browser receives it. A
   // disconnected browser can resume with the exact same frame evidence.
   if (savedInventory) { await link(inventory, savedInventory); }
@@ -45,17 +40,10 @@ export type ModelRun = {
   assets: Map<string, string>;
 };
 
-export async function nativeObjects(args: string[], scratch: string) {
-  const report = join(scratch, "native-result.json");
-  const child = Bun.spawn(["cargo", "run", "--quiet", "--release", "-p", "video-to-3d-cli", "--", ...args], {
-    env: { ...process.env, VIDEO_TO_3D_OBJECT_GENERATION_SIDECAR: process.env.VIDEO_TO_3D_OBJECT_GENERATION_SIDECAR
-      ?? resolve("tools/semantic-sidecar/video-to-3d-object-generation-sidecar") },
-    stdout: Bun.file(report), stderr: "inherit",
-  });
-  if (await child.exited !== 0) {
-    const message = await Bun.file(report).text();
-    throw new Error(message ? JSON.parse(message).error : "The native object reconstruction command failed");
-  }
+export async function nativeObjects(args: string[], scratch: string, { objectGenerationSidecar }: StudioSettings) {
+  await runCli(args, join(scratch, "native-result.json"),
+    { VIDEO_TO_3D_OBJECT_GENERATION_SIDECAR: objectGenerationSidecar.path },
+    "The native object reconstruction command failed");
 }
 
 async function loadModels(directory: string, publishedDirectory = directory): Promise<ModelRun> {
@@ -93,7 +81,8 @@ async function loadModels(directory: string, publishedDirectory = directory): Pr
     unavailableReason: generation.unavailable_reason ?? references.unavailable_reason } };
 }
 
-export async function generate(request: Request, scratch: string, modelRoot: string, persistent: boolean) {
+export async function generate(request: Request, scratch: string, modelRoot: string, persistent: boolean,
+  settings: StudioSettings) {
   const form = await request.formData();
   const { manifest, frames } = await receiveFrames(form, scratch);
   const inventory = form.get("inventory");
@@ -117,7 +106,7 @@ export async function generate(request: Request, scratch: string, modelRoot: str
   const inventoryFile = join(scratch, "objects.json");
   const geometryFile = join(staging, "geometry.json");
   await Promise.all([writeFile(inventoryFile, inventoryText), writeFile(geometryFile, geometryText)]);
-  await nativeObjects(["generate-objects", manifest, inventoryFile, geometryFile, staging], scratch);
+  await nativeObjects(["generate-objects", manifest, inventoryFile, geometryFile, staging], scratch, settings);
   const run = await loadModels(staging, directory);
   await writeFile(join(staging, "inputs.sha256"), identity + "\n");
   try {

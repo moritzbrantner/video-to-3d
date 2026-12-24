@@ -2,6 +2,7 @@
 import { writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { denseDiagnosticSummary, modelConfidenceSummary, verifiedTriangleCount } from "../dense-report";
+import { repository, type StudioSettings } from "../settings";
 import { receiveFrames } from "./frames";
 
 // A caller that requests a review bundle receives the original plus any
@@ -43,7 +44,7 @@ export async function surfaceResponse(request: Request, output: string, headers:
 export async function denseSurface(request: Request, scratch: string) {
   const output = join(scratch, "observed.glb");
   const log = Bun.file(join(scratch, "dense.log"));
-  const command = resolve("tools/colmap-dense/run.sh");
+  const command = resolve(repository, "tools/colmap-dense/run.sh");
   const args = [join(scratch, "keyframes.json"), join(scratch, "registered-geometry.json"),
     join(scratch, "colmap"), output];
   const inventory = await request.text();
@@ -79,13 +80,13 @@ export async function denseSurface(request: Request, scratch: string) {
   return surfaceResponse(request, output, headers, report);
 }
 
-export async function learnedSurface(request: Request, scratch: string) {
-  const profile = process.env.VIDEO_TO_3D_LEARNED_DEPTH ?? "int8";
-  if (profile === "0") { throw new Error("Local learned reconstruction is disabled."); }
+export async function learnedSurface(request: Request, scratch: string,
+  { learnedProfile: profile, learnedWindows }: StudioSettings) {
+  if (!profile) { throw new Error("Local learned reconstruction is disabled."); }
   const form = await request.formData();
   const { manifest } = await receiveFrames(form, scratch);
   const output = join(scratch, "learned.glb");
-  const args = [resolve("tools/learned-depth/run.sh"), manifest, output];
+  const args = [resolve(repository, "tools/learned-depth/run.sh"), manifest, output];
   const registration = form.get("registration");
   if (registration instanceof Blob) {
     const path = join(scratch, "registration.json");
@@ -116,7 +117,7 @@ export async function learnedSurface(request: Request, scratch: string) {
   const windows = report.diagnostics.learned_windows;
   const context = windows
     ? ` ${windows.batches} overlapping batches supplied ${windows.predictions} predictions for ${windows.unique_frames} distinct frames.`
-    : process.env.VIDEO_TO_3D_LEARNED_WINDOWS === "1" ? " Used a single batch." : "";
+    : learnedWindows ? " Used a single batch." : "";
   const summary = label + calibration + context + " " +
     report.reference_views + " views contributed " + report.textured_triangles + " textured triangles and " +
     report.object_surfaces + " editable groups. The largest connected piece contains " +

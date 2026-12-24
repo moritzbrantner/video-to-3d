@@ -47,11 +47,3 @@ fn generated(available: bool) -> Reproducibility {
         Reproducibility::Provisional
     }
 }
-
-/// The program chosen on the executor, else by the environment, else on the `PATH`.
-fn sidecar_program(chosen: &Option<PathBuf>, environment: &str, default: &str) -> PathBuf {
-    chosen
-        .clone()
-        .or_else(|| std::env::var_os(environment).map(PathBuf::from))
-        .unwrap_or_else(|| PathBuf::from(default))
-}
