@@ -54,20 +54,21 @@
 
 use crate::{MeshTriangle, Point3};
 use clip::{ClipInputs, ClipJob, ClipState};
-use coverage::{Coverage, TriangleGeometry};
-use image_ownership::{
-    Footprint, KeptTriangle, Ownership, ProjectedTriangle, Unjudged, MIN_IMAGE_OWNERSHIP_SHARE,
-    OWNERSHIP_EPSILON,
-};
-use level_grid::{LevelGrid, PostingBudget, PostingTally, QueryLimit};
+use coverage::TriangleGeometry;
+use duplicates::{Duplicates, OverlappingMesh};
+use image_ownership::{KeptTriangle, ProjectedTriangle};
+use level_grid::PostingTally;
 use nalgebra::Vector3;
+use patches::{PatchConnectivity, PatchLinks, PatchTopology, SharedVertices};
 use std::collections::{BTreeSet, HashMap};
 use stitch::{stitch_trimmed_seams, ImageRemoval, SeamInputs};
 
 mod clip;
 mod coverage;
+mod duplicates;
 mod image_ownership;
 mod level_grid;
+mod patches;
 mod polygon;
 mod stats;
 mod stitch;
@@ -129,6 +130,7 @@ pub(super) fn merge_fused_patches_with_control(
         control,
         false,
     )
+    .unwrap_or_default()
     .0
 }
 
@@ -185,7 +187,8 @@ pub(crate) fn merge_fused_patches_owned_with_control(
         point_origins,
         control,
         true,
-    );
+    )
+    .unwrap_or_default();
     control.check()?;
     if stats.conformance_failures > 0 {
         return Err(format!(
@@ -208,6 +211,10 @@ pub(crate) fn merge_fused_patches_owned_with_control(
     })
 }
 
+/// The merge itself, over triangles it edits in place and points it only reads;
+/// `clip_overlaps` also clips seams, whose derived vertices the caller appends.
+/// `None` when canceled, or when there is nothing to merge; the triangles are
+/// then unspecified.
 #[allow(clippy::too_many_arguments)]
 fn merge_impl(
     points: &[Point3],
@@ -218,653 +225,136 @@ fn merge_impl(
     point_origins: &[Option<crate::EvidenceOrigin>],
     control: &mut crate::ReconstructionControl<'_>,
     clip_overlaps: bool,
-) -> (MergeStats, Vec<clip::DerivedPoint>) {
-    let group_of = |vertex: usize| membership.get(vertex).copied().flatten();
+) -> Option<(MergeStats, Vec<clip::DerivedPoint>)> {
     let valid = |triangle: &MeshTriangle| {
         [triangle.a, triangle.b, triangle.c]
             .iter()
             .all(|vertex| *vertex < points.len())
     };
     if points.len() != membership.len() || !triangles.iter().all(valid) {
-        return Default::default();
+        return None;
     }
+    let topology = PatchTopology::new(triangles, membership, control)?;
+    let shared = SharedVertices::accept(pairs, &topology, point_origins, control)?;
+    let links = PatchLinks::new(&topology, &shared);
+    let reindexed = shared.reindex(triangles, control)?;
 
-    // Components are built from ORIGINAL patch topology, before remapping any
-    // accepted seam vertices. One accepted correspondence does not authorize
-    // deleting an unrelated disconnected island from the same two cameras.
-    let mut component_parent: Vec<usize> = (0..points.len()).collect();
-    for triangle in triangles.iter() {
-        if control.is_canceled() {
-            return Default::default();
-        }
-        if group_of(triangle.a).is_none()
-            || group_of(triangle.a) != group_of(triangle.b)
-            || group_of(triangle.a) != group_of(triangle.c)
-        {
-            continue;
-        }
-        let representative = find(&mut component_parent, triangle.a);
-        for vertex in [triangle.b, triangle.c] {
-            let root = find(&mut component_parent, vertex);
-            component_parent[root] = representative;
-        }
-    }
-    let component_by_vertex: Vec<usize> = (0..points.len())
-        .map(|vertex| find(&mut component_parent, vertex))
-        .collect();
-    let component_by_triangle: Vec<usize> = triangles
-        .iter()
-        .map(|triangle| component_by_vertex[triangle.a])
-        .collect();
-
-    // Each triangle belongs to the patch of its own vertices (patches are
-    // triangulated independently, so all three agree).
-    let patch_of: Vec<Option<usize>> = triangles.iter().map(|t| group_of(t.a)).collect();
-    let mut triangle_counts: HashMap<usize, usize> = HashMap::new();
-    for patch in patch_of.iter().flatten() {
-        *triangle_counts.entry(*patch).or_default() += 1;
-    }
-    let mut order: Vec<usize> = triangle_counts.keys().copied().collect();
-    order.sort_by(|a, b| triangle_counts[b].cmp(&triangle_counts[a]).then(a.cmp(b)));
-    let rank: HashMap<usize, usize> = order
-        .iter()
-        .enumerate()
-        .map(|(rank, patch)| (*patch, rank))
-        .collect();
-    let rank_of = |vertex: usize| {
-        group_of(vertex)
-            .and_then(|group| rank.get(&group).copied())
-            .unwrap_or(usize::MAX)
-    };
-
-    // Shared vertices: the lower-priority side of each fused pair maps onto the
-    // higher-priority side.
-    // A pair whose endpoints carry different evidence origins (geometric
-    // versus revalidated completion) still proves the patches meet there, but
-    // its vertices stay separate: sharing one index would relabel the dropped
-    // corner's provenance.
-    let mut canonical: Vec<usize> = (0..points.len()).collect();
-    let mut claimed = vec![false; points.len()];
-    let mut accepted_pairs = Vec::new();
-    let mut fused_pairs = 0;
-    let mut provenance_separated_pairs = 0;
-    for &(first, second) in pairs {
-        if control.is_canceled() {
-            return Default::default();
-        }
-        if first >= points.len()
-            || second >= points.len()
-            || group_of(first).is_none()
-            || group_of(first) == group_of(second)
-            || claimed[first]
-            || claimed[second]
-        {
-            continue;
-        }
-        claimed[first] = true;
-        claimed[second] = true;
-        accepted_pairs.push((first, second));
-        if point_origins.get(first) != point_origins.get(second) {
-            provenance_separated_pairs += 1;
-            continue;
-        }
-        let (keep, drop) = if (rank_of(first), first) <= (rank_of(second), second) {
-            (first, second)
-        } else {
-            (second, first)
-        };
-        canonical[drop] = keep;
-        fused_pairs += 1;
-    }
-    // Only ORIGINAL mesh components containing a fusion-accepted pair may
-    // deduplicate each other. The same cameras can contain unrelated islands.
-    let linked_components: BTreeSet<(usize, usize)> = accepted_pairs
-        .iter()
-        .filter_map(|&(a, b)| {
-            let (Some(a_group), Some(b_group)) = (group_of(a), group_of(b)) else {
-                return None;
-            };
-            if a_group == b_group {
-                return None;
-            }
-            let (a, b) = (component_by_vertex[a], component_by_vertex[b]);
-            Some((a.min(b), a.max(b)))
-        })
-        .collect();
-    // Patches with at least one fusion-accepted pair: only these may own each
-    // other's overlap in the image test.
-    let linked_patches: BTreeSet<(usize, usize)> = accepted_pairs
-        .iter()
-        .filter_map(|&(a, b)| match (group_of(a), group_of(b)) {
-            (Some(left), Some(right)) if left != right => Some((left.min(right), left.max(right))),
-            _ => None,
-        })
-        .collect();
-    // Re-indexed triangles keep their original corners (indexed by the triangle's
-    // position before removal), so their reference support stays observable.
-    let mut reindexed: Vec<(usize, [usize; 3])> = Vec::new();
-    for (index, triangle) in triangles.iter_mut().enumerate() {
-        if control.is_canceled() {
-            return Default::default();
-        }
-        let original = [triangle.a, triangle.b, triangle.c];
-        let mapped = original.map(|vertex| canonical[vertex]);
-        // Never replace valid topology with a degenerate triangle.
-        if mapped != original
-            && mapped[0] != mapped[1]
-            && mapped[1] != mapped[2]
-            && mapped[0] != mapped[2]
-        {
-            [triangle.a, triangle.b, triangle.c] = mapped;
-            reindexed.push((index, original));
-        }
-    }
-
-    // Reject only faces whose ENTIRE projected area is supported by the union
-    // of higher-priority patch triangles. A centroid test silently discards
-    // valid corners and holes. Use a bounded triangle-AABB index (including
-    // interiors of large triangles), and an exact planar polygon subtraction.
-    let position = |vertex: usize| {
-        let point = points[vertex];
-        Vector3::new(f64::from(point.x), f64::from(point.y), f64::from(point.z))
-    };
+    let position = |vertex: usize| world(points[vertex]);
     let geometry: Vec<Option<TriangleGeometry>> = triangles
         .iter()
         .map(|triangle| TriangleGeometry::new([triangle.a, triangle.b, triangle.c].map(position)))
         .collect();
-    let mut edges: Vec<f64> = geometry
-        .iter()
-        .flatten()
-        .flat_map(|geometry| geometry.edges)
-        .collect();
-    edges.sort_by(f64::total_cmp);
-    let Some(&median_edge) = edges.get(edges.len() / 2) else {
-        return Default::default();
-    };
-    drop(edges);
-    // Reference-scale drift can exceed half an edge, but only a confirmed
-    // fused patch pair can use this bounded normal-distance allowance.
-    let tolerance = median_edge * MAX_OVERLAP_DISTANCE_FRACTION;
-    let cell = (median_edge * 2.0).max(GEOMETRIC_EPSILON);
-    let mut keep = vec![true; triangles.len()];
-    // Kept triangles of processed patches, one posting per triangle.
-    let mut kept_grid = LevelGrid::<3>::new(cell);
-    let mut all_kept = Vec::new();
-    let mut removed_duplicate_triangles = 0;
-    let mut remaining_overlap_triangles = 0;
-    let mut clipping_budget_exhausted = 0;
-    let mut tally = PostingTally::default();
-    let mut uncalibrated_patch_pairs = Vec::new();
-    // Triangles removed because one owner's image owned them, in removal order.
-    let mut image_removals: Vec<ImageRemoval> = Vec::new();
-    // Retained, partially owned triangles to clip (owned merges only).
-    let mut clip_jobs: Vec<ClipJob> = Vec::new();
+    let median_edge = median_edge(&geometry)?;
     let total_area: f64 = geometry.iter().flatten().map(TriangleGeometry::area).sum();
-    // Kept triangles of each processed patch with a reference camera,
-    // projected into that camera and indexed on a grid over its image.
-    let mut footprints: Vec<Footprint> = Vec::new();
-    // Scale anchors per patch pair: both sides of every accepted fusion pair
-    // between exactly those two patches (after remapping, triangles may refer
-    // to the kept side).
-    let mut scale_anchors: HashMap<(usize, usize), BTreeSet<usize>> = HashMap::new();
-    for &(a, b) in &accepted_pairs {
-        if let (Some(left), Some(right)) = (group_of(a), group_of(b)) {
-            scale_anchors
-                .entry((left.min(right), left.max(right)))
-                .or_default()
-                .extend([a, b]);
-        }
-    }
-    // Only original components joined by a fusion-accepted pair may own each
-    // other, in the image as in the 3D test: one seam pair between two
-    // patches does not authorize deleting an unrelated island.
-    let mut cluster_parent: HashMap<usize, usize> = HashMap::new();
-    fn cluster_root(parent: &mut HashMap<usize, usize>, node: usize) -> usize {
-        let mut root = node;
-        while let Some(&next) = parent.get(&root).filter(|&&next| next != root) {
-            root = next;
-        }
-        parent.insert(node, root);
-        root
-    }
-    for &(left, right) in &linked_components {
-        let (left, right) = (
-            cluster_root(&mut cluster_parent, left),
-            cluster_root(&mut cluster_parent, right),
-        );
-        cluster_parent.insert(left, right);
-    }
-    let cluster_of: HashMap<usize, usize> = cluster_parent
-        .keys()
-        .copied()
-        .collect::<Vec<_>>()
-        .into_iter()
-        .map(|node| (node, cluster_root(&mut cluster_parent, node)))
-        .collect();
-    let components_linked = |candidate: usize, component: usize| {
-        let own = component_by_triangle[candidate];
-        own != component
-            && cluster_of
-                .get(&own)
-                .is_some_and(|cluster| cluster_of.get(&component) == Some(cluster))
+    let mesh = OverlappingMesh {
+        triangles,
+        geometry: &geometry,
+        topology: &topology,
+        links: &links,
+        reference_cameras,
+        // Reference-scale drift can exceed half an edge, but only a confirmed
+        // fused patch pair can use this bounded normal-distance allowance.
+        tolerance: median_edge * MAX_OVERLAP_DISTANCE_FRACTION,
+        cell: (median_edge * 2.0).max(GEOMETRIC_EPSILON),
     };
-
-    for (patch_rank, patch) in order.iter().enumerate() {
-        if control.is_canceled() {
-            return Default::default();
-        }
-        let members: Vec<usize> = patch_of
-            .iter()
-            .enumerate()
-            .filter_map(|(index, owner)| (*owner == Some(*patch)).then_some(index))
-            .collect();
-        if patch_rank > 0 {
-            // Fusion-linked owners, each with this patch's depth scale relative
-            // to it: the median over loosely agreeing overlaps of triangles at
-            // fusion-accepted seam vertices, so the scale is anchored to the
-            // surface fusion proved shared and not to whatever layer has the
-            // most overlap. Too few anchored samples leave the scale at 1.
-            let owners: Vec<(usize, &Footprint, f64)> = footprints
-                .iter()
-                .enumerate()
-                .filter(|(_, footprint)| {
-                    linked_patches
-                        .contains(&(footprint.patch.min(*patch), footprint.patch.max(*patch)))
-                })
-                .map(|(slot, footprint)| {
-                    let anchors = scale_anchors
-                        .get(&(footprint.patch.min(*patch), footprint.patch.max(*patch)));
-                    // Both sides of every sample touch an accepted seam pair
-                    // of exactly these two patches, so an attached layer of
-                    // either patch cannot set the scale.
-                    let anchored = |vertices: &[usize; 3]| {
-                        vertices
-                            .iter()
-                            .any(|vertex| anchors.is_some_and(|set| set.contains(vertex)))
-                    };
-                    let mut ratios: Vec<f64> = Vec::new();
-                    for &index in &members {
-                        if ratios.len() >= MAX_SCALE_SAMPLES {
-                            break;
-                        }
-                        let triangle = &triangles[index];
-                        let Some(candidate) = geometry[index].as_ref() else {
-                            continue;
-                        };
-                        if anchored(&[triangle.a, triangle.b, triangle.c]) {
-                            ratios.extend(footprint.depth_ratios_tallied(
-                                &candidate.corners,
-                                &|component| components_linked(index, component),
-                                &anchored,
-                                MAX_SCALE_SAMPLES - ratios.len(),
-                                &mut tally,
-                            ));
-                        }
-                    }
-                    ratios.sort_by(f64::total_cmp);
-                    let scale = if ratios.len() >= MIN_SCALE_SAMPLES {
-                        ratios[ratios.len() / 2]
-                    } else {
-                        uncalibrated_patch_pairs.push((footprint.patch, *patch));
-                        1.0
-                    };
-                    (slot, footprint, scale)
-                })
-                .collect();
-            // A linked, already processed patch without a footprint (no
-            // reference camera) can only be judged by the 3D test.
-            let imageless_owner = order[..patch_rank].iter().any(|owner| {
-                linked_patches.contains(&((*owner).min(*patch), (*owner).max(*patch)))
-                    && !footprints.iter().any(|footprint| footprint.patch == *owner)
-            });
-            for &index in &members {
-                if control.is_canceled() {
-                    return Default::default();
-                }
-                let Some(candidate) = &geometry[index] else {
-                    continue;
-                };
-                let linked = |component: usize| components_linked(index, component);
-                // `None` from an owner means its image could not judge the
-                // triangle at all (behind the camera, degenerate, or too large
-                // for the bounded query); components it could not project are
-                // left unjudged individually.
-                let mut judged_patches = BTreeSet::new();
-                let mut unjudged_triangles: HashMap<usize, Vec<usize>> = HashMap::new();
-                // Each judged ownership with the owner's footprint and scale.
-                let mut judged: Vec<(Ownership, usize, f64)> = Vec::new();
-                let mut cut_off = false;
-                for &(slot, footprint, scale) in &owners {
-                    match footprint.ownership_tallied(
-                        &candidate.corners,
-                        scale,
-                        &linked,
-                        &mut tally,
-                    ) {
-                        Ok((ownership, unjudged)) => {
-                            if unjudged.is_empty() {
-                                judged_patches.insert(footprint.patch);
-                            } else {
-                                unjudged_triangles.insert(footprint.patch, unjudged);
-                            }
-                            judged.push((ownership, slot, scale));
-                        }
-                        // Fail closed: a lookup cut off at the posting bound
-                        // could under-estimate ownership in this image and
-                        // the 3D test would face the same dense overlap, so
-                        // the candidate is kept unjudged.
-                        Err(Unjudged::PostingBound) => {
-                            cut_off = true;
-                            break;
-                        }
-                        Err(Unjudged::Unprojectable | Unjudged::TooManyCells) => {}
-                    }
-                }
-                if cut_off {
-                    continue;
-                }
-                let (owned, owner_slot, owner_scale) = judged.iter().copied().fold(
-                    (Ownership::default(), usize::MAX, 1.0),
-                    |best, next| {
-                        if next.0.image_share > best.0.image_share {
-                            next
-                        } else {
-                            best
-                        }
-                    },
-                );
-                if owned.image_share >= MIN_IMAGE_OWNERSHIP_SHARE {
-                    keep[index] = false;
-                    removed_duplicate_triangles += 1;
-                    image_removals.push(ImageRemoval {
-                        triangle: index,
-                        footprint: owner_slot,
-                        scale: owner_scale,
-                        unowned_area: (owned.image_share < 1.0 - OWNERSHIP_EPSILON)
-                            .then(|| (candidate.area() - owned.surface_area).max(0.0)),
-                    });
-                    continue;
-                }
-                // A linked owner that judged this triangle in its image keeps
-                // its depth rejection: the looser 3D test only considers
-                // owners whose image could not judge (or that have none).
-                if judged_patches.len() == owners.len() && !imageless_owner {
-                    if owned.image_share > OWNERSHIP_EPSILON {
-                        remaining_overlap_triangles += 1;
-                        if clip_overlaps {
-                            clip_jobs.push(ClipJob {
-                                triangle: index,
-                                footprint: owner_slot,
-                                scale: owner_scale,
-                            });
-                        }
-                    }
-                    continue;
-                }
-                let mut nearby = BTreeSet::<usize>::new();
-                let (low, high) = candidate.aabb(0.0);
-                let mut budget = PostingBudget::per_query();
-                let found = match kept_grid.query_bounded(
-                    low,
-                    high,
-                    MAX_GRID_CELLS,
-                    &mut budget,
-                    &mut nearby,
-                ) {
-                    // The exact list of kept triangles counts against the
-                    // same posting bound.
-                    Err(QueryLimit::Cells) => budget.take_into(&all_kept, &mut nearby),
-                    found => found,
-                };
-                tally.record(&budget, &found);
-                if found.is_err() {
-                    // Fail closed: cut off at the posting bound, keep it.
-                    continue;
-                }
-                let candidates = nearby
-                    .into_iter()
-                    .filter(|&other| {
-                        // The same (transitive) link the image test uses.
-                        components_linked(index, component_by_triangle[other])
-                            && match patch_of[other] {
-                                Some(owner) if judged_patches.contains(&owner) => false,
-                                Some(owner) => unjudged_triangles
-                                    .get(&owner)
-                                    .is_none_or(|unjudged| unjudged.contains(&other)),
-                                None => true,
-                            }
-                    })
-                    .filter_map(|other| geometry[other].as_ref());
-                match candidate.coverage(candidates, tolerance) {
-                    Coverage::Full => {
-                        keep[index] = false;
-                        removed_duplicate_triangles += 1;
-                    }
-                    // Kept, and reported apart from ordinary partial overlap:
-                    // the bounded subtraction stopped before it could decide.
-                    Coverage::BudgetExhausted { .. } => clipping_budget_exhausted += 1,
-                    // In the absence of proven full coverage keep the original
-                    // face: it may be the only evidence at a hole or boundary.
-                    Coverage::Partial => remaining_overlap_triangles += 1,
-                    Coverage::Uncovered if owned.image_share > OWNERSHIP_EPSILON => {
-                        remaining_overlap_triangles += 1;
-                    }
-                    Coverage::Uncovered => {}
-                }
-            }
-        }
-        // Do not index this patch until it has been processed: triangles of a
-        // single camera patch cannot erase each other.
-        if let Some(camera) = reference_cameras.get(*patch).copied().flatten() {
-            let kept: Vec<KeptTriangle> = members
-                .iter()
-                .filter(|&&index| keep[index])
-                .filter_map(|&index| {
-                    let triangle = &triangles[index];
-                    geometry[index].as_ref().map(|surface| {
-                        (
-                            surface.corners,
-                            component_by_triangle[index],
-                            [triangle.a, triangle.b, triangle.c],
-                            index,
-                        )
-                    })
-                })
-                .collect();
-            if let Some(footprint) = Footprint::new(*patch, camera, &kept) {
-                footprints.push(footprint);
-            }
-        }
-        for &index in &members {
-            if !keep[index] {
-                continue;
-            }
-            let Some(surface) = &geometry[index] else {
-                continue;
-            };
-            all_kept.push(index);
-            let (low, high) = surface.aabb(tolerance);
-            kept_grid.insert(index, low, high);
-        }
-    }
+    let mut tally = PostingTally::default();
+    let mut duplicates = Duplicates::find(&mesh, &mut tally, control)?;
     // Close the gaps trimmed seams left, over existing vertices only.
     let stitches = stitch_trimmed_seams(
         &SeamInputs {
             vertices: points.len(),
-            triangles,
-            keep: &keep,
+            triangles: mesh.triangles,
+            keep: &duplicates.keep,
             geometry: &geometry,
             membership,
-            patch_of: &patch_of,
-            footprints: &footprints,
-            removals: &image_removals,
-            kept_grid: &kept_grid,
-            all_kept: &all_kept,
-            tolerance,
-            cell,
+            patch_of: &topology.patch_of,
+            footprints: &duplicates.footprints,
+            removals: &duplicates.image_removals,
+            kept_grid: &duplicates.kept_grid,
+            all_kept: &duplicates.all_kept,
+            tolerance: mesh.tolerance,
+            cell: mesh.cell,
         },
         &position,
-        &|triangle, component| components_linked(triangle, component),
+        &|triangle, component| mesh.linked(triangle, component),
         &mut tally,
     );
-    // Hybrid clip: a trimmed seam whose unowned area no accepted stitch
-    // covers would leave that area as a gap, so it is clipped against its
-    // owner instead of removed (owned merges only). One a stitch covers stays
-    // removed: its remainder would overlap the stitch.
-    let hybrid_jobs: Vec<(usize, ClipJob)> = if clip_overlaps {
-        image_removals
-            .iter()
-            .zip(&stitches.covered)
-            .enumerate()
-            .filter(|(_, (removal, covered))| removal.unowned_area.is_some() && !**covered)
-            .map(|(slot, (removal, _))| {
-                (
-                    slot,
-                    ClipJob {
-                        triangle: removal.triangle,
-                        footprint: removal.footprint,
-                        scale: removal.scale,
-                    },
-                )
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
-    // Clip the retained overlap seams, then the hybrid seams.
-    let mut clip_state = ClipState::new(points.len());
-    let mut clipped: Vec<(usize, clip::Pieces)> = Vec::new();
-    let mut clip_failures = 0;
-    let mut hybrid_clipped = vec![false; image_removals.len()];
-    let mut hybrid_clip_failures = 0;
-    if !clip_jobs.is_empty() || !hybrid_jobs.is_empty() {
-        let source_corners = |mesh_index: usize| {
-            reindexed
-                .binary_search_by_key(&mesh_index, |(index, _)| *index)
-                .map(|slot| reindexed[slot].1)
-                .unwrap_or_else(|_| {
-                    let t = &triangles[mesh_index];
-                    [t.a, t.b, t.c]
-                })
-        };
-        let corners = |index: usize| geometry[index].as_ref().map(|g| g.corners);
-        let inputs = ClipInputs {
+    let clips = if clip_overlaps {
+        SeamClips::of(
+            &mesh,
+            &duplicates,
+            &stitches.covered,
             points,
-            triangles,
-            corners: &corners,
-            footprints: &footprints,
             point_origins,
-            group_of: &group_of,
-            source_corners: &source_corners,
-            linked: &|triangle, component| components_linked(triangle, component),
-        };
-        for job in &clip_jobs {
-            if control.is_canceled() {
-                return Default::default();
-            }
-            match clip::clip_overlap(&inputs, &mut clip_state, job, &mut tally) {
-                Ok(pieces) => clipped.push((job.triangle, pieces)),
-                Err(_) => clip_failures += 1,
-            }
-        }
-        // A hybrid clip that fails leaves the seam removed, as before.
-        for (slot, job) in &hybrid_jobs {
-            if control.is_canceled() {
-                return Default::default();
-            }
-            match clip::clip_overlap(&inputs, &mut clip_state, job, &mut tally) {
-                Ok(pieces) => {
-                    clipped.push((job.triangle, pieces));
-                    hybrid_clipped[*slot] = true;
-                }
-                Err(_) => hybrid_clip_failures += 1,
-            }
-        }
-    }
-    drop((clip_jobs, hybrid_jobs));
-    let hybrid_clipped_seam_triangles = hybrid_clipped.iter().filter(|&&done| done).count();
-    removed_duplicate_triangles -= hybrid_clipped_seam_triangles;
+            &reindexed,
+            &mut tally,
+            control,
+        )?
+    } else {
+        SeamClips::none(points.len(), &duplicates)
+    };
+    let hybrid_clipped = clips.hybrid_clipped.iter().filter(|&&done| done).count();
     let mut trimmed_seam_triangles = 0;
     let mut trimmed_seam_area = 0.0;
-    for (removal, hybrid) in image_removals.iter().zip(&hybrid_clipped) {
+    for (removal, hybrid) in duplicates.image_removals.iter().zip(&clips.hybrid_clipped) {
         if let (Some(area), false) = (removal.unowned_area, hybrid) {
             trimmed_seam_triangles += 1;
             trimmed_seam_area += area;
         }
     }
-    drop((footprints, kept_grid, all_kept, image_removals));
-    for (index, _) in &clipped {
+    let mut stats = MergeStats {
+        clipped_overlap_triangles: clips.clipped.len() - hybrid_clipped,
+        unclipped_overlap_triangles: clips.failures,
+        hybrid_clipped_seam_triangles: hybrid_clipped,
+        hybrid_clip_failures: clips.hybrid_failures,
+        clip_pieces: clips.clipped.iter().map(|(_, pieces)| pieces.len()).sum(),
+        derived_vertices: clips.state.derived.len(),
+        fused_pairs: shared.fused_pairs,
+        provenance_separated_pairs: shared.provenance_separated_pairs,
+        removed_duplicate_triangles: duplicates.removed - hybrid_clipped,
+        remaining_overlap_triangles: duplicates.remaining_overlaps,
+        clipping_budget_exhausted: duplicates.clipping_budget_exhausted,
+        uncalibrated_patch_pairs: std::mem::take(&mut duplicates.uncalibrated_patch_pairs),
+        trimmed_seam_triangles,
+        trimmed_seam_area_share: if total_area > 0.0 {
+            trimmed_seam_area / total_area
+        } else {
+            0.0
+        },
+        stitched_seam_triangles: stitches.triangles.len(),
+        max_postings_per_query: tally.max_postings,
+        posting_bound_hits: tally.bound_hits,
+        ..MergeStats::default()
+    };
+    // Only the kept flags outlive this point: release the spatial indexes.
+    let mut keep = duplicates.keep;
+    drop((
+        duplicates.footprints,
+        duplicates.kept_grid,
+        duplicates.all_kept,
+        duplicates.image_removals,
+        duplicates.partly_owned,
+    ));
+    for (index, _) in &clips.clipped {
         keep[*index] = false;
     }
-    let stitches = stitches.triangles;
-    let stitched_seam_triangles = stitches.len();
-    let group_count = membership
+    stats.retained_by_group = retained_by_group(&topology, &keep, &clips.clipped);
+    stats.shared_vertices = shared_vertices(triangles, &topology, &keep);
+    let original_confidence: Vec<f32> = clips
+        .clipped
         .iter()
-        .flatten()
-        .max()
-        .map_or(0, |group| group + 1);
-    let mut retained_by_group = vec![0; group_count];
-    for (index, owner) in patch_of.iter().enumerate() {
-        if let (true, Some(group)) = (keep[index], owner) {
-            retained_by_group[*group] += 1;
-        }
-    }
-    for (index, pieces) in &clipped {
-        if let Some(group) = patch_of[*index] {
-            retained_by_group[group] += pieces.len();
-        }
-    }
-    // A vertex is shared when retained triangles of at least two original
-    // patches reference it.
-    let mut vertex_owner: HashMap<usize, (Option<usize>, bool)> = HashMap::new();
-    for (index, triangle) in triangles.iter().enumerate() {
-        if !keep[index] {
-            continue;
-        }
-        for vertex in [triangle.a, triangle.b, triangle.c] {
-            let entry = vertex_owner
-                .entry(vertex)
-                .or_insert((patch_of[index], false));
-            if entry.0 != patch_of[index] {
-                entry.1 = true;
-            }
-        }
-    }
-    let shared_vertices = vertex_owner.values().filter(|(_, shared)| *shared).count();
-    drop(vertex_owner);
-    let original_confidence: HashMap<usize, f32> = clipped
-        .iter()
-        .map(|(index, _)| (*index, triangles[*index].confidence))
+        .map(|(index, _)| triangles[*index].confidence)
         .collect();
     let mut index = 0;
     triangles.retain(|_| {
         index += 1;
         keep[index - 1]
     });
-    let mut retained_before = 0;
-    let mut next_reindexed = reindexed.iter().peekable();
-    let mut triangle_sources = Vec::new();
-    for (original, kept) in keep.iter().enumerate() {
-        if let Some((_, corners)) = next_reindexed.next_if(|(index, _)| *index == original) {
-            if *kept {
-                triangle_sources.push(crate::TriangleSourceCorners {
-                    triangle: retained_before,
-                    corners: *corners,
-                });
-            }
-        }
-        retained_before += usize::from(*kept);
-    }
-    drop(reindexed);
+    stats.triangle_sources = retained_sources(&keep, reindexed);
     // Stitches are new triangles over existing vertices, appended after every
-    // retained one: they carry no source corners.
-    triangles.extend(stitches);
-    // Clipped remainders follow, also without source corners.
-    let clipped_overlap_triangles = clipped.len() - hybrid_clipped_seam_triangles;
-    let mut clip_pieces = 0;
-    for (index, pieces) in clipped {
-        let confidence = original_confidence[&index];
-        clip_pieces += pieces.len();
+    // retained one; clipped remainders follow. Neither has source corners.
+    triangles.extend(stitches.triangles);
+    for ((_, pieces), confidence) in clips.clipped.into_iter().zip(original_confidence) {
         triangles.extend(pieces.into_iter().map(|[a, b, c]| MeshTriangle {
             a,
             b,
@@ -872,107 +362,202 @@ fn merge_impl(
             confidence,
         }));
     }
+    let state = clips.state;
     // Zipper: split every edge a clip placed a vertex inside.
-    let mut conformed_triangles = 0;
-    let mut conformance_failures = 0;
-    let mut pinched_conformed_triangles = 0;
-    if clip_state.has_records() {
-        let derived_position = |vertex: usize| {
-            if vertex < points.len() {
-                position(vertex)
-            } else {
-                let p = clip_state.derived[vertex - points.len()].point;
-                Vector3::new(f64::from(p.x), f64::from(p.y), f64::from(p.z))
-            }
+    if state.has_records() {
+        let derived_position = |vertex: usize| match vertex.checked_sub(points.len()) {
+            None => position(vertex),
+            Some(derived) => world(state.derived[derived].point),
         };
-        let Some(conformance) =
-            clip::conform_edges(&clip_state, triangles, &derived_position, control)
-        else {
-            return Default::default();
-        };
-        conformance_failures = conformance.failures;
-        conformed_triangles = conformance.split.len();
-        pinched_conformed_triangles = conformance.pinched;
+        let conformance = clip::conform_edges(&state, triangles, &derived_position, control)?;
+        stats.conformance_failures = conformance.failures;
+        stats.conformed_triangles = conformance.split.len();
+        stats.pinched_conformed_triangles = conformance.pinched;
         let split: BTreeSet<usize> = conformance.split.into_iter().collect();
-        triangle_sources.retain(|source| !split.contains(&source.triangle));
+        stats
+            .triangle_sources
+            .retain(|source| !split.contains(&source.triangle));
     }
-    let derived_groups: Vec<Option<usize>> =
-        clip_state.derived.iter().map(|entry| entry.group).collect();
-    let group_of = |vertex: usize| {
-        if vertex < points.len() {
-            group_of(vertex)
-        } else {
-            derived_groups.get(vertex - points.len()).copied().flatten()
-        }
+    let group_of = |vertex: usize| match vertex.checked_sub(points.len()) {
+        None => topology.group_of(vertex),
+        Some(derived) => state.derived.get(derived).and_then(|entry| entry.group),
     };
+    let connectivity = PatchConnectivity::of(triangles, &group_of, control)?;
+    stats.cross_reference_triangles = connectivity.cross_reference_triangles;
+    stats.patch_components = connectivity.components;
+    stats.meshed_patches = connectivity.meshed_patches;
+    Some((stats, state.derived))
+}
 
-    // Topology after the merge.
-    let mut patches: BTreeSet<usize> = BTreeSet::new();
-    let mut cross_reference_triangles = 0;
-    let mut links = Vec::new();
-    for triangle in triangles.iter() {
-        if control.is_canceled() {
-            return Default::default();
+fn world(point: Point3) -> Vector3<f64> {
+    Vector3::new(f64::from(point.x), f64::from(point.y), f64::from(point.z))
+}
+
+/// Median accepted edge length; `None` without a judgeable triangle.
+fn median_edge(geometry: &[Option<TriangleGeometry>]) -> Option<f64> {
+    let mut edges: Vec<f64> = geometry
+        .iter()
+        .flatten()
+        .flat_map(|geometry| geometry.edges)
+        .collect();
+    edges.sort_by(f64::total_cmp);
+    edges.get(edges.len() / 2).copied()
+}
+
+/// The clips of one owned merge.
+struct SeamClips {
+    state: ClipState,
+    /// Every clipped triangle with what remains of it.
+    clipped: Vec<(usize, clip::Pieces)>,
+    /// Retained overlaps that could not be clipped; they stay whole.
+    failures: usize,
+    /// Per image removal: whether it was clipped instead of removed.
+    hybrid_clipped: Vec<bool>,
+    /// Hybrid clips that failed; their seams stay removed.
+    hybrid_failures: usize,
+}
+
+impl SeamClips {
+    fn none(points: usize, duplicates: &Duplicates) -> Self {
+        Self {
+            state: ClipState::new(points),
+            clipped: Vec::new(),
+            failures: 0,
+            hybrid_clipped: vec![false; duplicates.image_removals.len()],
+            hybrid_failures: 0,
         }
-        let groups: Vec<Option<usize>> = [triangle.a, triangle.b, triangle.c]
-            .iter()
-            .map(|vertex| group_of(*vertex))
-            .collect();
-        patches.extend(groups.iter().flatten());
-        if groups.iter().any(|group| *group != groups[0]) {
-            cross_reference_triangles += 1;
-            let present: Vec<usize> = groups.iter().flatten().copied().collect();
-            for pair in present.windows(2) {
-                links.push((pair[0], pair[1]));
+    }
+
+    /// Clip the retained overlap seams, then the hybrid seams: a trimmed seam
+    /// whose unowned area no accepted stitch covers (`covered`) would leave that
+    /// area as a gap, so it is clipped against its owner instead of removed. One
+    /// a stitch covers stays removed: its remainder would overlap the stitch.
+    /// `None` when canceled.
+    #[allow(clippy::too_many_arguments)]
+    fn of(
+        mesh: &OverlappingMesh<'_>,
+        duplicates: &Duplicates,
+        covered: &[bool],
+        points: &[Point3],
+        point_origins: &[Option<crate::EvidenceOrigin>],
+        reindexed: &[(usize, [usize; 3])],
+        tally: &mut PostingTally,
+        control: &mut crate::ReconstructionControl<'_>,
+    ) -> Option<Self> {
+        let source_corners = |mesh_index: usize| {
+            reindexed
+                .binary_search_by_key(&mesh_index, |(index, _)| *index)
+                .map(|slot| reindexed[slot].1)
+                .unwrap_or_else(|_| {
+                    let t = &mesh.triangles[mesh_index];
+                    [t.a, t.b, t.c]
+                })
+        };
+        let inputs = ClipInputs {
+            points,
+            triangles: mesh.triangles,
+            corners: &|index| mesh.geometry[index].as_ref().map(|g| g.corners),
+            footprints: &duplicates.footprints,
+            point_origins,
+            group_of: &|vertex| mesh.topology.group_of(vertex),
+            source_corners: &source_corners,
+            linked: &|triangle, component| mesh.linked(triangle, component),
+        };
+        let mut clips = Self::none(points.len(), duplicates);
+        for job in &duplicates.partly_owned {
+            if control.is_canceled() {
+                return None;
+            }
+            match clip::clip_overlap(&inputs, &mut clips.state, job, tally) {
+                Ok(pieces) => clips.clipped.push((job.triangle, pieces)),
+                Err(_) => clips.failures += 1,
             }
         }
+        for (slot, removal) in duplicates.image_removals.iter().enumerate() {
+            if removal.unowned_area.is_none() || covered[slot] {
+                continue;
+            }
+            if control.is_canceled() {
+                return None;
+            }
+            let job = ClipJob {
+                triangle: removal.triangle,
+                footprint: removal.footprint,
+                scale: removal.scale,
+            };
+            match clip::clip_overlap(&inputs, &mut clips.state, &job, tally) {
+                Ok(pieces) => {
+                    clips.clipped.push((job.triangle, pieces));
+                    clips.hybrid_clipped[slot] = true;
+                }
+                Err(_) => clips.hybrid_failures += 1,
+            }
+        }
+        Some(clips)
     }
-    let patch_list: Vec<usize> = patches.iter().copied().collect();
-    let mut parent: Vec<usize> = (0..patch_list.len()).collect();
-    let slot = |group: usize| patch_list.binary_search(&group).ok();
-    for (left, right) in links {
-        if let (Some(left), Some(right)) = (slot(left), slot(right)) {
-            let (left, right) = (find(&mut parent, left), find(&mut parent, right));
-            parent[left] = right;
+}
+
+/// Retained triangles and clip remainders per support group.
+fn retained_by_group(
+    topology: &PatchTopology<'_>,
+    keep: &[bool],
+    clipped: &[(usize, clip::Pieces)],
+) -> Vec<usize> {
+    let mut retained = vec![0; topology.group_count()];
+    for (kept, owner) in keep.iter().zip(&topology.patch_of) {
+        if let (true, Some(group)) = (kept, owner) {
+            retained[*group] += 1;
         }
     }
-    let patch_components = (0..patch_list.len())
-        .filter(|index| find(&mut parent, *index) == *index)
-        .count();
+    for (index, pieces) in clipped {
+        if let Some(group) = topology.patch_of[*index] {
+            retained[group] += pieces.len();
+        }
+    }
+    retained
+}
 
-    let stats = MergeStats {
-        clipped_overlap_triangles,
-        clip_pieces,
-        derived_vertices: clip_state.derived.len(),
-        unclipped_overlap_triangles: clip_failures,
-        hybrid_clipped_seam_triangles,
-        hybrid_clip_failures,
-        conformed_triangles,
-        conformance_failures,
-        pinched_conformed_triangles,
-        fused_pairs,
-        shared_vertices,
-        cross_reference_triangles,
-        removed_duplicate_triangles,
-        remaining_overlap_triangles,
-        provenance_separated_pairs,
-        trimmed_seam_triangles,
-        trimmed_seam_area_share: if total_area > 0.0 {
-            trimmed_seam_area / total_area
-        } else {
-            0.0
-        },
-        stitched_seam_triangles,
-        uncalibrated_patch_pairs,
-        retained_by_group,
-        patch_components,
-        meshed_patches: patch_list.len(),
-        max_postings_per_query: tally.max_postings,
-        posting_bound_hits: tally.bound_hits,
-        clipping_budget_exhausted,
-        triangle_sources,
-    };
-    (stats, clip_state.derived)
+/// Vertices that retained triangles of at least two original patches reference.
+fn shared_vertices(
+    triangles: &[MeshTriangle],
+    topology: &PatchTopology<'_>,
+    keep: &[bool],
+) -> usize {
+    let mut owners: HashMap<usize, (Option<usize>, bool)> = HashMap::new();
+    for (index, triangle) in triangles.iter().enumerate() {
+        if !keep[index] {
+            continue;
+        }
+        let patch = topology.patch_of[index];
+        for vertex in [triangle.a, triangle.b, triangle.c] {
+            let entry = owners.entry(vertex).or_insert((patch, false));
+            entry.1 |= entry.0 != patch;
+        }
+    }
+    owners.values().filter(|(_, shared)| *shared).count()
+}
+
+/// The original corners of the re-indexed triangles that were kept, by their
+/// index among the retained triangles.
+fn retained_sources(
+    keep: &[bool],
+    reindexed: Vec<(usize, [usize; 3])>,
+) -> Vec<crate::TriangleSourceCorners> {
+    let mut retained_before = 0;
+    let mut reindexed = reindexed.into_iter().peekable();
+    let mut sources = Vec::new();
+    for (original, kept) in keep.iter().enumerate() {
+        if let Some((_, corners)) = reindexed.next_if(|(index, _)| *index == original) {
+            if *kept {
+                sources.push(crate::TriangleSourceCorners {
+                    triangle: retained_before,
+                    corners,
+                });
+            }
+        }
+        retained_before += usize::from(*kept);
+    }
+    sources
 }
 
 /// Conservative peak bytes [`merge_fused_patches`] allocates for a mesh of
@@ -1027,20 +612,6 @@ pub(crate) fn working_set_bytes(vertices: usize, triangles: usize) -> usize {
         .saturating_mul(per_vertex)
         .saturating_add(triangles.saturating_mul(per_triangle))
         .saturating_add(ownership_transients.max(stitch::working_set_bytes(vertices, triangles)))
-}
-
-fn find(parent: &mut [usize], index: usize) -> usize {
-    let mut root = index;
-    while parent[root] != root {
-        root = parent[root];
-    }
-    let mut node = index;
-    while parent[node] != root {
-        let next = parent[node];
-        parent[node] = root;
-        node = next;
-    }
-    root
 }
 
 #[cfg(test)]

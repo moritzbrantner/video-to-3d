@@ -44,6 +44,7 @@
 
 use super::image_ownership::{inverse_depth, Footprint, MAX_RELATIVE_DEPTH_DISAGREEMENT};
 use super::level_grid::PostingTally;
+use super::patches::find;
 use super::polygon::{cross2, polygon_area};
 use crate::{DerivedVertexSource, EvidenceOrigin, MeshTriangle, Point3};
 use nalgebra::{Vector2, Vector3};
@@ -561,16 +562,16 @@ pub(super) fn clip_overlap(
     // One connected graph without dangling edges.
     let mut parent: Vec<usize> = (0..nodes.len()).collect();
     for &(a, b) in &edges {
-        let (a, b) = (super::find(&mut parent, a), super::find(&mut parent, b));
+        let (a, b) = (find(&mut parent, a), find(&mut parent, b));
         parent[a] = b;
     }
     let used: Vec<usize> = (0..nodes.len())
         .filter(|&node| !neighbours[node].is_empty())
         .collect();
-    let root = super::find(&mut parent, used[0]);
+    let root = find(&mut parent, used[0]);
     if used
         .iter()
-        .any(|&node| super::find(&mut parent, node) != root || neighbours[node].len() < 2)
+        .any(|&node| find(&mut parent, node) != root || neighbours[node].len() < 2)
     {
         return Err(ClipFailure::Unverified);
     }

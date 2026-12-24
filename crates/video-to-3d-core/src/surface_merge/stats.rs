@@ -85,34 +85,68 @@ pub(crate) struct MergeStats {
 
 impl MergeStats {
     pub fn diagnostic(&self, support_groups: usize) -> String {
+        let Self {
+            fused_pairs,
+            shared_vertices,
+            cross_reference_triangles,
+            provenance_separated_pairs,
+            removed_duplicate_triangles,
+            trimmed_seam_triangles,
+            stitched_seam_triangles,
+            remaining_overlap_triangles,
+            posting_bound_hits,
+            max_postings_per_query,
+            clipping_budget_exhausted,
+            meshed_patches,
+            patch_components,
+            clipped_overlap_triangles,
+            hybrid_clipped_seam_triangles,
+            clip_pieces,
+            derived_vertices,
+            conformed_triangles,
+            pinched_conformed_triangles,
+            unclipped_overlap_triangles,
+            hybrid_clip_failures,
+            ..
+        } = self;
+        let uncalibrated_pairs = self.uncalibrated_patch_pairs.len();
+        let trimmed_percent = self.trimmed_seam_area_share * 100.0;
         format!(
-            "Overlapping reference patches: {} fused seam pair(s) became shared vertices ({} shared vertices, {} cross-reference triangles) and {} kept separate vertices because their endpoints carry different evidence origins; {} duplicated overlap triangle(s) were dropped in favour of the patch already meshing that surface, {} of them seam triangles owned only in part, trimming {:.2}% of the accepted mesh area; {} seam stitch triangle(s) over existing vertices closed the gaps trimmed seams left, only where the removed triangles observed the surface at the owner's depth; and {} partially overlapping triangle(s) were retained to preserve supported geometry. {} linked patch pair(s) had too few anchored overlap samples to calibrate their relative depth scale and were compared uncalibrated. {} candidate lookup(s) hit the posting bound of {} owner triangles (at most {} processed by one lookup) and {} triangle(s) exhausted the clipping budget of {} fragments; both were retained unjudged. {} of {} camera-support group(s) carry triangles, forming {} connected patch component(s). {} partially owned overlap triangle(s) and {} trimmed seam triangle(s) whose unowned area no stitch covered (hybrid clips) were clipped against their owner at the same depth into {} remainder triangle(s), deriving {} vertex(es) on owner edges with source-triangle and barycentric lineage (derived geometry, not new observations) and splitting {} triangle(s) at them so no vertex lies inside another edge ({} of them pinched at a vertex recorded inside two of their edges); {} overlap triangle(s) could not be clipped verifiably and were kept whole, and {} hybrid clip(s) could not be verified and stayed removed. Only fusion-accepted pairs were merged; no observed vertex was created or moved, and gaps no patch observed stay open.",
-            self.fused_pairs,
-            self.shared_vertices,
-            self.cross_reference_triangles,
-            self.provenance_separated_pairs,
-            self.removed_duplicate_triangles,
-            self.trimmed_seam_triangles,
-            self.trimmed_seam_area_share * 100.0,
-            self.stitched_seam_triangles,
-            self.remaining_overlap_triangles,
-            self.uncalibrated_patch_pairs.len(),
-            self.posting_bound_hits,
-            MAX_POSTINGS_PER_QUERY,
-            self.max_postings_per_query,
-            self.clipping_budget_exhausted,
-            MAX_UNCOVERED_PIECES,
-            self.meshed_patches,
-            support_groups,
-            self.patch_components,
-            self.clipped_overlap_triangles,
-            self.hybrid_clipped_seam_triangles,
-            self.clip_pieces,
-            self.derived_vertices,
-            self.conformed_triangles,
-            self.pinched_conformed_triangles,
-            self.unclipped_overlap_triangles,
-            self.hybrid_clip_failures,
+            "Overlapping reference patches: {fused_pairs} fused seam pair(s) became shared \
+             vertices ({shared_vertices} shared vertices, {cross_reference_triangles} \
+             cross-reference triangles) and {provenance_separated_pairs} kept separate vertices \
+             because their endpoints carry different evidence origins; \
+             {removed_duplicate_triangles} duplicated overlap triangle(s) were dropped in favour \
+             of the patch already meshing that surface, {trimmed_seam_triangles} of them seam \
+             triangles owned only in part, trimming {trimmed_percent:.2}% of the accepted mesh \
+             area; \
+             {stitched_seam_triangles} seam stitch triangle(s) over existing vertices closed the \
+             gaps trimmed seams left, only where the removed triangles observed the surface at \
+             the owner's depth; \
+             and {remaining_overlap_triangles} partially overlapping triangle(s) were retained \
+             to preserve supported geometry. \
+             {uncalibrated_pairs} linked patch pair(s) had too few anchored overlap samples to \
+             calibrate their relative depth scale and were compared uncalibrated. \
+             {posting_bound_hits} candidate lookup(s) hit the posting bound of \
+             {MAX_POSTINGS_PER_QUERY} owner triangles (at most {max_postings_per_query} \
+             processed by one lookup) and {clipping_budget_exhausted} triangle(s) exhausted the \
+             clipping budget of {MAX_UNCOVERED_PIECES} fragments; \
+             both were retained unjudged. \
+             {meshed_patches} of {support_groups} camera-support group(s) carry triangles, \
+             forming {patch_components} connected patch component(s). \
+             {clipped_overlap_triangles} partially owned overlap triangle(s) and \
+             {hybrid_clipped_seam_triangles} trimmed seam triangle(s) whose unowned area no \
+             stitch covered (hybrid clips) were clipped against their owner at the same depth \
+             into {clip_pieces} remainder triangle(s), deriving {derived_vertices} vertex(es) on \
+             owner edges with source-triangle and barycentric lineage (derived geometry, not new \
+             observations) and splitting {conformed_triangles} triangle(s) at them so no vertex \
+             lies inside another edge ({pinched_conformed_triangles} of them pinched at a vertex \
+             recorded inside two of their edges); \
+             {unclipped_overlap_triangles} overlap triangle(s) could not be clipped verifiably \
+             and were kept whole, and {hybrid_clip_failures} hybrid clip(s) could not be \
+             verified and stayed removed. \
+             Only fusion-accepted pairs were merged; \
+             no observed vertex was created or moved, and gaps no patch observed stay open."
         )
     }
 }
