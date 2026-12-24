@@ -1,3 +1,7 @@
+//! Surface mesh over the dense points: every reference patch is triangulated on
+//! its own sampling grid ([`reference_grid`]), then the patches are listed
+//! together over the shared point buffer.
+
 use crate::{
     dense::{DenseReferencePatchStats, DenseStats},
     multi_view::RegisteredCamera,
@@ -5,11 +9,16 @@ use crate::{
 };
 use serde::Serialize;
 
-mod legacy {
-    include!("mesh_legacy.rs");
-}
+mod reference_grid;
+use reference_grid::{triangulate_samples, GridMesh, GridMeshStats, ReferenceGrid};
 
-pub use legacy::MeshTriangle;
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, serde::Deserialize)]
+pub struct MeshTriangle {
+    pub a: usize,
+    pub b: usize,
+    pub c: usize,
+    pub confidence: f32,
+}
 
 #[derive(Clone, Debug, PartialEq, Default, Serialize, serde::Deserialize)]
 pub struct MeshReferencePatchStats {
@@ -24,6 +33,24 @@ pub struct MeshReferencePatchStats {
     pub accepted_triangles: usize,
     pub rejected_discontinuities: usize,
     pub rejected_degenerate: usize,
+}
+
+impl MeshReferencePatchStats {
+    fn of(reference_frame: usize, point_count: usize, stats: &GridMeshStats) -> Self {
+        Self {
+            reference_frame,
+            point_count,
+            attempted: stats.attempted,
+            skip_reason: stats.skip_reason.clone(),
+            grid_vertices: stats.grid_vertices,
+            rejected_grid_vertices: stats.rejected_grid_vertices,
+            candidate_cells: stats.candidate_cells,
+            candidate_triangles: stats.candidate_triangles,
+            accepted_triangles: stats.accepted_triangles,
+            rejected_discontinuities: stats.rejected_discontinuities,
+            rejected_degenerate: stats.rejected_degenerate,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Default, Serialize, serde::Deserialize)]
@@ -83,14 +110,19 @@ pub(super) fn reconstruct_dense_mesh_with_control(
 ) -> MeshAnalysis {
     if dense.reference_patches.is_empty() {
         if dense.attempted && dense_points.len() >= 3 && dense_points.len() != grid_sites.len() {
-            return from_legacy(legacy::MeshAnalysis::skipped(
+            return single_reference(GridMesh::skipped(
                 dense.reference_frame,
                 "dense point and reference-grid evidence counts disagree",
             ));
         }
-        return from_legacy(legacy::reconstruct_dense_mesh_samples(
+        return single_reference(triangulate_samples(
             dense_points.iter().zip(grid_sites),
-            dense,
+            &ReferenceGrid {
+                attempted: dense.attempted,
+                reference_frame: dense.reference_frame,
+                stride: dense.grid_stride,
+                border: dense.grid_border,
+            },
             cameras,
             width,
             height,
@@ -125,26 +157,16 @@ pub(super) fn reconstruct_dense_mesh_with_control(
         };
 
         // Borrow ranges through their existing index mapping; never copy dense geometry.
-        let mut patch_dense = dense.clone();
-        patch_dense.attempted = true;
-        patch_dense.skip_reason = None;
-        patch_dense.reference_frame = Some(patch.reference_frame);
-        patch_dense.source_views = patch.source_frames.len();
-        patch_dense.source_frames = patch.source_frames.clone();
-        patch_dense.accepted_points = global_indices.len();
-        patch_dense.surface_completed_points = patch.completed_points;
-        patch_dense.grid_stride = patch.grid_stride;
-        patch_dense.grid_border = patch.grid_border;
-        patch_dense.search_min_depth = patch.search_min_depth;
-        patch_dense.search_max_depth = patch.search_max_depth;
-        patch_dense.reference_frames = vec![patch.reference_frame];
-        patch_dense.reference_patches.clear();
-
-        let result = legacy::reconstruct_dense_mesh_samples(
+        let result = triangulate_samples(
             global_indices
                 .iter()
                 .map(|index| (&dense_points[*index], &grid_sites[*index])),
-            &patch_dense,
+            &ReferenceGrid {
+                attempted: true,
+                reference_frame: Some(patch.reference_frame),
+                stride: patch.grid_stride,
+                border: patch.grid_border,
+            },
             cameras,
             width,
             height,
@@ -175,19 +197,11 @@ pub(super) fn reconstruct_dense_mesh_with_control(
             });
         }
 
-        patch_stats.push(MeshReferencePatchStats {
-            reference_frame: patch.reference_frame,
-            point_count: global_indices.len(),
-            attempted: result.stats.attempted,
-            skip_reason: result.stats.skip_reason,
-            grid_vertices: result.stats.grid_vertices,
-            rejected_grid_vertices: result.stats.rejected_grid_vertices,
-            candidate_cells: result.stats.candidate_cells,
-            candidate_triangles: result.stats.candidate_triangles,
-            accepted_triangles: result.triangles.len(),
-            rejected_discontinuities: result.stats.rejected_discontinuities,
-            rejected_degenerate: result.stats.rejected_degenerate,
-        });
+        patch_stats.push(MeshReferencePatchStats::of(
+            patch.reference_frame,
+            global_indices.len(),
+            &result.stats,
+        ));
     }
 
     let reference_frames = patch_stats
@@ -239,27 +253,17 @@ fn patch_point_indices(
     Some(indices)
 }
 
-fn from_legacy(result: legacy::MeshAnalysis) -> MeshAnalysis {
-    let stats = result.stats;
-    let reference_frames = stats.reference_frame.into_iter().collect::<Vec<_>>();
-    let reference_patches = stats
+/// Dense evidence without a patch list: its one reference is the whole mesh.
+fn single_reference(mesh: GridMesh) -> MeshAnalysis {
+    let GridMesh { stats, triangles } = mesh;
+    let reference_patches: Vec<_> = stats
         .reference_frame
         .map(|reference_frame| {
-            vec![MeshReferencePatchStats {
-                reference_frame,
-                point_count: stats.grid_vertices + stats.rejected_grid_vertices,
-                attempted: stats.attempted,
-                skip_reason: stats.skip_reason.clone(),
-                grid_vertices: stats.grid_vertices,
-                rejected_grid_vertices: stats.rejected_grid_vertices,
-                candidate_cells: stats.candidate_cells,
-                candidate_triangles: stats.candidate_triangles,
-                accepted_triangles: stats.accepted_triangles,
-                rejected_discontinuities: stats.rejected_discontinuities,
-                rejected_degenerate: stats.rejected_degenerate,
-            }]
+            let point_count = stats.grid_vertices + stats.rejected_grid_vertices;
+            MeshReferencePatchStats::of(reference_frame, point_count, &stats)
         })
-        .unwrap_or_default();
+        .into_iter()
+        .collect();
 
     MeshAnalysis {
         stats: MeshStats {
@@ -273,10 +277,10 @@ fn from_legacy(result: legacy::MeshAnalysis) -> MeshAnalysis {
             accepted_triangles: stats.accepted_triangles,
             rejected_discontinuities: stats.rejected_discontinuities,
             rejected_degenerate: stats.rejected_degenerate,
-            reference_frames,
+            reference_frames: stats.reference_frame.into_iter().collect(),
             reference_patches,
         },
-        triangles: result.triangles,
+        triangles,
     }
 }
 

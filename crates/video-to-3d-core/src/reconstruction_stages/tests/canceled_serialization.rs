@@ -1,9 +1,8 @@
-//! Independent serialization cancellation contract, before producer repair.
+//! Stage documents stop being written when canceled, and are complete otherwise.
+use super::owned_mesh::golden;
 use super::*;
 
-use super::native_stage_acceptance_tests::golden;
-
-// Independent before serialization repair; real multiview stage outputs.
+// Real multi-view stage outputs.
 fn serialization_fixture() -> (DenseStageArtifact, MeshStageArtifact) {
     let request = golden::request();
     let cameras = reconstruct_cameras(&request).unwrap();
@@ -13,8 +12,7 @@ fn serialization_fixture() -> (DenseStageArtifact, MeshStageArtifact) {
     assert!(!dense.dense.grid_sites.is_empty());
     assert!(!dense.dense.point_attributes.is_empty());
     assert!(!mesh.mesh.triangles.is_empty());
-    // Frozen9f independently reproduces 629 points/9 triangles and zero source
-    // corners: this Lateral fixture has no canonicalized corner replacements.
+    // The lateral fixture has no canonicalized corner replacements.
     assert!(mesh.mesh.triangle_sources.is_empty());
     (dense, mesh)
 }

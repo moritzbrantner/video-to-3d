@@ -1,9 +1,15 @@
-use crate::{multi_view::RegisteredCamera, EvidencePointAttributes, FrameInput, Point3};
+//! Depth of one reference view: a plane sweep against its source views, kept only
+//! where sources agree in both directions, then completed inside textured surfaces.
+
+use super::{DenseAnalysis, DenseGridSite, DenseStats};
+use crate::{
+    multi_view::{project, unproject, RegisteredCamera},
+    to_luma, EvidencePointAttributes, FrameInput, Point3,
+};
 use nalgebra::Vector3;
-use serde::Serialize;
 use std::{cmp::Ordering, collections::BTreeMap};
 
-const MAX_SOURCE_VIEWS: usize = 4;
+pub(super) const MAX_SOURCE_VIEWS: usize = 4;
 const DEPTH_HYPOTHESES: usize = 24;
 /// Sub-steps per coarse hypothesis step when refining the winning hypothesis.
 const DEPTH_REFINEMENT_STEPS: usize = 4;
@@ -12,8 +18,11 @@ const DEPTH_REFINEMENT_STEPS: usize = 4;
 /// baseline is to it on a log scale, so a slow pan's dense depth is not limited
 /// to the adjacent frames' sub-pixel disparities (#138).
 const PREFERRED_SOURCE_BASELINE_RATIO: f64 = 0.12;
-const MIN_VISIBLE_SPARSE_POINTS: usize = 8;
+pub(super) const MIN_VISIBLE_SPARSE_POINTS: usize = 8;
 const PATCH_RADIUS: i32 = 1;
+/// Pixels between the image edge and the first grid site: a patch and its
+/// bilinear neighbours stay inside the image.
+pub(super) const GRID_BORDER: u32 = (PATCH_RADIUS + 2) as u32;
 const MIN_REFERENCE_CONTRAST: f64 = 14.0;
 const MAX_PHOTOMETRIC_ERROR: f64 = 18.0;
 const MIN_AMBIGUITY_MARGIN: f64 = 1.0;
@@ -26,53 +35,6 @@ const MAX_SURFACE_NEIGHBOR_RELATIVE_DEPTH_SPREAD: f64 = 0.06;
 const SURFACE_COMPLETION_CONFIDENCE_SCALE: f64 = 0.85;
 /// Depth-hypothesis margin (photometric error units) at which a depth is unambiguous.
 const DEPTH_MARGIN_SATURATION: f64 = 6.0;
-
-#[derive(Clone, Debug, Default, Serialize)]
-pub struct DenseStats {
-    pub attempted: bool,
-    pub skip_reason: Option<String>,
-    pub reference_frame: Option<usize>,
-    pub source_views: usize,
-    pub source_frames: Vec<usize>,
-    pub sampled_pixels: usize,
-    pub depth_hypotheses: usize,
-    pub accepted_points: usize,
-    pub surface_completion_proposals: usize,
-    pub surface_completed_points: usize,
-    pub surface_completion_rejected_texture: usize,
-    pub surface_completion_rejected_cross_view: usize,
-    pub surface_completion_rejected_reciprocal: usize,
-    pub surface_completion_rejected_fusion: usize,
-    pub surface_completion_rejected_footprint: usize,
-    pub grid_stride: usize,
-    pub grid_border: u32,
-    pub reciprocal_checked_points: usize,
-    pub reciprocal_rejected_points: usize,
-    pub reciprocal_consistent_points: usize,
-    pub fusion_input_observations: usize,
-    pub fusion_rejected_observations: usize,
-    pub fusion_rejected_points: usize,
-    pub median_fusion_observations: Option<f32>,
-    pub median_supporting_views: Option<f32>,
-    pub median_photometric_error: Option<f32>,
-    pub search_min_depth: Option<f32>,
-    pub search_max_depth: Option<f32>,
-}
-
-#[derive(Clone, Copy, Debug)]
-pub(super) struct DenseGridSite {
-    pub x: u32,
-    pub y: u32,
-}
-
-#[derive(Clone, Debug, Default)]
-pub(super) struct DenseAnalysis {
-    pub stats: DenseStats,
-    pub points: Vec<Point3>,
-    pub grid_sites: Vec<DenseGridSite>,
-    /// Per-point reciprocal-consistency and depth-margin evidence, parallel to `points`.
-    pub point_attributes: Vec<EvidencePointAttributes>,
-}
 
 impl DenseAnalysis {
     fn skipped(reason: impl Into<String>) -> Self {
@@ -144,7 +106,7 @@ pub(super) fn estimate_depth_points(
     sparse_points: &[Vector3<f64>],
     focal: f64,
 ) -> DenseAnalysis {
-    estimate_depth_points_with_control(
+    estimate_reference_depth(
         frames,
         cameras,
         sparse_points,
@@ -154,7 +116,7 @@ pub(super) fn estimate_depth_points(
     )
 }
 
-pub(super) fn estimate_depth_points_with_control(
+pub(super) fn estimate_reference_depth(
     frames: &[impl std::borrow::Borrow<FrameInput>],
     cameras: &[RegisteredCamera],
     sparse_points: &[Vector3<f64>],
@@ -210,7 +172,10 @@ pub(super) fn estimate_depth_points_with_control(
     let search_max_depth = (upper * 1.25).max(search_min_depth * 1.2);
     let median_depth = quantile(&visible_depths, 0.50);
 
-    let Some(reference_frame) = frames.get(reference.frame_index).map(std::borrow::Borrow::borrow) else {
+    let Some(reference_frame) = frames
+        .get(reference.frame_index)
+        .map(std::borrow::Borrow::borrow)
+    else {
         return DenseAnalysis::skipped("the selected reference camera has no sampled frame");
     };
 
@@ -271,7 +236,7 @@ pub(super) fn estimate_depth_points_with_control(
         .collect();
 
     let stride = super::grid_stride(width, height, fine_grid);
-    let border = (PATCH_RADIUS + 2) as u32;
+    let border = GRID_BORDER;
     let mut points = Vec::new();
     let mut grid_sites = Vec::new();
     let mut point_attributes = Vec::new();
@@ -492,6 +457,7 @@ pub(super) fn estimate_depth_points_with_control(
             median_photometric_error: median_option(&mut errors).map(|value| value as f32),
             search_min_depth: Some(search_min_depth as f32),
             search_max_depth: Some(search_max_depth as f32),
+            ..DenseStats::default()
         },
         points,
         grid_sites,
@@ -1015,16 +981,18 @@ fn estimate_single_view_depth(
         }
     }
 
-    candidates.sort_by(|(_, left_depth, left_error), (_, right_depth, right_error)| {
-        left_error
-            .partial_cmp(right_error)
-            .unwrap_or(Ordering::Equal)
-            .then_with(|| {
-                left_depth
-                    .partial_cmp(right_depth)
-                    .unwrap_or(Ordering::Equal)
-            })
-    });
+    candidates.sort_by(
+        |(_, left_depth, left_error), (_, right_depth, right_error)| {
+            left_error
+                .partial_cmp(right_error)
+                .unwrap_or(Ordering::Equal)
+                .then_with(|| {
+                    left_depth
+                        .partial_cmp(right_depth)
+                        .unwrap_or(Ordering::Equal)
+                })
+        },
+    );
     let &(index, depth, _) = candidates.first()?;
     Some(
         refine_hypothesis_depth(search_min_depth, search_max_depth, index, error_at)
@@ -1038,6 +1006,23 @@ fn reciprocal_depth_agrees(expected: f64, estimated: f64) -> bool {
     }
     let scale = expected.max(estimated).max(1.0e-9);
     (expected - estimated).abs() / scale <= MAX_RECIPROCAL_RELATIVE_DEPTH_ERROR
+}
+
+pub(super) fn visible_sparse_points(
+    camera: &RegisteredCamera,
+    sparse_points: &[Vector3<f64>],
+    width: u32,
+    height: u32,
+    focal: f64,
+) -> Vec<Vector3<f64>> {
+    sparse_points
+        .iter()
+        .copied()
+        .filter(|point| {
+            project(camera, *point, width, height, focal)
+                .is_some_and(|(x, y, _)| in_image_bounds(x, y, width, height))
+        })
+        .collect()
 }
 
 fn visible_depths(
@@ -1075,41 +1060,6 @@ fn projects_reference_center(
     );
     project(source, point, width, height, focal)
         .is_some_and(|(x, y, _)| in_patch_bounds(x, y, width, height))
-}
-
-fn unproject(
-    camera: &RegisteredCamera,
-    x: f64,
-    y: f64,
-    depth: f64,
-    width: u32,
-    height: u32,
-    focal: f64,
-) -> Vector3<f64> {
-    let camera_point = Vector3::new(
-        (x - width as f64 * 0.5) / focal * depth,
-        (y - height as f64 * 0.5) / focal * depth,
-        depth,
-    );
-    camera.rotation.transpose() * (camera_point - camera.translation)
-}
-
-pub(super) fn project(
-    camera: &RegisteredCamera,
-    point: Vector3<f64>,
-    width: u32,
-    height: u32,
-    focal: f64,
-) -> Option<(f64, f64, f64)> {
-    let camera_point = camera.rotation * point + camera.translation;
-    if !camera_point.iter().all(|value| value.is_finite()) || camera_point.z <= 1.0e-4 {
-        return None;
-    }
-    Some((
-        focal * camera_point.x / camera_point.z + width as f64 * 0.5,
-        focal * camera_point.y / camera_point.z + height as f64 * 0.5,
-        camera_point.z,
-    ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1226,18 +1176,6 @@ fn in_bilinear_bounds(x: f64, y: f64, width: u32, height: u32) -> bool {
 fn in_patch_bounds(x: f64, y: f64, width: u32, height: u32) -> bool {
     let margin = (PATCH_RADIUS + 1) as f64;
     x >= margin && y >= margin && x < width as f64 - margin && y < height as f64 - margin
-}
-
-fn to_luma(frame: &FrameInput) -> Vec<u8> {
-    frame
-        .rgba
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|pixel| {
-            ((77 * pixel[0] as u16 + 150 * pixel[1] as u16 + 29 * pixel[2] as u16) >> 8) as u8
-        })
-        .collect()
 }
 
 fn sample_rgb(frame: &FrameInput, x: u32, y: u32) -> (u8, u8, u8) {
@@ -1384,12 +1322,10 @@ mod tests {
             result.stats.fusion_input_observations
                 >= result.stats.reciprocal_consistent_points * MIN_FUSION_OBSERVATIONS
         );
-        assert!(
-            result
-                .stats
-                .median_fusion_observations
-                .is_some_and(|observations| observations >= MIN_FUSION_OBSERVATIONS as f32)
-        );
+        assert!(result
+            .stats
+            .median_fusion_observations
+            .is_some_and(|observations| observations >= MIN_FUSION_OBSERVATIONS as f32));
         assert!(
             result.points.len() >= 12,
             "accepted only {} reciprocal-consistent dense samples",
@@ -1483,7 +1419,10 @@ mod tests {
         let refined = refine_hypothesis_depth(minimum, maximum, 9, cost).expect("refined depth");
         let truth = 1.0 / truth_inverse;
         assert!((coarse - truth).abs() > 0.02, "coarse {coarse} vs {truth}");
-        assert!((refined - truth).abs() < 1.0e-6, "refined {refined} vs {truth}");
+        assert!(
+            (refined - truth).abs() < 1.0e-6,
+            "refined {refined} vs {truth}"
+        );
     }
 
     #[test]
@@ -1543,10 +1482,7 @@ mod tests {
     #[test]
     fn fusion_rejects_spatially_inconsistent_reciprocal_observations() {
         let primary = Vector3::new(0.0, 0.0, 4.0);
-        let reciprocal = [
-            Vector3::new(0.02, -0.01, 4.04),
-            Vector3::new(0.9, 0.0, 4.0),
-        ];
+        let reciprocal = [Vector3::new(0.02, -0.01, 4.04), Vector3::new(0.9, 0.0, 4.0)];
 
         let fused = fuse_depth_observations(primary, &reciprocal, 4.0);
 

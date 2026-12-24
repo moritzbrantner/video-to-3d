@@ -35,11 +35,16 @@
 //! range is not stitched.
 
 #[cfg(doc)]
-use super::MIN_IMAGE_OWNERSHIP_SHARE;
+use super::image_ownership::MIN_IMAGE_OWNERSHIP_SHARE;
 use super::{
-    cross2, image_aabb, inverse_depth, polygon_area, split_polygon, Footprint, LevelGrid,
-    PostingBudget, PostingTally, ProjectedTriangle, QueryLimit, TriangleGeometry, MAX_GRID_CELLS,
-    MAX_IMAGE_GRID_CELLS, MAX_RELATIVE_DEPTH_DISAGREEMENT, MAX_UNCOVERED_PIECES,
+    coverage::{TriangleGeometry, MAX_UNCOVERED_PIECES},
+    image_ownership::{
+        image_aabb, inverse_depth, Footprint, ProjectedTriangle, MAX_IMAGE_GRID_CELLS,
+        MAX_RELATIVE_DEPTH_DISAGREEMENT,
+    },
+    level_grid::{LevelGrid, PostingBudget, PostingTally, QueryLimit},
+    polygon::{cross2, polygon_area, split_polygon},
+    MAX_GRID_CELLS,
 };
 use crate::MeshTriangle;
 use nalgebra::{Vector2, Vector3};

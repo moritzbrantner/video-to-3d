@@ -98,6 +98,44 @@ impl RegisteredCamera {
     }
 }
 
+/// Pixel and depth of a world point; `None` behind (or on) the camera. The
+/// principal point is the image center.
+pub(super) fn project(
+    camera: &RegisteredCamera,
+    point: Vector3<f64>,
+    width: u32,
+    height: u32,
+    focal: f64,
+) -> Option<(f64, f64, f64)> {
+    let camera_point = camera.rotation * point + camera.translation;
+    if !camera_point.iter().all(|value| value.is_finite()) || camera_point.z <= 1.0e-4 {
+        return None;
+    }
+    Some((
+        focal * camera_point.x / camera_point.z + width as f64 * 0.5,
+        focal * camera_point.y / camera_point.z + height as f64 * 0.5,
+        camera_point.z,
+    ))
+}
+
+/// The world point seen at a pixel with this camera depth: the inverse of [`project`].
+pub(super) fn unproject(
+    camera: &RegisteredCamera,
+    x: f64,
+    y: f64,
+    depth: f64,
+    width: u32,
+    height: u32,
+    focal: f64,
+) -> Vector3<f64> {
+    let camera_point = Vector3::new(
+        (x - width as f64 * 0.5) / focal * depth,
+        (y - height as f64 * 0.5) / focal * depth,
+        depth,
+    );
+    camera.rotation.transpose() * (camera_point - camera.translation)
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct NewLandmark {
     pub position: Vector3<f64>,

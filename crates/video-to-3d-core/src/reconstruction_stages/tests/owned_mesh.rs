@@ -1,4 +1,4 @@
-//! Independent ownership/cancellation contracts; API names may be translated.
+//! The owned mesh stage reuses the dense buffers, and real stages can be canceled.
 use super::*;
 
 #[allow(dead_code)]
@@ -13,7 +13,7 @@ pub(super) mod golden {
             options: Default::default(),
         }
     }
-    include!("../examples/golden_fixture.rs");
+    include!("../../../examples/golden_fixture.rs");
 }
 
 #[test]

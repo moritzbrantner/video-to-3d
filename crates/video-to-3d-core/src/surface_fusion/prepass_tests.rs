@@ -1,4 +1,4 @@
-//! Independent repair acceptance for #174 review4243558328, frozen9f7e485.
+//! The evidence prepass keeps geometry exactly and can be canceled inside its work.
 use super::*;
 
 fn triangle_work() -> (Vec<Point3>, Vec<MeshTriangle>) {
