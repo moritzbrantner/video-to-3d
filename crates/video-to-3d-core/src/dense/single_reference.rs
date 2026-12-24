@@ -516,7 +516,7 @@ fn refine_hypothesis_depth(
             }
         }
     }
-    (inverse_depth.is_finite() && inverse_depth > 0.0).then(|| 1.0 / inverse_depth)
+    (inverse_depth.is_finite() && inverse_depth > 0.0).then_some(1.0 / inverse_depth)
 }
 
 /// Normalized depth-hypothesis margin: `1` without a comparable rival hypothesis.
