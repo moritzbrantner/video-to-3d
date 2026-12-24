@@ -1142,4 +1142,6 @@ mod tests {
 }
 
 #[cfg(test)]
+mod consolidation_tests;
+#[cfg(test)]
 mod prepass_tests;

@@ -606,3 +606,6 @@ fn ray_angle_degrees(point: [f64; 3], a: [f64; 3], b: [f64; 3]) -> f32 {
     }
     (dot / norms).clamp(-1.0, 1.0).acos().to_degrees() as f32
 }
+
+#[cfg(test)]
+mod tests;
