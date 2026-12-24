@@ -30,6 +30,7 @@ pub mod provider_benchmark;
 pub mod room_layout;
 pub mod scene_appearance;
 pub mod scene_artifacts;
+pub mod scene_audio;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod scene_export;
 pub mod scene_model;

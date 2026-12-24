@@ -183,18 +183,33 @@ pub(crate) fn separate_dynamic_content(
             })
         })
         .collect();
-    let mut dynamic_links = vec![Vec::new(); adjacent_matches.len()];
-    let mut tracks = Vec::new();
+    let mut grouped_chains = Vec::new();
     for ((chain, (_, motion)), grouped) in chains.into_iter().zip(candidates).zip(grouped) {
         if grouped {
             // A link the dominant geometry happens to explain still belongs to the track
             // when it continues the track's steady motion.
-            let chain = extend_chain(chain, motion, features, &adjacent_matches);
-            for &(pair, index) in &chain {
-                dynamic_links[pair].push(index);
-            }
-            tracks.push(track_observations(features, &adjacent_matches, &chain));
+            let mut chain = extend_chain(chain, motion, features, &adjacent_matches);
+            // Two chains split by such a link extend into each other. Matches are one to
+            // one, so chains that share a link follow the same feature: keep one track.
+            grouped_chains.retain(|other: &Vec<(usize, usize)>| {
+                let shared = other.iter().any(|link| chain.contains(link));
+                if shared {
+                    chain.extend(other);
+                    chain.sort_unstable();
+                    chain.dedup();
+                }
+                !shared
+            });
+            grouped_chains.push(chain);
         }
+    }
+    let mut dynamic_links = vec![Vec::new(); adjacent_matches.len()];
+    let mut tracks = Vec::new();
+    for chain in &grouped_chains {
+        for &(pair, index) in chain {
+            dynamic_links[pair].push(index);
+        }
+        tracks.push(track_observations(features, &adjacent_matches, chain));
     }
     if tracks.is_empty() {
         return (adjacent_matches, DynamicContentStats::default());
@@ -437,4 +452,59 @@ fn in_region(regions: &[DynamicRegion], frame_index: usize, feature: &Feature) -
     regions
         .iter()
         .any(|region| region.frame_index == frame_index && region.contains(feature.x, feature.y))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_track_interrupted_by_one_explained_link_is_reported_once() {
+        const FRAMES: usize = 8;
+        const MOVING: usize = 4;
+        let feature = |x: f64, y: f64| Feature {
+            x: x.round() as u32,
+            y: y.round() as u32,
+            score: 1.0,
+            descriptor: vec![0],
+        };
+        // The camera steps sideways, so static points only move along image rows. The
+        // moving group also drops 3 px per frame, except on the link from frame 3 to 4.
+        let features: Vec<Vec<Feature>> = (0..FRAMES)
+            .map(|frame| {
+                let drop = 3.0 * (frame - usize::from(frame > 3)) as f64;
+                let still = (0..48).map(|index| {
+                    let depth = 3.0 + ((index * 7) % 11) as f64 * 0.4;
+                    let x = 60.0 + (index % 8) as f64 * 70.0 - 40.0 * frame as f64 / depth;
+                    feature(x + 60.0, 40.0 + (index / 8) as f64 * 75.0)
+                });
+                let moving = (0..MOVING).map(|index| {
+                    feature(
+                        300.0 + 15.0 * index as f64 - 8.0 * frame as f64,
+                        200.0 + drop,
+                    )
+                });
+                still.chain(moving).collect()
+            })
+            .collect();
+        let link: Vec<FeatureMatch> = (0..features[0].len())
+            .map(|index| FeatureMatch {
+                a: index,
+                b: index,
+                distance: 0.0,
+            })
+            .collect();
+
+        let (kept, dynamic) =
+            separate_dynamic_content(&features, vec![link; FRAMES - 1], 640, 480, 500.0);
+
+        assert_eq!(dynamic.tracks.len(), MOVING);
+        assert!(dynamic
+            .tracks
+            .iter()
+            .all(|track| track.observations.len() == FRAMES));
+        assert_eq!(dynamic.regions.len(), FRAMES);
+        assert!(dynamic.regions.iter().all(|region| region.tracks == MOVING));
+        assert!(kept.iter().all(|matches| matches.len() == 48));
+    }
 }

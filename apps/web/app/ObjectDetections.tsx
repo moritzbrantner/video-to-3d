@@ -1,11 +1,11 @@
 import { useEffect, useRef, useState } from "react";
-import { loadReconstructionWasm, type SampledFrame } from "../src/reconstruction";
-import { reviewDetections, type DetectionCorrection } from "../src/detectionCorrections";
-import { DetectionCorrections, MaskPainter, type MaskEdit } from "./DetectionCorrections";
 import {
   frameUncertainties, trackFrameState, trackTimeline, uncertaintyCounts, UNCERTAINTY_KINDS,
   type Inventory, type Mask, type Track,
 } from "../src/semanticInventory";
+import { loadReconstructionWasm, type SampledFrame } from "../src/reconstruction";
+import { reviewDetections, type DetectionCorrection } from "../src/detectionCorrections";
+import { DetectionCorrections, MaskPainter, type MaskEdit } from "./DetectionCorrections";
 
 export type PreviewFrame = Pick<SampledFrame, "height" | "thumbnail" | "time" | "width"> & {
   contentHash: string | null;
