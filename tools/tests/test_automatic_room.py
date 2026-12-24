@@ -4,6 +4,7 @@ import hashlib
 import importlib.util
 import json
 from pathlib import Path
+import re
 import sys
 import tempfile
 import unittest
@@ -109,6 +110,12 @@ class AutomaticRoom(unittest.TestCase):
             self.assertTrue(any(app.ROOM / 'build.py' in c and 'export' in c for c in commands))
             self.assertTrue(any(c[:2] == (app.EXAMPLES / 'splat_field', 'compare') for c in commands))
             self.assertFalse((root / 'library/appearance.ply').exists())
+
+    def test_the_optimizer_holds_out_the_frames_that_rust_expects(self):
+        with runner() as app:
+            source = (app.ROOT / 'crates/video-to-3d-core/src/splat_field.rs').read_text()
+            interval, = re.findall(r'^pub const HELD_OUT_EVERY: usize = (\d+);$', source, re.MULTILINE)
+            self.assertEqual(app.SPLAT_SETTINGS['eval_split_every'], int(interval))
 
     def test_completed_optimization_scores_the_held_out_split(self):
         with tempfile.TemporaryDirectory() as tmp, runner() as app:

@@ -16,7 +16,8 @@ ROOM = ROOT / 'tools/blender/room'
 BIN = ROOT / 'target/release'
 EXAMPLES = BIN / 'examples'
 DEFAULT_CATALOG = ROOT / 'profiles/room-catalog.json'
-# Brush settings for the appearance field. Every eighth sorted image is held out.
+# Brush settings for the appearance field. eval_split_every is HELD_OUT_EVERY of
+# splat_field.rs, which accepts a score only for exactly the frames held out there.
 SPLAT_SETTINGS = dict(total_steps=4800, max_splats=240000, max_resolution=1024, refine_every=100,
                       growth_stop_iter=3600, sh_degree=2, eval_split_every=8, eval_every=1200,
                       export_every=1200)
