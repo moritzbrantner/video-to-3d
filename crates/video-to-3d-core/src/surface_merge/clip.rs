@@ -1,7 +1,7 @@
 //! Clipping retained overlap seams (#137).
 //!
 //! Image ownership removes a lower-priority triangle that a linked owner
-//! reference owns at least [`super::MIN_IMAGE_OWNERSHIP_SHARE`]; seam stitching
+//! reference owns at least [`super::image_ownership::MIN_IMAGE_OWNERSHIP_SHARE`]; seam stitching
 //! closes the gaps such removals leave over existing vertices. A triangle
 //! owned only in part stays, so it still covers part of the owner's surface
 //! twice and is not connected to it: an *overlap seam*. This pass clips such
@@ -42,9 +42,9 @@
 //! owner triangles (the ownership query's posting bound applies first) and at
 //! most [`MAX_CLIP_NODES`] arrangement nodes.
 
-use super::{
-    cross2, inverse_depth, polygon_area, Footprint, PostingTally, MAX_RELATIVE_DEPTH_DISAGREEMENT,
-};
+use super::image_ownership::{inverse_depth, Footprint, MAX_RELATIVE_DEPTH_DISAGREEMENT};
+use super::level_grid::PostingTally;
+use super::polygon::{cross2, polygon_area};
 use crate::{DerivedVertexSource, EvidenceOrigin, MeshTriangle, Point3};
 use nalgebra::{Vector2, Vector3};
 use std::collections::{BTreeMap, BTreeSet, HashMap};

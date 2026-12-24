@@ -1,5 +1,8 @@
+use super::coverage::MAX_UNCOVERED_PIECES;
+use super::image_ownership::MAX_IMAGE_GRID_CELLS;
+use super::level_grid::MAX_POSTINGS_PER_QUERY;
 use super::*;
-use nalgebra::Matrix3;
+use nalgebra::{Matrix3, Vector2};
 
 fn point(x: f32, y: f32, z: f32) -> Point3 {
     Point3 {
@@ -888,7 +891,7 @@ fn large_items_far_away_are_not_scanned_by_small_queries() {
 // implemented on the baseline.
 //
 // API choices (kept minimal):
-// - `MAX_POSTINGS_PER_QUERY: usize` (module constant in `surface_merge.rs`):
+// - `MAX_POSTINGS_PER_QUERY: usize` (module constant in `level_grid.rs`):
 //   the most grid postings (owner triangles retrieved from `LevelGrid`
 //   buckets, including the exact-list fallback) one candidate lookup may
 //   process. It must stay at least `2 * MAX_UNCOVERED_PIECES`, so the posting
@@ -1793,5 +1796,4 @@ fn a_hybrid_clip_that_would_mix_evidence_origins_leaves_the_seam_removed() {
     }
 }
 
-#[path = "surface_merge_derived_acceptance_tests.rs"]
-mod derived_acceptance;
+mod derived_vertices;
