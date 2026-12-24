@@ -2,6 +2,7 @@
 
 use super::super::sidecar::{run_sidecar, Exchange, SidecarRun};
 use super::super::*;
+use super::{finished, generated, sidecar_program};
 use crate::semantic_inventory::{SemanticInventoryArtifact, SemanticModel, SemanticRuntime};
 use serde::Deserialize;
 
@@ -55,26 +56,14 @@ impl BuiltInExecutor {
         request: &OperationRequest,
         cancel: &CancellationToken,
     ) -> AttemptOutcome {
-        if cancel.is_canceled() {
-            return AttemptOutcome::Canceled;
-        }
-        let directory = format!("artifacts/native/{}", request.operation.id);
-        match self.collision(&request.operation.id, &directory) {
-            Ok(Some(path)) => {
-                return AttemptOutcome::Unsupported(format!(
-                    "object generation output would overwrite declared path {}",
-                    path.as_str()
-                ))
-            }
-            Err(message) => return AttemptOutcome::Failed(message),
-            Ok(None) => {}
-        }
-        match self.run_object_generation(request, cancel, &directory) {
-            Ok(Some(produced)) => AttemptOutcome::Succeeded(produced),
-            Ok(None) => AttemptOutcome::Canceled,
-            Err(_) if cancel.is_canceled() => AttemptOutcome::Canceled,
-            Err(message) => AttemptOutcome::Failed(message),
-        }
+        let directory = match self.output_directory(request, "object generation", cancel) {
+            Ok(directory) => directory,
+            Err(outcome) => return outcome,
+        };
+        finished(
+            self.run_object_generation(request, cancel, &directory),
+            cancel,
+        )
     }
 
     fn run_object_generation(
@@ -88,16 +77,7 @@ impl BuiltInExecutor {
             .as_ref()
             .ok_or("object generation needs its declared provider")?;
         let revision = provider.revision.clone().unwrap_or_default();
-        let keyframes = KeyframesArtifact::from_json_with_cancel(
-            &self.document(self.input(request, ArtifactKind::Keyframes)?, cancel)?,
-            || {
-                if cancel.is_canceled() {
-                    Err("object generation keyframes read canceled".into())
-                } else {
-                    Ok(())
-                }
-            },
-        )?;
+        let keyframes = self.offered_keyframes(request, "object generation", cancel)?;
         let inventory = SemanticInventoryArtifact::from_json(&self.document(
             self.input(request, ArtifactKind::SemanticInventory)?,
             cancel,
@@ -107,11 +87,11 @@ impl BuiltInExecutor {
         let references = crate::object_references::ObjectReferencesArtifact::from_json(
             &self.document(references_record, cancel)?,
         )?;
-        let program = self
-            .generation_sidecar
-            .clone()
-            .or_else(|| std::env::var_os(GENERATION_ENVIRONMENT).map(PathBuf::from))
-            .unwrap_or_else(|| PathBuf::from(DEFAULT_GENERATION_SIDECAR));
+        let program = sidecar_program(
+            &self.generation_sidecar,
+            GENERATION_ENVIRONMENT,
+            DEFAULT_GENERATION_SIDECAR,
+        );
         let Some(artifact) = generate_object_candidates(
             &self.root,
             &keyframes,
@@ -129,19 +109,8 @@ impl BuiltInExecutor {
             return Ok(None);
         };
         let available = artifact.status == crate::object_generation::GenerationStatus::Available;
-        let output =
-            ProjectPath::new(format!("{directory}/artifact.json")).map_err(|e| e.to_string())?;
-        let document = artifact.to_json();
-        write_atomically(&output.resolve(&self.root), document.as_bytes())?;
-        let mut produced = ProducedArtifact::new(
-            output,
-            ContentHash::of_bytes(document.as_bytes()),
-            if available {
-                Reproducibility::NonDeterministic
-            } else {
-                Reproducibility::Provisional
-            },
-        );
+        let mut produced =
+            self.publish_document(directory, &artifact.to_json(), generated(available))?;
         let succeeded = artifact
             .objects
             .iter()

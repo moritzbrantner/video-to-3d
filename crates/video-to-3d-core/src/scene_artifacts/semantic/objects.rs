@@ -3,6 +3,7 @@
 //! read their inputs only.
 
 use super::super::*;
+use super::finished;
 use crate::semantic_inventory::SemanticInventoryArtifact;
 
 impl BuiltInExecutor {
@@ -13,25 +14,15 @@ impl BuiltInExecutor {
         request: &OperationRequest,
         cancel: &CancellationToken,
     ) -> AttemptOutcome {
-        if cancel.is_canceled() {
-            return AttemptOutcome::Canceled;
-        }
-        let directory = format!("artifacts/native/{}", request.operation.id);
-        match self.collision(&request.operation.id, &directory) {
-            Ok(Some(path)) => {
-                return AttemptOutcome::Unsupported(format!(
-                    "object identity output would overwrite declared path {}",
-                    path.as_str()
-                ))
-            }
-            Err(message) => return AttemptOutcome::Failed(message),
-            Ok(None) => {}
-        }
-        match self.run_object_identity(request, cancel, &directory) {
-            Ok(produced) => AttemptOutcome::Succeeded(produced),
-            Err(_) if cancel.is_canceled() => AttemptOutcome::Canceled,
-            Err(message) => AttemptOutcome::Failed(message),
-        }
+        let directory = match self.output_directory(request, "object identity", cancel) {
+            Ok(directory) => directory,
+            Err(outcome) => return outcome,
+        };
+        finished(
+            self.run_object_identity(request, cancel, &directory)
+                .map(Some),
+            cancel,
+        )
     }
 
     fn run_object_identity(
@@ -54,15 +45,11 @@ impl BuiltInExecutor {
             &points,
         );
         artifact.validate()?;
-        let output =
-            ProjectPath::new(format!("{directory}/artifact.json")).map_err(|e| e.to_string())?;
-        let document = artifact.to_json();
-        write_atomically(&output.resolve(&self.root), document.as_bytes())?;
-        let mut produced = ProducedArtifact::new(
-            output,
-            ContentHash::of_bytes(document.as_bytes()),
+        let mut produced = self.publish_document(
+            directory,
+            &artifact.to_json(),
             Reproducibility::Deterministic,
-        );
+        )?;
         let count = |motion: crate::object_identity::MotionClass| {
             artifact
                 .objects
@@ -174,21 +161,11 @@ impl BuiltInExecutor {
         request: &OperationRequest,
         cancel: &CancellationToken,
     ) -> AttemptOutcome {
-        if cancel.is_canceled() {
-            return AttemptOutcome::Canceled;
-        }
-        let directory = format!("artifacts/native/{}", request.operation.id);
-        match self.collision(&request.operation.id, &directory) {
-            Ok(Some(path)) => {
-                return AttemptOutcome::Unsupported(format!(
-                    "object masks output would overwrite declared path {}",
-                    path.as_str()
-                ))
-            }
-            Err(message) => return AttemptOutcome::Failed(message),
-            Ok(None) => {}
-        }
-        let result = (|| -> Result<ProducedArtifact, String> {
+        let directory = match self.output_directory(request, "object masks", cancel) {
+            Ok(directory) => directory,
+            Err(outcome) => return outcome,
+        };
+        let run = || -> Result<Option<ProducedArtifact>, String> {
             let semantic_record = self.input(request, ArtifactKind::SemanticInventory)?;
             let inventory =
                 SemanticInventoryArtifact::from_json(&self.document(semantic_record, cancel)?)?;
@@ -214,15 +191,11 @@ impl BuiltInExecutor {
                 &points,
             );
             artifact.validate()?;
-            let output = ProjectPath::new(format!("{directory}/artifact.json"))
-                .map_err(|e| e.to_string())?;
-            let document = artifact.to_json();
-            write_atomically(&output.resolve(&self.root), document.as_bytes())?;
-            let mut produced = ProducedArtifact::new(
-                output,
-                ContentHash::of_bytes(document.as_bytes()),
+            let mut produced = self.publish_document(
+                &directory,
+                &artifact.to_json(),
                 Reproducibility::Deterministic,
-            );
+            )?;
             use crate::object_masks::MaskConsistency;
             for (key, class) in [
                 ("consistent_masks", MaskConsistency::Consistent),
@@ -240,13 +213,9 @@ impl BuiltInExecutor {
                         .to_string(),
                 );
             }
-            Ok(produced)
-        })();
-        match result {
-            Ok(produced) => AttemptOutcome::Succeeded(produced),
-            Err(_) if cancel.is_canceled() => AttemptOutcome::Canceled,
-            Err(message) => AttemptOutcome::Failed(message),
-        }
+            Ok(Some(produced))
+        };
+        finished(run(), cancel)
     }
 }
 
@@ -257,21 +226,11 @@ impl BuiltInExecutor {
         request: &OperationRequest,
         cancel: &CancellationToken,
     ) -> AttemptOutcome {
-        if cancel.is_canceled() {
-            return AttemptOutcome::Canceled;
-        }
-        let directory = format!("artifacts/native/{}", request.operation.id);
-        match self.collision(&request.operation.id, &directory) {
-            Ok(Some(path)) => {
-                return AttemptOutcome::Unsupported(format!(
-                    "object references output would overwrite declared path {}",
-                    path.as_str()
-                ))
-            }
-            Err(message) => return AttemptOutcome::Failed(message),
-            Ok(None) => {}
-        }
-        let result = (|| -> Result<ProducedArtifact, String> {
+        let directory = match self.output_directory(request, "object references", cancel) {
+            Ok(directory) => directory,
+            Err(outcome) => return outcome,
+        };
+        let run = || -> Result<Option<ProducedArtifact>, String> {
             let semantic_record = self.input(request, ArtifactKind::SemanticInventory)?;
             let inventory =
                 SemanticInventoryArtifact::from_json(&self.document(semantic_record, cancel)?)?;
@@ -307,28 +266,20 @@ impl BuiltInExecutor {
                 scale,
             );
             artifact.validate()?;
-            let output = ProjectPath::new(format!("{directory}/artifact.json"))
-                .map_err(|e| e.to_string())?;
-            let document = artifact.to_json();
-            write_atomically(&output.resolve(&self.root), document.as_bytes())?;
-            let mut produced = ProducedArtifact::new(
-                output,
-                ContentHash::of_bytes(document.as_bytes()),
+            let mut produced = self.publish_document(
+                &directory,
+                &artifact.to_json(),
                 Reproducibility::Deterministic,
-            );
+            )?;
             produced
                 .observations
                 .insert("packages".into(), artifact.packages.len().to_string());
             produced
                 .observations
                 .insert("unpackaged".into(), artifact.unpackaged.len().to_string());
-            Ok(produced)
-        })();
-        match result {
-            Ok(produced) => AttemptOutcome::Succeeded(produced),
-            Err(_) if cancel.is_canceled() => AttemptOutcome::Canceled,
-            Err(message) => AttemptOutcome::Failed(message),
-        }
+            Ok(Some(produced))
+        };
+        finished(run(), cancel)
     }
 }
 
@@ -340,21 +291,11 @@ impl BuiltInExecutor {
         request: &OperationRequest,
         cancel: &CancellationToken,
     ) -> AttemptOutcome {
-        if cancel.is_canceled() {
-            return AttemptOutcome::Canceled;
-        }
-        let directory = format!("artifacts/native/{}", request.operation.id);
-        match self.collision(&request.operation.id, &directory) {
-            Ok(Some(path)) => {
-                return AttemptOutcome::Unsupported(format!(
-                    "object placement output would overwrite declared path {}",
-                    path.as_str()
-                ))
-            }
-            Err(message) => return AttemptOutcome::Failed(message),
-            Ok(None) => {}
-        }
-        let result = (|| -> Result<ProducedArtifact, String> {
+        let directory = match self.output_directory(request, "object placement", cancel) {
+            Ok(directory) => directory,
+            Err(outcome) => return outcome,
+        };
+        let run = || -> Result<Option<ProducedArtifact>, String> {
             let inventory = SemanticInventoryArtifact::from_json(&self.document(
                 self.input(request, ArtifactKind::SemanticInventory)?,
                 cancel,
@@ -409,15 +350,11 @@ impl BuiltInExecutor {
             )?;
             artifact.object_generation = generation_record.content_hash.clone();
             artifact.validate()?;
-            let output = ProjectPath::new(format!("{directory}/artifact.json"))
-                .map_err(|e| e.to_string())?;
-            let document = artifact.to_json();
-            write_atomically(&output.resolve(&self.root), document.as_bytes())?;
-            let mut produced = ProducedArtifact::new(
-                output,
-                ContentHash::of_bytes(document.as_bytes()),
+            let mut produced = self.publish_document(
+                &directory,
+                &artifact.to_json(),
                 Reproducibility::Deterministic,
-            );
+            )?;
             use crate::object_placement::ContactState;
             produced.observations.insert(
                 "placed_objects".into(),
@@ -462,12 +399,8 @@ impl BuiltInExecutor {
             produced
                 .observations
                 .insert("up_source".into(), format!("{:?}", artifact.up_source));
-            Ok(produced)
-        })();
-        match result {
-            Ok(produced) => AttemptOutcome::Succeeded(produced),
-            Err(_) if cancel.is_canceled() => AttemptOutcome::Canceled,
-            Err(message) => AttemptOutcome::Failed(message),
-        }
+            Ok(Some(produced))
+        };
+        finished(run(), cancel)
     }
 }

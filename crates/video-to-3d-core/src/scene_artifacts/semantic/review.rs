@@ -13,20 +13,10 @@ impl BuiltInExecutor {
         request: &OperationRequest,
         cancel: &CancellationToken,
     ) -> AttemptOutcome {
-        if cancel.is_canceled() {
-            return AttemptOutcome::Canceled;
-        }
-        let directory = format!("artifacts/native/{}", request.operation.id);
-        match self.collision(&request.operation.id, &directory) {
-            Ok(Some(path)) => {
-                return AttemptOutcome::Unsupported(format!(
-                    "semantic review output would overwrite declared path {}",
-                    path.as_str()
-                ))
-            }
-            Err(message) => return AttemptOutcome::Failed(message),
-            Ok(None) => {}
-        }
+        let directory = match self.output_directory(request, "semantic review", cancel) {
+            Ok(directory) => directory,
+            Err(outcome) => return outcome,
+        };
         let run = || -> Result<ProducedArtifact, String> {
             let record = self.input(request, ArtifactKind::SemanticInventory)?;
             let inventory = SemanticInventoryArtifact::from_json(&self.document(record, cancel)?)?;
@@ -36,15 +26,11 @@ impl BuiltInExecutor {
                 }
                 None => inventory,
             };
-            let output = ProjectPath::new(format!("{directory}/artifact.json"))
-                .map_err(|e| e.to_string())?;
-            let document = reviewed.to_json();
-            write_atomically(&output.resolve(&self.root), document.as_bytes())?;
-            let mut produced = ProducedArtifact::new(
-                output,
-                ContentHash::of_bytes(document.as_bytes()),
+            let mut produced = self.publish_document(
+                &directory,
+                &reviewed.to_json(),
                 Reproducibility::Deterministic,
-            );
+            )?;
             let review = reviewed.review.as_ref();
             let observations = &mut produced.observations;
             observations.insert(

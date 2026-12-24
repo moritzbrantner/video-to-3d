@@ -15,6 +15,7 @@
 //! build stays usable.
 use super::super::sidecar::{run_sidecar, Exchange, SidecarRun};
 use super::super::*;
+use super::{finished, generated, sidecar_program};
 use crate::semantic_inventory::{
     default_room_vocabulary, SegmentationStatus, SemanticFrame, SemanticInventoryArtifact,
     SemanticMeasurements, SemanticModel, SemanticObservation, SemanticProvider, SemanticRuntime,
@@ -62,10 +63,7 @@ impl BuiltInExecutor {
     }
 
     fn sidecar_program(&self) -> PathBuf {
-        self.semantic_sidecar
-            .clone()
-            .or_else(|| std::env::var_os(SIDECAR_ENVIRONMENT).map(PathBuf::from))
-            .unwrap_or_else(|| PathBuf::from(DEFAULT_SIDECAR))
+        sidecar_program(&self.semantic_sidecar, SIDECAR_ENVIRONMENT, DEFAULT_SIDECAR)
     }
 
     pub(in crate::scene_artifacts) fn semantic_inventory(
@@ -73,26 +71,14 @@ impl BuiltInExecutor {
         request: &OperationRequest,
         cancel: &CancellationToken,
     ) -> AttemptOutcome {
-        if cancel.is_canceled() {
-            return AttemptOutcome::Canceled;
-        }
-        let directory = format!("artifacts/native/{}", request.operation.id);
-        match self.collision(&request.operation.id, &directory) {
-            Ok(Some(path)) => {
-                return AttemptOutcome::Unsupported(format!(
-                    "semantic output would overwrite declared path {}",
-                    path.as_str()
-                ))
-            }
-            Err(message) => return AttemptOutcome::Failed(message),
-            Ok(None) => {}
-        }
-        match self.run_semantic_inventory(request, cancel, &directory) {
-            Ok(Some(produced)) => AttemptOutcome::Succeeded(produced),
-            Ok(None) => AttemptOutcome::Canceled,
-            Err(_) if cancel.is_canceled() => AttemptOutcome::Canceled,
-            Err(message) => AttemptOutcome::Failed(message),
-        }
+        let directory = match self.output_directory(request, "semantic", cancel) {
+            Ok(directory) => directory,
+            Err(outcome) => return outcome,
+        };
+        finished(
+            self.run_semantic_inventory(request, cancel, &directory),
+            cancel,
+        )
     }
 
     fn run_semantic_inventory(
@@ -105,16 +91,7 @@ impl BuiltInExecutor {
             .provider
             .as_ref()
             .ok_or("semantic inventory needs its declared provider")?;
-        let keyframes = KeyframesArtifact::from_json_with_cancel(
-            &self.document(self.input(request, ArtifactKind::Keyframes)?, cancel)?,
-            || {
-                if cancel.is_canceled() {
-                    Err("semantic keyframes read canceled".into())
-                } else {
-                    Ok(())
-                }
-            },
-        )?;
+        let keyframes = self.offered_keyframes(request, "semantic", cancel)?;
         let (source, terms) = match &request.operation.vocabulary {
             Some(terms) => (VocabularySource::Project, terms.clone()),
             None => (VocabularySource::Default, default_room_vocabulary()),
@@ -131,20 +108,9 @@ impl BuiltInExecutor {
         else {
             return Ok(None);
         };
-        let output =
-            ProjectPath::new(format!("{directory}/artifact.json")).map_err(|e| e.to_string())?;
-        let document = artifact.to_json();
-        write_atomically(&output.resolve(&self.root), document.as_bytes())?;
         let available = artifact.status == SegmentationStatus::Available;
-        let mut produced = ProducedArtifact::new(
-            output,
-            ContentHash::of_bytes(document.as_bytes()),
-            if available {
-                Reproducibility::NonDeterministic
-            } else {
-                Reproducibility::Provisional
-            },
-        );
+        let mut produced =
+            self.publish_document(directory, &artifact.to_json(), generated(available))?;
         produced.observations.insert(
             "segmentation".into(),
             if available {

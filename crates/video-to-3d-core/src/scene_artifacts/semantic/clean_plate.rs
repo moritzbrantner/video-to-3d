@@ -2,6 +2,7 @@
 
 use super::super::sidecar::{run_sidecar, Exchange, SidecarRun};
 use super::super::*;
+use super::{finished, generated, sidecar_program};
 use crate::semantic_inventory::{SemanticInventoryArtifact, SemanticModel, SemanticRuntime};
 use serde::Deserialize;
 
@@ -51,26 +52,11 @@ impl BuiltInExecutor {
         request: &OperationRequest,
         cancel: &CancellationToken,
     ) -> AttemptOutcome {
-        if cancel.is_canceled() {
-            return AttemptOutcome::Canceled;
-        }
-        let directory = format!("artifacts/native/{}", request.operation.id);
-        match self.collision(&request.operation.id, &directory) {
-            Ok(Some(path)) => {
-                return AttemptOutcome::Unsupported(format!(
-                    "clean plate output would overwrite declared path {}",
-                    path.as_str()
-                ))
-            }
-            Err(message) => return AttemptOutcome::Failed(message),
-            Ok(None) => {}
-        }
-        match self.run_clean_plate(request, cancel, &directory) {
-            Ok(Some(produced)) => AttemptOutcome::Succeeded(produced),
-            Ok(None) => AttemptOutcome::Canceled,
-            Err(_) if cancel.is_canceled() => AttemptOutcome::Canceled,
-            Err(message) => AttemptOutcome::Failed(message),
-        }
+        let directory = match self.output_directory(request, "clean plate", cancel) {
+            Ok(directory) => directory,
+            Err(outcome) => return outcome,
+        };
+        finished(self.run_clean_plate(request, cancel, &directory), cancel)
     }
 
     fn run_clean_plate(
@@ -88,16 +74,7 @@ impl BuiltInExecutor {
             .as_ref()
             .ok_or("clean plates need their declared provider")?;
         let revision = provider.revision.clone().unwrap_or_default();
-        let keyframes = KeyframesArtifact::from_json_with_cancel(
-            &self.document(self.input(request, ArtifactKind::Keyframes)?, cancel)?,
-            || {
-                if cancel.is_canceled() {
-                    Err("clean plate keyframes read canceled".into())
-                } else {
-                    Ok(())
-                }
-            },
-        )?;
+        let keyframes = self.offered_keyframes(request, "clean plate", cancel)?;
         let inventory = SemanticInventoryArtifact::from_json(&self.document(
             self.input(request, ArtifactKind::SemanticInventory)?,
             cancel,
@@ -154,11 +131,11 @@ impl BuiltInExecutor {
                 .to_string(),
             )
             .map_err(|error| error.to_string())?;
-            let program = self
-                .clean_plate_sidecar
-                .clone()
-                .or_else(|| std::env::var_os(CLEAN_PLATE_ENVIRONMENT).map(PathBuf::from))
-                .unwrap_or_else(|| PathBuf::from(DEFAULT_CLEAN_PLATE_SIDECAR));
+            let program = sidecar_program(
+                &self.clean_plate_sidecar,
+                CLEAN_PLATE_ENVIRONMENT,
+                DEFAULT_CLEAN_PLATE_SIDECAR,
+            );
             let results: BTreeMap<String, PlateEditResult> = match run_sidecar(
                 "semantic",
                 &program,
@@ -275,19 +252,8 @@ impl BuiltInExecutor {
             artifact.status = PlateStatus::Unavailable;
         }
         artifact.validate()?;
-        let output =
-            ProjectPath::new(format!("{directory}/artifact.json")).map_err(|e| e.to_string())?;
-        let document = artifact.to_json();
-        write_atomically(&output.resolve(&self.root), document.as_bytes())?;
-        let mut produced = ProducedArtifact::new(
-            output,
-            ContentHash::of_bytes(document.as_bytes()),
-            if available {
-                Reproducibility::NonDeterministic
-            } else {
-                Reproducibility::Provisional
-            },
-        );
+        let mut produced =
+            self.publish_document(directory, &artifact.to_json(), generated(available))?;
         let succeeded = artifact
             .plates
             .iter()
