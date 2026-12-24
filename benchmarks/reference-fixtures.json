@@ -69,13 +69,16 @@
       }
     },
     "dense": {
-      "measures": "Each reference's dense depth against the true depth through the same grid pixel, after removing that reference's scale bias (the registration owns scale; the bias is reported). Accurate coverage is the share of sampled grid pixels with a point within 2 % of the true depth. The scale bias itself is bounded: a reference whose depths disagree with the camera alignment by more than 10 % fails.",
+      "measures": "Each reference's dense depth against the true depth through the same grid pixel, after removing that reference's scale bias (the registration owns scale; the bias is reported). Accurate coverage is the share of sampled grid pixels with a point within 2 % of the true depth. The scale bias itself is bounded: a reference whose depths disagree with the camera alignment by more than 10 % fails. The worst reference's median absolute depth error is bounded at half the mesh stage's 5 cm support tolerance, so a dense result that passes can produce a mesh that passes (#138).",
       "default_checks": {
         "references": {
           "min": 1
         },
         "max_median_relative_depth_error": {
           "max": 0.01
+        },
+        "max_median_depth_error_m": {
+          "max": 0.025
         },
         "min_accurate_coverage": {
           "min": 0.4
@@ -141,17 +144,10 @@
         "texture": "default"
       },
       "baseline": {
-        "recorded": "2026-11-21",
-        "first_failing_stage": "mesh",
-        "expected_failures": [
-          {
-            "stage": "mesh",
-            "check": "unsupported_triangle_share",
-            "issue": 138,
-            "reason": "18 % of the triangles lie more than 5 cm off the true surface (33 % on 2026-10-10); the median surface error now passes at 0.023 m. The cause is not yet measured."
-          }
-        ],
-        "notes": "Since #127 no adjacent pair needs to seed: the segment tries wider pairs over composed, sub-pixel-refined matches gated by a least-median pure-rotation fit, and seeds from frames 5-11 (6 intervals, 0.6° translation-direction error). All 18 views register (normalized pose RMSE 0.0065, worst orientation error 0.33°); dense depth and texture pass. The pure-rotation control still stops at the baseline gate: its wide pairs fit a rotation to about 0.1 px. With #126 the mesh topology passes too: 66 cross-reference triangles, one patch-graph component, duplicated coverage 0.036."
+        "recorded": "2026-12-22",
+        "first_failing_stage": null,
+        "expected_failures": [],
+        "notes": "Every stage passes since #138: dense depth refines the winning sweep hypothesis below the coarse inverse-depth spacing and prefers sources at about 12 % of the median depth over adjacent frames, so the worst reference's median depth error falls from 0.50 % to 0.24 % (0.014 m); unsupported triangles fall from 0.184 to 0.091 and the median surface error from 0.023 m to 0.012 m. Since #127 no adjacent pair needs to seed: the segment tries wider pairs over composed, sub-pixel-refined matches gated by a least-median pure-rotation fit, and seeds from frames 5-11 (6 intervals, 0.6° translation-direction error). All 18 views register (normalized pose RMSE 0.0065, worst orientation error 0.33°); dense depth and texture pass. The pure-rotation control still stops at the baseline gate: its wide pairs fit a rotation to about 0.1 px. With #126 the mesh topology passes too: 66 cross-reference triangles, one patch-graph component, duplicated coverage 0.036."
       }
     },
     {
@@ -223,7 +219,7 @@
         "recorded": "2026-10-10",
         "first_failing_stage": null,
         "expected_failures": [],
-        "notes": "Every stage passes. Overlap ownership is decided in the higher-priority reference camera's image, only between original mesh components joined (transitively) by fusion-accepted seam pairs, with a 3.5 % relative depth bound after removing the patch pair's depth scale (anchored at the fusion-accepted seam vertices between that patch pair); where an owner camera judged a triangle, the looser 3D test does not overrule it. Duplicated coverage 0.095 (max 0.1), unsupported share 0.098, surface coverage 0.390, 135 cross-reference triangles (seam pairs across evidence origins link patches but keep separate vertices), one patch-graph component. Seam triangles at least 80 % owned are trimmed (0.6 % of the accepted mesh area on the triangles' planes, reported in the merge diagnostic); the mesh stage additionally gates mesh_components ≤ 80 (truth is 1). Trimmed seams are re-stitched and retained overlap seams are clipped with derived, lineage-carrying vertices (#137). The ≤ 80 bound is temporary per the owner decision of 2026-10-17 (#137), which accepted the current clipping result in place of the earlier ≤ 40 gate (no more connected components than before the trim); restoring ≤ 40 is tracked in #213. Since #213's hybrid clip, a trimmed seam that no stitch covers is clipped against its owner instead of removed: 75 → 61 components (2026-12-22, unsupported share 0.093, duplicated coverage 0.065, coverage 0.393). Of the 60 non-main components, 28 lie two or more median edges from the main surface (gaps no patch observed, which merging never bridges), so ≤ 40 needs fewer mesh holes, not only seam work."
+        "notes": "Every stage passes. Overlap ownership is decided in the higher-priority reference camera's image, only between original mesh components joined (transitively) by fusion-accepted seam pairs, with a 3.5 % relative depth bound after removing the patch pair's depth scale (anchored at the fusion-accepted seam vertices between that patch pair); where an owner camera judged a triangle, the looser 3D test does not overrule it. Duplicated coverage 0.095 (max 0.1), unsupported share 0.098, surface coverage 0.390, 135 cross-reference triangles (seam pairs across evidence origins link patches but keep separate vertices), one patch-graph component. Seam triangles at least 80 % owned are trimmed (0.6 % of the accepted mesh area on the triangles' planes, reported in the merge diagnostic); the mesh stage additionally gates mesh_components ≤ 80 (truth is 1). Trimmed seams are re-stitched and retained overlap seams are clipped with derived, lineage-carrying vertices (#137). The ≤ 80 bound is temporary per the owner decision of 2026-10-17 (#137), which accepted the current clipping result in place of the earlier ≤ 40 gate (no more connected components than before the trim); restoring ≤ 40 is tracked in #213. Since #213's hybrid clip, a trimmed seam that no stitch covers is clipped against its owner instead of removed: 75 → 61 components (2026-12-22, unsupported share 0.093, duplicated coverage 0.065, coverage 0.393). Of the 60 non-main components, 28 lie two or more median edges from the main surface (gaps no patch observed, which merging never bridges), so ≤ 40 needs fewer mesh holes, not only seam work. With #138's sub-hypothesis depth refinement the stage still passes at 76 components (unsupported share 0.083, duplicated coverage 0.066, coverage 0.388): un-quantized depth lets the normal-alignment seam fusion reject more seams."
       }
     }
   ]
