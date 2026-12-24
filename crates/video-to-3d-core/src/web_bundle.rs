@@ -14,6 +14,7 @@
 //! meshes, audio and provenance sidecars keep the identity they were accepted
 //! with. Scene provenance and the coordinate frame travel inside `scene.json`;
 //! the producing artifact records travel inside `bundle.json`.
+use crate::scene_audio::{strip_audio_document, without_audio, AudioExport};
 use crate::scene_export::{aliases, physical_export_path, temporary_path, ExportError};
 use crate::scene_model::{AssembledScene, AssetRole, SceneFrame};
 use crate::scene_project::{
@@ -121,6 +122,7 @@ pub struct WebBundleReceipt {
     /// Project-relative bundle directory.
     pub path: String,
     pub representation: Representation,
+    pub audio: AudioExport,
     pub manifest: BundleFile,
     pub file_count: usize,
     /// True when the existing bundle already matched and nothing was written.
@@ -264,6 +266,7 @@ pub fn export_project_web_bundle(
     manifest: &SceneProjectManifest,
     manifest_path: &Path,
     scene_artifact: &ArtifactRecord,
+    audio: AudioExport,
 ) -> Result<WebBundleReceipt, ExportError> {
     let declarations = manifest
         .exports
@@ -286,11 +289,16 @@ pub fn export_project_web_bundle(
     let (scene_source, _) =
         verified_source(&root, &scene_artifact.path, &scene_artifact.content_hash)?;
     let scene_bytes = fs::read(&scene_source)?;
-    let scene = AssembledScene::from_json(std::str::from_utf8(&scene_bytes).map_err(unsupported)?)
-        .map_err(unsupported)?;
+    let mut scene =
+        AssembledScene::from_json(std::str::from_utf8(&scene_bytes).map_err(unsupported)?)
+            .map_err(unsupported)?;
     // Edit the verified document rather than re-serializing the typed model,
     // so every value other than resource paths keeps its accepted form.
     let mut document: Value = serde_json::from_slice(&scene_bytes).map_err(unsupported)?;
+    if audio == AudioExport::Omit {
+        scene = without_audio(&scene);
+        strip_audio_document(&mut document);
+    }
 
     let mut planned: BTreeMap<String, Planned> = BTreeMap::new();
     let mut resources = BTreeMap::new();
@@ -413,6 +421,7 @@ pub fn export_project_web_bundle(
         target: "web",
         path: declaration.path.as_str().to_owned(),
         representation: bundle.representation,
+        audio,
         manifest: BundleFile {
             path: BUNDLE_MANIFEST.into(),
             content_hash: ContentHash::of_bytes(&bundle_bytes),
