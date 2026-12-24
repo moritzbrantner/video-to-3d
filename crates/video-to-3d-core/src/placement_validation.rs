@@ -342,7 +342,7 @@ pub(crate) fn validate_projections(
                 }
             }
         }
-        let inside_share = (visible > 0).then(|| visible_inside as f64 / visible as f64);
+        let inside_share = (visible > 0).then_some(visible_inside as f64 / visible as f64);
         let silhouette_box = observation
             .mask
             .as_ref()
