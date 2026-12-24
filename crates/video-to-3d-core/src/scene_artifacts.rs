@@ -26,6 +26,7 @@
 
 use crate::scene_model::{Material, ResourceKind, SceneProvenance, SceneResource};
 
+mod edit;
 mod native;
 mod semantic;
 mod sidecar;
@@ -2030,6 +2031,9 @@ impl OperationExecutor for BuiltInExecutor {
         }
         if kind == OperationKind::SemanticReview && request.provider.is_none() {
             return self.semantic_review(request, cancel);
+        }
+        if kind == OperationKind::SceneEdit && request.provider.is_none() {
+            return self.scene_edit(request, cancel);
         }
         if kind == OperationKind::ObjectIdentity && request.provider.is_none() {
             return self.object_identity(request, cancel);

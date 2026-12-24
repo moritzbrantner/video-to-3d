@@ -462,6 +462,7 @@ fn cycles_are_rejected() {
             max_attempts: 1,
             vocabulary: None,
             corrections: None,
+            edits: Vec::new(),
         },
         OperationDeclaration {
             id: "b".into(),
@@ -471,6 +472,7 @@ fn cycles_are_rejected() {
             max_attempts: 1,
             vocabulary: None,
             corrections: None,
+            edits: Vec::new(),
         },
     ];
     match topological_order(&operations) {
@@ -530,12 +532,98 @@ fn every_operation_kind_produces_a_distinct_artifact_kind() {
         OperationKind::SemanticReview.output(),
         ArtifactKind::SemanticInventory
     );
+    // Likewise a scene edit produces an (edited) assembled scene.
+    assert_eq!(
+        OperationKind::SceneEdit.output(),
+        ArtifactKind::AssembledScene
+    );
     let outputs: BTreeSet<ArtifactKind> = OperationKind::ALL
         .iter()
-        .filter(|kind| **kind != OperationKind::SemanticReview)
+        .filter(|kind| {
+            !matches!(
+                kind,
+                OperationKind::SemanticReview | OperationKind::SceneEdit
+            )
+        })
         .map(|kind| kind.output())
         .collect();
-    assert_eq!(outputs.len(), OperationKind::ALL.len() - 1);
+    assert_eq!(outputs.len(), OperationKind::ALL.len() - 2);
+}
+
+fn remove(asset: &str) -> crate::scene_edit::SceneEdit {
+    crate::scene_edit::SceneEdit::Remove {
+        asset: asset.into(),
+    }
+}
+
+#[test]
+fn scene_edits_invalidate_only_the_edit_and_undo_restores_identity() {
+    let mut manifest = parse(&standard_document()).unwrap();
+    let before = manifest.operation_identities().unwrap();
+    let id = manifest.edit_scene(vec![remove("chair")]).unwrap();
+    assert_eq!(id, "assemble-edit");
+    let edit = manifest.operations.iter().find(|o| o.id == id).unwrap();
+    assert_eq!(edit.kind, OperationKind::SceneEdit);
+    assert_eq!(edit.inputs, [OperationInput::Operation("assemble".into())]);
+    let first = manifest.operation_identities().unwrap();
+    for (operation, identity) in &before {
+        assert_eq!(&first[operation], identity, "{operation}");
+    }
+
+    // A further edit lands on the same operation and changes only it.
+    assert_eq!(manifest.edit_scene(vec![remove("mug")]).unwrap(), id);
+    let second = manifest.operation_identities().unwrap();
+    assert_ne!(second[&id], first[&id]);
+    for operation in before.keys() {
+        assert_eq!(second[operation], first[operation], "{operation}");
+    }
+
+    // Save/reopen keeps the edits; undo restores the earlier identity.
+    let mut reopened =
+        SceneProjectManifest::from_json(&manifest.to_canonical_json().unwrap()).unwrap();
+    assert_eq!(reopened.operation_identities().unwrap(), second);
+    let (undone_from, undone) = reopened.undo_scene_edit().unwrap();
+    assert_eq!((undone_from.as_str(), undone), (id.as_str(), remove("mug")));
+    assert_eq!(reopened.operation_identities().unwrap(), first);
+    reopened.undo_scene_edit().unwrap();
+    assert!(reopened
+        .undo_scene_edit()
+        .unwrap_err()
+        .to_string()
+        .contains("no scene edit to undo"));
+}
+
+#[test]
+fn scene_edit_declarations_fail_closed() {
+    let edit = serde_json::to_value(vec![remove("chair")]).unwrap();
+    expect_invalid(
+        &with(standard_document(), "/operations/6/edits", edit.clone()),
+        "only scene_edit can",
+    );
+    expect_invalid(
+        &pushed(
+            standard_document(),
+            json!({ "id": "edit", "kind": "scene_edit", "inputs": [{ "operation": "mesh" }], "edits": edit }),
+        ),
+        "cannot consume `mesh`",
+    );
+    expect_invalid(
+        &pushed(
+            standard_document(),
+            json!({ "id": "edit", "kind": "scene_edit", "inputs": [{ "operation": "assemble" }],
+                    "edits": [{ "action": "replace", "asset": "chair", "mesh": "media/chair.glb",
+                                "provenance": "geometric_multi_view", "content_hash": CLIP_HASH }] }),
+        ),
+        "no camera evidence",
+    );
+    // Edits need one assembly to edit; a refused edit leaves the manifest.
+    let mut plain = parse(&semantic_document()).unwrap();
+    let error = plain.edit_scene(vec![remove("chair")]).unwrap_err();
+    assert!(
+        error.to_string().contains("exactly one scene_assembly"),
+        "{error}"
+    );
+    assert_eq!(plain, parse(&semantic_document()).unwrap());
 }
 
 fn semantic_document() -> Value {
@@ -793,6 +881,7 @@ fn built_in_operations_carry_an_implementation_revision() {
         inputs: Vec::new(),
         vocabulary: None,
         corrections: None,
+        edits: &[],
     };
     let encoded = serde_json::to_vec(&identity).unwrap();
     let bumped = OperationIdentityInput {
