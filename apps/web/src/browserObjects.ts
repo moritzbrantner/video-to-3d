@@ -107,6 +107,24 @@ export function clippedRle(
 
 type AdapterInfo = { vendor?: string; architecture?: string; description?: string; isFallbackAdapter?: boolean };
 
+type FrameIdentity = { width: number; height: number; contentHash: string | null };
+
+/**
+ * Detection decodes the video a second time, and a browser can present another
+ * frame for the same seek. Check this before any model is downloaded or run:
+ * detections of other pixels cannot be matched to the run afterwards.
+ */
+export function assertSameFrames(decoded: FrameIdentity[], sampled: FrameIdentity[]): void {
+  if (decoded.length !== sampled.length) {
+    throw new Error(`The video now decodes to ${decoded.length} sampled frames instead of ${sampled.length}. Open the video again.`);
+  }
+  const changed = decoded.findIndex((frame, index) => frame.width !== sampled[index].width ||
+    frame.height !== sampled[index].height || frame.contentHash !== sampled[index].contentHash);
+  if (changed >= 0) {
+    throw new Error(`Sampled frame ${changed + 1} was decoded differently this time, so detections would not match it. Try again.`);
+  }
+}
+
 /** A hardware WebGPU adapter; software fallbacks (SwiftShader) do not count. */
 async function webGpuAdapter(): Promise<{ info?: AdapterInfo } | null> {
   const gpu = (globalThis.navigator as Navigator & { gpu?: { requestAdapter(): Promise<unknown> } } | undefined)?.gpu;

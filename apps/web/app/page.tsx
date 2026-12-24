@@ -34,7 +34,7 @@ import {
 } from "../src/surfaceMaterials";
 import { assessReadiness, type ReadinessReport } from "../src/readiness";
 import { sampleVideoWithInfo } from "../src/video";
-import { detectInBrowser } from "../src/browserObjects";
+import { assertSameFrames, detectInBrowser } from "../src/browserObjects";
 import { completeLocalScene, detectInLocalStudio, estimateStudioSurface, localStudio, needsLearnedSurface, reconstructLocalObjects, reconstructStudioFrames, type CatalogReview, type OutlineReview, type ObjectModels as ModelRun } from "../src/localObjects";
 import { catalogCameraView, sceneCameraView, type CameraView } from "../src/sourceView";
 import { DEFAULT_SAMPLING_FPS, MAX_SAMPLED_FRAMES, MAX_SAMPLING_FPS } from "../src/videoSampling";
@@ -437,6 +437,7 @@ export default function Home() {
         framesPerSecond: run.samplingFps, maxFrames: run.frameCap ?? undefined, profile: "browser",
       });
       const previews = await previewFrames(frames);
+      assertSameFrames(previews, run.frames);
       const json = await detectInBrowser(frames, previews.map((frame) => frame.contentHash),
         (detectionProgress) => updateRun(run.id, { detectionProgress }));
       await importObjectInventory(run, await readInventory(json, run.frames));
