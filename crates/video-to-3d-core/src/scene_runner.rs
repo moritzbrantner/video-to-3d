@@ -796,5 +796,4 @@ pub(crate) fn artifact_id(
 }
 
 #[cfg(test)]
-#[path = "scene_runner_tests.rs"]
 mod tests;

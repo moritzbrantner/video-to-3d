@@ -1947,17 +1947,13 @@ fn parsed_trusted_mesh_reuses_borrowed_evidence_without_geometry_copy() {
     // Native token routing/no redundant validation requires the recorded source audit.
 }
 
-#[path = "mesh_json_read_acceptance_tests.rs"]
-mod mesh_json_read_acceptance;
+mod mesh_json_read;
 
-#[path = "native_mesh_json_write_acceptance_tests.rs"]
-mod native_mesh_json_write_acceptance;
+mod mesh_json_write;
 
-#[path = "derived_lineage_artifact_acceptance_tests.rs"]
-mod derived_lineage_acceptance;
+mod derived_lineage;
 
-#[path = "derived_lineage_regression_tests.rs"]
-mod derived_lineage_regressions;
+mod derived_lineage_consumers;
 
 #[test]
 fn single_small_idat_can_expand_across_many_output_chunks() {

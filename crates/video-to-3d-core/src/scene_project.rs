@@ -1831,5 +1831,4 @@ fn topological_order(
 }
 
 #[cfg(test)]
-#[path = "scene_project_tests.rs"]
 mod tests;

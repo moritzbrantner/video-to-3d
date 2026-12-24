@@ -414,5 +414,4 @@ fn unused_id(scene: &AssembledScene, asset: &str, number: usize) -> String {
 }
 
 #[cfg(test)]
-#[path = "scene_edit_tests.rs"]
 mod tests;

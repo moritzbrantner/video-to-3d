@@ -15,7 +15,6 @@ use crate::{
     ReconstructionEvidenceView, ReconstructionProviderClass, ReconstructionProviderDescriptor,
     SurfaceEvidenceRegion,
 };
-#[path = "generated_object_library.rs"]
 mod library;
 use gltf::{binary::Glb, mesh::Mode};
 pub use library::export_object_library;
@@ -543,5 +542,4 @@ pub fn append_validated_objects(
 }
 
 #[cfg(test)]
-#[path = "generated_scene_tests.rs"]
 mod tests;

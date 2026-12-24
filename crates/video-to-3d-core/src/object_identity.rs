@@ -725,5 +725,4 @@ pub fn identify_objects(
 }
 
 #[cfg(test)]
-#[path = "object_identity_tests.rs"]
 mod tests;

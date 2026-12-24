@@ -2068,5 +2068,4 @@ impl OperationExecutor for BuiltInExecutor {
 }
 
 #[cfg(test)]
-#[path = "scene_artifacts_tests.rs"]
 mod tests;
