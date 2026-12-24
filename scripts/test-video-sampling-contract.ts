@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { shownFrameTime } from "../apps/web/src/video";
 import { buildVideoSamplingPlan } from "../apps/web/src/videoSampling";
 import { ppmSize, samplingReport } from "../tools/check_reference_sampling";
 
@@ -111,5 +112,14 @@ const shifted = {
 };
 assert.ok(samplingReport(shifted, fixtureSizes).metrics.max_time_error_seconds > 0.009);
 assert.deepEqual(ppmSize(new TextEncoder().encode("P6\n360 203\n255\n")), [360, 203]);
+
+// The recorded time names the frame that was drawn, not one a late callback reports.
+assert.equal(shownFrameTime(2, 1.98, 1.98), 1.98);
+assert.equal(shownFrameTime(2, 1.48, 1.98), 1.98, "a callback of the seek before is ignored");
+assert.equal(shownFrameTime(2, 1.98, 0), 1.98, "a decoder without timestamps is ignored");
+assert.equal(shownFrameTime(2, 1.98, 1.980001), 1.98, "rounding does not change the reading");
+assert.equal(shownFrameTime(2, null, 1.98), 1.98);
+assert.equal(shownFrameTime(2, 1.98, null), 1.98);
+assert.equal(shownFrameTime(2, null, null), null);
 
 console.log("video-sampling-contract=ok");
