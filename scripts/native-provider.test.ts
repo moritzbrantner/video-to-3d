@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { chooseNativeProvider } from "./local-studio";
+import { chooseNativeProvider } from "./studio/cameras";
 
 test("an explicit selection overrides the parity record", async () => {
   expect(await chooseNativeProvider("rust")).toEqual({
