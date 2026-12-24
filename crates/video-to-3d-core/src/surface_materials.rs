@@ -31,7 +31,6 @@
 //!   framing changes of one reference therefore invalidate only that
 //!   reference's material.
 
-#[path = "surface_material_seams.rs"]
 mod seams;
 
 pub use seams::{SeamProjection, POSE_CONSISTENCY_PIXELS};
@@ -1231,9 +1230,7 @@ fn content_hash(hasher: Sha256) -> ContentHash {
 }
 
 #[cfg(test)]
-#[path = "surface_materials_tests.rs"]
 mod tests;
 
 #[cfg(test)]
-#[path = "surface_material_seams_tests.rs"]
 mod seam_tests;

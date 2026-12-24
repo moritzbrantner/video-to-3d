@@ -1,5 +1,9 @@
+use super::coverage::MAX_UNCOVERED_PIECES;
+use super::image_ownership::{Footprint, MAX_IMAGE_GRID_CELLS};
+use super::level_grid::{LevelGrid, MAX_POSTINGS_PER_QUERY};
+use super::patches::find;
 use super::*;
-use nalgebra::Matrix3;
+use nalgebra::{Matrix3, Vector2};
 
 fn point(x: f32, y: f32, z: f32) -> Point3 {
     Point3 {
@@ -888,7 +892,7 @@ fn large_items_far_away_are_not_scanned_by_small_queries() {
 // implemented on the baseline.
 //
 // API choices (kept minimal):
-// - `MAX_POSTINGS_PER_QUERY: usize` (module constant in `surface_merge.rs`):
+// - `MAX_POSTINGS_PER_QUERY: usize` (module constant in `level_grid.rs`):
 //   the most grid postings (owner triangles retrieved from `LevelGrid`
 //   buckets, including the exact-list fallback) one candidate lookup may
 //   process. It must stay at least `2 * MAX_UNCOVERED_PIECES`, so the posting
@@ -1793,5 +1797,37 @@ fn a_hybrid_clip_that_would_mix_evidence_origins_leaves_the_seam_removed() {
     }
 }
 
-#[path = "surface_merge_derived_acceptance_tests.rs"]
-mod derived_acceptance;
+mod derived_vertices;
+
+#[test]
+fn the_diagnostic_reports_every_count_beside_its_own_text() {
+    let stats = MergeStats {
+        fused_pairs: 1,
+        shared_vertices: 2,
+        cross_reference_triangles: 3,
+        removed_duplicate_triangles: 4,
+        remaining_overlap_triangles: 5,
+        provenance_separated_pairs: 6,
+        trimmed_seam_triangles: 7,
+        trimmed_seam_area_share: 0.0812,
+        stitched_seam_triangles: 9,
+        uncalibrated_patch_pairs: vec![(0, 1); 10],
+        retained_by_group: vec![11],
+        patch_components: 12,
+        meshed_patches: 13,
+        max_postings_per_query: 14,
+        posting_bound_hits: 15,
+        clipping_budget_exhausted: 16,
+        clipped_overlap_triangles: 17,
+        hybrid_clipped_seam_triangles: 18,
+        hybrid_clip_failures: 19,
+        clip_pieces: 20,
+        derived_vertices: 21,
+        unclipped_overlap_triangles: 22,
+        conformed_triangles: 23,
+        conformance_failures: 24,
+        pinched_conformed_triangles: 25,
+        triangle_sources: Vec::new(),
+    };
+    assert_eq!(stats.diagnostic(26), "Overlapping reference patches: 1 fused seam pair(s) became shared vertices (2 shared vertices, 3 cross-reference triangles) and 6 kept separate vertices because their endpoints carry different evidence origins; 4 duplicated overlap triangle(s) were dropped in favour of the patch already meshing that surface, 7 of them seam triangles owned only in part, trimming 8.12% of the accepted mesh area; 9 seam stitch triangle(s) over existing vertices closed the gaps trimmed seams left, only where the removed triangles observed the surface at the owner's depth; and 5 partially overlapping triangle(s) were retained to preserve supported geometry. 10 linked patch pair(s) had too few anchored overlap samples to calibrate their relative depth scale and were compared uncalibrated. 15 candidate lookup(s) hit the posting bound of 512 owner triangles (at most 14 processed by one lookup) and 16 triangle(s) exhausted the clipping budget of 128 fragments; both were retained unjudged. 13 of 26 camera-support group(s) carry triangles, forming 12 connected patch component(s). 17 partially owned overlap triangle(s) and 18 trimmed seam triangle(s) whose unowned area no stitch covered (hybrid clips) were clipped against their owner at the same depth into 20 remainder triangle(s), deriving 21 vertex(es) on owner edges with source-triangle and barycentric lineage (derived geometry, not new observations) and splitting 23 triangle(s) at them so no vertex lies inside another edge (25 of them pinched at a vertex recorded inside two of their edges); 22 overlap triangle(s) could not be clipped verifiably and were kept whole, and 19 hybrid clip(s) could not be verified and stayed removed. Only fusion-accepted pairs were merged; no observed vertex was created or moved, and gaps no patch observed stay open.");
+}

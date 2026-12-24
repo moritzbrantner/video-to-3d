@@ -1,57 +1,29 @@
+//! Dense points from several reference views within a memory budget.
+//!
+//! [`single_reference`] estimates the depth of one reference. This module chooses
+//! the references, keeps the patches that pass, and lists them over one point
+//! buffer; [`working_set`] says beforehand what a plan would need.
+
 use crate::ReconstructionControl;
-use crate::{multi_view::RegisteredCamera, EvidencePointAttributes, FrameInput, Point3};
+use crate::{
+    multi_view::{project, RegisteredCamera},
+    EvidencePointAttributes, FrameInput, Point3,
+};
 use nalgebra::Vector3;
 use serde::Serialize;
 use std::collections::BTreeSet;
-use std::mem::size_of;
+
+mod single_reference;
+mod working_set;
+use single_reference::{
+    estimate_reference_depth, visible_sparse_points, GRID_BORDER, MIN_VISIBLE_SPARSE_POINTS,
+};
+use working_set::estimate_working_set;
+pub use working_set::DenseWorkingSetEstimate;
 
 const MAX_REFERENCE_VIEWS: usize = 3;
 const MAX_REFERENCE_ATTEMPTS: usize = 6;
 const MIN_REFERENCE_PATCH_POINTS: usize = 3;
-const MAX_SOURCE_VIEWS_PER_REFERENCE: usize = 4;
-const DENSE_GRID_BORDER: usize = 3;
-
-#[derive(Clone, Copy, Debug, PartialEq, Default, Serialize, serde::Deserialize)]
-pub struct DenseWorkingSetEstimate {
-    pub frame_bytes: usize,
-    pub retry_frame_bytes: usize,
-    pub remapped_frame_bytes: usize,
-    pub luminance_bytes: usize,
-    pub sparse_pipeline_bytes: usize,
-    pub dense_sample_bytes: usize,
-    pub topology_bytes: usize,
-    pub mesh_builder_bytes: usize,
-    /// Peak of surface fusion and the connected-surface merge that follows it.
-    pub surface_fusion_bytes: usize,
-    pub retained_candidate_bytes: usize,
-    pub packed_output_bytes: usize,
-    pub total_bytes: usize,
-}
-
-mod legacy {
-    pub(super) fn minimum_visible_sparse_points() -> usize {
-        MIN_VISIBLE_SPARSE_POINTS
-    }
-
-    pub(super) fn visible_sparse_points_for_reference(
-        camera: &RegisteredCamera,
-        sparse_points: &[Vector3<f64>],
-        width: u32,
-        height: u32,
-        focal: f64,
-    ) -> Vec<Vector3<f64>> {
-        sparse_points
-            .iter()
-            .copied()
-            .filter(|point| {
-                project(camera, *point, width, height, focal)
-                    .is_some_and(|(x, y, _)| in_image_bounds(x, y, width, height))
-            })
-            .collect()
-    }
-
-    include!("dense_legacy.rs");
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, serde::Deserialize)]
 pub struct DenseGridSite {
@@ -149,7 +121,7 @@ pub(super) struct DenseAnalysis {
 
 struct AcceptedPatch {
     reference_frame: usize,
-    stats: legacy::DenseStats,
+    stats: DenseStats,
     primary_points: Vec<Point3>,
     primary_sites: Vec<DenseGridSite>,
     primary_attributes: Vec<EvidencePointAttributes>,
@@ -182,8 +154,7 @@ fn has_distributed_landmarks(
                 return false;
             }
             for point in chunk {
-                let Some((x, y, _)) =
-                    legacy::project(camera, *point, frame.width, frame.height, focal)
+                let Some((x, y, _)) = project(camera, *point, frame.width, frame.height, focal)
                 else {
                     continue;
                 };
@@ -258,7 +229,7 @@ fn estimate_depth_points_limited(
 ) -> (DenseAnalysis, bool) {
     let reference_order = reference_candidate_order(frames, cameras, sparse_points, focal);
     if reference_order.is_empty() {
-        let legacy = from_legacy(legacy::estimate_depth_points_with_control(
+        let single = as_only_reference(estimate_reference_depth(
             frames,
             cameras,
             sparse_points,
@@ -266,7 +237,7 @@ fn estimate_depth_points_limited(
             fine_grid,
             control,
         ));
-        return (legacy, false);
+        return (single, false);
     }
 
     let mut patches = Vec::new();
@@ -313,7 +284,7 @@ fn estimate_depth_points_limited(
     }
 
     if patches.is_empty() {
-        let mut fallback = from_legacy(legacy::estimate_depth_points_with_control(
+        let mut fallback = as_only_reference(estimate_reference_depth(
             frames,
             cameras,
             sparse_points,
@@ -419,225 +390,21 @@ pub(super) fn estimate_depth_points_with_budget_and_control(
     analysis
 }
 
-/// The dense working set with at most `reference_views` accepted reference patches.
-fn estimate_working_set(
-    frames: &[FrameInput],
-    max_features: usize,
-    descriptor_radius: u32,
-    reference_views: usize,
-    fine_grid: bool,
-) -> DenseWorkingSetEstimate {
-    let frame_bytes = frames
-        .iter()
-        .map(|frame| frame.rgba.len())
-        .fold(0usize, usize::saturating_add);
-    let luminance_pixels = frames
-        .iter()
-        .map(|frame| (frame.width as usize).saturating_mul(frame.height as usize))
-        .fold(0usize, usize::saturating_add);
-    let largest_frame_pixels = frames
-        .iter()
-        .map(|frame| (frame.width as usize).saturating_mul(frame.height as usize))
-        .max()
-        .unwrap_or_default();
-
-    let grid_samples_per_reference = frames
-        .first()
-        .map(|frame| {
-            let stride = grid_stride(frame.width, frame.height, fine_grid);
-            grid_axis_samples(frame.width as usize, stride)
-                .saturating_mul(grid_axis_samples(frame.height as usize, stride))
-        })
-        .unwrap_or_default();
-    let max_grid_samples = grid_samples_per_reference.saturating_mul(reference_views);
-    // Ordinary cells contribute two triangles, while bounded horizontal/vertical gap bridges can
-    // add more candidates. Eight candidates per retained sample is a conservative upper bound for
-    // all current mesh passes.
-    let max_mesh_triangles = max_grid_samples.saturating_mul(8);
-
-    // Recovery copies only the options. Reference-first order borrows the same RGBA
-    // buffers and allocates a pointer, camera pose and ordering indices per view.
-    let retry_frame_bytes = 0;
-    let remapped_frame_bytes = frames.len().saturating_mul(
-        size_of::<&FrameInput>() + size_of::<RegisteredCamera>() + 2 * size_of::<usize>(),
-    );
-    // Sparse feature extraction keeps one luminance copy per frame. A dense reference attempt
-    // adds one reference plus up to four source luminance buffers at peak.
-    let luminance_bytes = luminance_pixels
-        .saturating_add(largest_frame_pixels.saturating_mul(1 + MAX_SOURCE_VIEWS_PER_REFERENCE));
-    // Feature descriptors, adjacent matches, track membership, and sparse/two-view points remain
-    // live while dense reconstruction runs. Bound them from the request options rather than from
-    // observed counts so feature-heavy configurations cannot bypass the pre-dense budget gate.
-    let descriptor_side = (descriptor_radius as usize)
-        .saturating_mul(2)
-        .saturating_add(1);
-    let descriptor_bytes = descriptor_side
-        .saturating_mul(descriptor_side)
-        .saturating_mul(size_of::<i16>());
-    let feature_count = frames.len().saturating_mul(max_features);
-    let adjacent_match_count = frames.len().saturating_sub(1).saturating_mul(max_features);
-    let observation_count = adjacent_match_count.saturating_mul(2);
-    let feature_record_bytes = 3 * size_of::<u32>() + size_of::<Vec<i16>>();
-    let sparse_pipeline_bytes = feature_count
-        .saturating_mul(feature_record_bytes.saturating_add(descriptor_bytes))
-        // FeatureMatch plus adjacent match-vector capacity.
-        .saturating_add(adjacent_match_count.saturating_mul(3 * size_of::<usize>()))
-        // FeatureTrack vector headers and their observation storage.
-        .saturating_add(adjacent_match_count.saturating_mul(size_of::<Vec<(usize, usize)>>()))
-        .saturating_add(observation_count.saturating_mul(2 * size_of::<usize>()))
-        // Observation -> track membership hash entries, including control/capacity overhead.
-        .saturating_add(observation_count.saturating_mul(hash_entry_bytes(3 * size_of::<usize>())))
-        // Sparse display points, two-view triangulated points, and registration correspondence
-        // buffers can overlap; charge a full conservative record for each possible match.
-        .saturating_add(adjacent_match_count.saturating_mul(
-            size_of::<Point3>()
-                + size_of::<usize>()
-                + size_of::<f32>()
-                + size_of::<Vector3<f64>>()
-                + 2 * size_of::<f64>()
-                + 4 * size_of::<usize>(),
-        ));
-    // Multi-reference processing temporarily retains both patch-local and combined point/site
-    // storage, plus error/support vectors and the occupied-grid index used by completion.
-    let retained_sample_bytes = size_of::<Point3>()
-        + size_of::<DenseGridSite>()
-        + size_of::<EvidencePointAttributes>()
-        + 2 * size_of::<f64>()
-        + 3 * size_of::<usize>();
-    let dense_sample_bytes = max_grid_samples
-        .saturating_mul(retained_sample_bytes)
-        .saturating_mul(2);
-    let topology_bytes = max_mesh_triangles.saturating_mul(size_of::<crate::mesh::MeshTriangle>());
-    // The mesh builder retains a grid map, expanded cell-origin set, candidate-key set, and
-    // accepted-triangle vector together. BTree entries include a deliberately generous node/link
-    // allowance so this remains conservative on both native and wasm32 layouts.
-    let mesh_builder_bytes = max_grid_samples
-        .saturating_mul(btree_entry_bytes(
-            2 * size_of::<i32>() + size_of::<usize>() + 6 * size_of::<f64>() + size_of::<f32>(),
-        ))
-        .saturating_add(
-            max_grid_samples
-                .saturating_mul(4)
-                .saturating_mul(btree_entry_bytes(2 * size_of::<i32>())),
-        )
-        .saturating_add(
-            max_mesh_triangles.saturating_mul(btree_entry_bytes(3 * size_of::<usize>())),
-        )
-        .saturating_add(max_mesh_triangles.saturating_mul(size_of::<crate::mesh::MeshTriangle>()));
-    // Surface fusion retains per-vertex normal/scale/incident evidence, spatial hash buckets,
-    // mutual-nearest state, proposed moves, and topology-validation arrays at the same time as
-    // the accepted dense points and mesh. Charge every major container at full conservative
-    // capacity, including three incident indices and three edge lengths per triangle.
-    let per_vertex_fusion_bytes = size_of::<Option<usize>>()
-        + size_of::<Vector3<f64>>()
-        + size_of::<f64>()
-        + size_of::<usize>()
-        + size_of::<Vec<usize>>()
-        + size_of::<Option<Vector3<f64>>>()
-        + size_of::<Option<f64>>()
-        + size_of::<Option<(usize, f64)>>()
-        + size_of::<Option<usize>>()
-        + 2 * size_of::<bool>()
-        // Worst case: one spatial bucket allocation per eligible vertex.
-        + 3 * size_of::<i64>()
-        + size_of::<Vec<usize>>()
-        + 4 * size_of::<usize>()
-        + size_of::<usize>()
-        // At most one proposed FusionMove for every two vertices; charging one per vertex is safe.
-        + 2 * size_of::<usize>()
-        + size_of::<Vector3<f64>>();
-    let per_triangle_fusion_bytes =
-        6 * size_of::<usize>() + 3 * size_of::<f64>() + size_of::<bool>() + size_of::<usize>();
-    // The connected-surface merge runs after fusion has released its state,
-    // so the larger of the two passes is the peak; charge it.
-    let surface_fusion_bytes = max_grid_samples
-        .saturating_mul(per_vertex_fusion_bytes)
-        .saturating_add(max_mesh_triangles.saturating_mul(per_triangle_fusion_bytes))
-        .max(crate::surface_merge::working_set_bytes(
-            max_grid_samples,
-            max_mesh_triangles,
-        ));
-    // Recovery retains the previous best result while reconstructing a retry. Charge its final
-    // dense point/site and mesh buffers even on the initial attempt so the same budget applies to
-    // every candidate and remains fail-closed when recovery is needed. The retained result may
-    // come from an earlier plan that kept more reference views than this one (a recovery retry
-    // with more features fits fewer views), so charge it at the largest plan, not this one.
-    let retained_grid_samples = grid_samples_per_reference.saturating_mul(MAX_REFERENCE_VIEWS);
-    let retained_candidate_bytes = retained_grid_samples
-        .saturating_mul(
-            size_of::<Point3>() + size_of::<DenseGridSite>() + size_of::<EvidencePointAttributes>(),
-        )
-        .saturating_add(
-            retained_grid_samples
-                .saturating_mul(8)
-                .saturating_mul(size_of::<crate::mesh::MeshTriangle>()),
-        );
-    // Packed WASM output: xyzw, RGB, original grid site, reciprocal/depth-margin attributes,
-    // triangle indices and confidence.
-    let packed_output_bytes = max_grid_samples
-        .saturating_mul(6 * size_of::<f32>() + 3 * size_of::<u8>() + 2 * size_of::<u32>())
-        .saturating_add(max_mesh_triangles.saturating_mul(4 * size_of::<u32>()));
-    let total_bytes = frame_bytes
-        .saturating_add(retry_frame_bytes)
-        .saturating_add(remapped_frame_bytes)
-        .saturating_add(luminance_bytes)
-        .saturating_add(sparse_pipeline_bytes)
-        .saturating_add(dense_sample_bytes)
-        .saturating_add(topology_bytes)
-        .saturating_add(mesh_builder_bytes)
-        .saturating_add(surface_fusion_bytes)
-        .saturating_add(retained_candidate_bytes)
-        .saturating_add(packed_output_bytes);
-
-    DenseWorkingSetEstimate {
-        frame_bytes,
-        retry_frame_bytes,
-        remapped_frame_bytes,
-        luminance_bytes,
-        sparse_pipeline_bytes,
-        dense_sample_bytes,
-        topology_bytes,
-        mesh_builder_bytes,
-        surface_fusion_bytes,
-        retained_candidate_bytes,
-        packed_output_bytes,
-        total_bytes,
-    }
-}
-
-const fn btree_entry_bytes(payload_bytes: usize) -> usize {
-    payload_bytes + 4 * size_of::<usize>() + 32
-}
-
-const fn hash_entry_bytes(payload_bytes: usize) -> usize {
-    payload_bytes + 4 * size_of::<usize>() + 32
-}
-
-fn grid_axis_samples(extent: usize, stride: usize) -> usize {
-    let usable = extent.saturating_sub(DENSE_GRID_BORDER.saturating_mul(2));
-    usable.saturating_add(stride.saturating_sub(1)) / stride
-}
-
 fn reference_candidate_order(
     frames: &[FrameInput],
     cameras: &[RegisteredCamera],
     sparse_points: &[Vector3<f64>],
     focal: f64,
 ) -> Vec<usize> {
-    let minimum_visible = legacy::minimum_visible_sparse_points();
+    let minimum_visible = MIN_VISIBLE_SPARSE_POINTS;
     let mut candidates = cameras
         .iter()
         .enumerate()
         .filter_map(|(camera_index, camera)| {
             let frame = frames.get(camera.frame_index)?;
-            let visible = legacy::visible_sparse_points_for_reference(
-                camera,
-                sparse_points,
-                frame.width,
-                frame.height,
-                focal,
-            )
-            .len();
+            let visible =
+                visible_sparse_points(camera, sparse_points, frame.width, frame.height, focal)
+                    .len();
             (visible >= minimum_visible).then_some((camera_index, visible))
         })
         .collect::<Vec<_>>();
@@ -680,17 +447,17 @@ fn reconstruct_reference_patch(
     reference_camera_index: usize,
     fine_grid: bool,
     control: &mut ReconstructionControl<'_>,
-) -> Option<legacy::DenseAnalysis> {
+) -> Option<DenseAnalysis> {
     let reference_camera = cameras.get(reference_camera_index)?;
     let reference_frame = frames.get(reference_camera.frame_index)?;
-    let visible_sparse = legacy::visible_sparse_points_for_reference(
+    let visible_sparse = visible_sparse_points(
         reference_camera,
         sparse_points,
         reference_frame.width,
         reference_frame.height,
         focal,
     );
-    if visible_sparse.len() < legacy::minimum_visible_sparse_points() {
+    if visible_sparse.len() < MIN_VISIBLE_SPARSE_POINTS {
         return None;
     }
 
@@ -724,7 +491,7 @@ fn reconstruct_reference_patch(
         remapped_cameras.push(remapped_camera);
     }
 
-    let mut analysis = legacy::estimate_depth_points_with_control(
+    let mut analysis = estimate_reference_depth(
         &remapped_frames,
         &remapped_cameras,
         &visible_sparse,
@@ -749,7 +516,7 @@ fn reconstruct_reference_patch(
 
 fn reference_attempt_stats(
     reference_frame: usize,
-    stats: &legacy::DenseStats,
+    stats: &DenseStats,
     accepted_points: usize,
     accepted: bool,
 ) -> DenseReferenceAttemptStats {
@@ -804,24 +571,13 @@ fn merge_fallback_attempts(
     attempts
 }
 
-fn convert_grid_sites(sites: Vec<legacy::DenseGridSite>) -> Vec<DenseGridSite> {
-    sites
-        .into_iter()
-        .map(|site| DenseGridSite {
-            x: site.x,
-            y: site.y,
-        })
-        .collect()
-}
-
-fn split_patch(reference_frame: usize, analysis: legacy::DenseAnalysis) -> AcceptedPatch {
-    let legacy::DenseAnalysis {
+fn split_patch(reference_frame: usize, analysis: DenseAnalysis) -> AcceptedPatch {
+    let DenseAnalysis {
         stats,
         mut points,
-        grid_sites,
+        mut grid_sites,
         mut point_attributes,
     } = analysis;
-    let mut grid_sites = convert_grid_sites(grid_sites);
     let completion_count = stats.surface_completed_points.min(points.len());
     let primary_count = points.len() - completion_count;
     let completion_points = points.split_off(primary_count);
@@ -995,9 +751,11 @@ fn combine_patches(
     }
 }
 
-fn from_legacy(analysis: legacy::DenseAnalysis) -> DenseAnalysis {
-    let legacy::DenseAnalysis {
-        stats,
+/// Record the one reference a run was reduced to like the references of a full
+/// plan: with its attempt and its patch.
+fn as_only_reference(analysis: DenseAnalysis) -> DenseAnalysis {
+    let DenseAnalysis {
+        mut stats,
         points,
         grid_sites,
         point_attributes,
@@ -1038,46 +796,13 @@ fn from_legacy(analysis: legacy::DenseAnalysis) -> DenseAnalysis {
         })
         .unwrap_or_default();
 
+    stats.reference_frames = reference_frames;
+    stats.reference_attempts = reference_attempts;
+    stats.reference_patches = reference_patches;
     DenseAnalysis {
-        stats: DenseStats {
-            attempted: stats.attempted,
-            skip_reason: stats.skip_reason,
-            reference_frame: stats.reference_frame,
-            source_views: stats.source_views,
-            source_frames: stats.source_frames,
-            sampled_pixels: stats.sampled_pixels,
-            depth_hypotheses: stats.depth_hypotheses,
-            accepted_points: stats.accepted_points,
-            surface_completion_proposals: stats.surface_completion_proposals,
-            surface_completed_points: stats.surface_completed_points,
-            surface_completion_rejected_texture: stats.surface_completion_rejected_texture,
-            surface_completion_rejected_cross_view: stats.surface_completion_rejected_cross_view,
-            surface_completion_rejected_reciprocal: stats.surface_completion_rejected_reciprocal,
-            surface_completion_rejected_fusion: stats.surface_completion_rejected_fusion,
-            surface_completion_rejected_footprint: stats.surface_completion_rejected_footprint,
-            grid_stride: stats.grid_stride,
-            grid_border: stats.grid_border,
-            reciprocal_checked_points: stats.reciprocal_checked_points,
-            reciprocal_rejected_points: stats.reciprocal_rejected_points,
-            reciprocal_consistent_points: stats.reciprocal_consistent_points,
-            fusion_input_observations: stats.fusion_input_observations,
-            fusion_rejected_observations: stats.fusion_rejected_observations,
-            fusion_rejected_points: stats.fusion_rejected_points,
-            median_fusion_observations: stats.median_fusion_observations,
-            median_supporting_views: stats.median_supporting_views,
-            median_photometric_error: stats.median_photometric_error,
-            search_min_depth: stats.search_min_depth,
-            search_max_depth: stats.search_max_depth,
-            reference_frames,
-            reference_attempts,
-            reference_patches,
-            working_set_estimate: DenseWorkingSetEstimate::default(),
-            working_set_budget_bytes: 0,
-            full_working_set_bytes: 0,
-            reference_view_limit: None,
-        },
+        stats,
         points,
-        grid_sites: convert_grid_sites(grid_sites),
+        grid_sites,
         point_attributes,
     }
 }
@@ -1500,7 +1225,7 @@ mod multi_reference_tests {
 
     #[test]
     fn rejected_reference_attempt_keeps_its_diagnostics() {
-        let stats = legacy::DenseStats {
+        let stats = DenseStats {
             attempted: true,
             sampled_pixels: 41,
             reciprocal_checked_points: 2,
@@ -1509,7 +1234,7 @@ mod multi_reference_tests {
             surface_completion_proposals: 3,
             surface_completed_points: 1,
             surface_completion_rejected_cross_view: 2,
-            ..legacy::DenseStats::default()
+            ..DenseStats::default()
         };
 
         let attempt = reference_attempt_stats(7, &stats, 2, false);
