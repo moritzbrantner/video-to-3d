@@ -33,7 +33,8 @@ class AutomaticRoom(unittest.TestCase):
                 root.mkdir()
                 args = app.argparse.Namespace(part_depth=depth, part_masks=cache, blender="blender",
                                               samples=1, runtime=folder)
-                with patch.object(app, "run") as call, patch("builtins.print"), patch.object(app, "tracking_requested", return_value=False):
+                with patch.object(app, "run") as call, patch("builtins.print"), patch.object(app, "tracking_requested", return_value=False), \
+                        patch.object(app, "appearance_available", return_value=False):
                     app.deliver(args, root, inputs)
                 passes = [c for c in call.call_args_list if 'semantic_sidecar.parts' in c.args]
                 self.assertEqual(len(passes), int(depth > 0))
@@ -67,13 +68,71 @@ class AutomaticRoom(unittest.TestCase):
                     task = {"temporal": {"reason": "requested"}}
                     output.write_text(json.dumps({"diagnostics": [{"parts": {"meshes": [task]}}]}))
 
-            with patch.object(app, 'run', run), patch('builtins.print'):
+            with patch.object(app, 'run', run), patch('builtins.print'), \
+                    patch.object(app, 'appearance_available', return_value=False):
                 app.deliver(args, root, inputs)
             self.assertEqual(len(calls), 2)
             self.assertEqual(calls[0], calls[1])
             self.assertEqual((root / 'seed-masks.json').read_text(), "initial masks")
             self.assertEqual((root / 'seed-source/crop.png').read_text(), "1")
             self.assertEqual((root / 'library/source/crop.png').read_text(), "2")
+
+    def test_failed_optimization_is_recorded_and_meshes_are_still_delivered(self):
+        with tempfile.TemporaryDirectory() as tmp, runner() as app:
+            root = Path(tmp)
+            brush = root / 'brush_app'
+            brush.write_bytes(b'other build')
+
+            def fail(*cmd, output=None, gpu=False):
+                self.assertTrue(gpu)
+                self.assertIn('--eval-save-to-disk', cmd)
+                raise app.subprocess.CalledProcessError(101, cmd)
+
+            with patch.object(app, 'run', side_effect=fail), patch.object(app, 'devices', return_value=[]), \
+                    patch('builtins.print'):
+                ply = app.optimize(brush, root / 'scene', root / 'exports', root / 'optimization.json')
+            record = json.loads((root / 'optimization.json').read_text())
+            self.assertEqual(record['status'], 'failed')
+            self.assertIsNone(record['optimizer']['version'])
+            self.assertEqual(record['optimizer']['executable_hash'], 'sha256:' + hashlib.sha256(b'other build').hexdigest())
+            self.assertNotIn('score', record)
+            inputs = (root / 'frames', root / 'registration', root / 'inventory', root / 'scene', ply)
+            args = app.argparse.Namespace(part_depth=0, part_masks=None, blender='blender', samples=1, runtime=root)
+            with patch.object(app, 'run') as call, patch('builtins.print'), \
+                    patch.object(app, 'appearance_available', return_value=False):
+                app.deliver(args, root, inputs)
+            commands = [c.args for c in call.call_args_list]
+            assess, = [c for c in commands if c[:2] == (app.EXAMPLES / 'splat_field', 'assess')]
+            self.assertEqual(assess[-2:], (root / 'optimization.json', ply))
+            layers, = [c for c in commands if c[0] == app.EXAMPLES / 'splat_layers']
+            self.assertEqual(layers[2], '--unavailable')
+            self.assertTrue(any(app.ROOM / 'build.py' in c and 'export' in c for c in commands))
+            self.assertTrue(any(c[:2] == (app.EXAMPLES / 'splat_field', 'compare') for c in commands))
+            self.assertFalse((root / 'library/appearance.ply').exists())
+
+    def test_completed_optimization_scores_the_held_out_split(self):
+        with tempfile.TemporaryDirectory() as tmp, runner() as app:
+            root = Path(tmp)
+            brush = root / 'brush_app'
+            brush.write_bytes(b'pinned')
+            score = dict(frames=2, rgb_mse=1.0, psnr_db=48.1, frame_mse={})
+
+            def execute(*cmd, output=None, gpu=False):
+                if cmd[0] == brush:
+                    self.assertTrue(gpu)
+                    self.assertEqual(cmd[cmd.index('--eval-split-every') + 1], '8')
+                else:
+                    self.assertEqual(cmd[-4:], (root / 'scene/images', root / 'exports/eval_4800', '--every', 8))
+                    output.write_text(json.dumps(score))
+
+            with patch.object(app, 'run', side_effect=execute), patch.object(app, 'devices', return_value=[]), \
+                    patch.object(app.brush_runtime, 'BINARY_HASH', hashlib.sha256(b'pinned').hexdigest()):
+                ply = app.optimize(brush, root / 'scene', root / 'exports', root / 'optimization.json')
+            self.assertEqual(ply, root / 'exports/export_4800.ply')
+            record = json.loads((root / 'optimization.json').read_text())
+            self.assertEqual((record['status'], record['score']), ('completed', score))
+            self.assertEqual(record['optimizer']['version'], '0.3.0')
+            self.assertGreaterEqual(record['seconds'], 0)
 
     def test_subset_preserves_indices_and_pixel_receipts(self):
         with tempfile.TemporaryDirectory() as tmp, runner() as app:

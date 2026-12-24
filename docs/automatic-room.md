@@ -45,6 +45,16 @@ To search inside existing masks on a replay, add `--part-depth 2`. This requires
 
 For long tracks that drift onto neighboring objects, try `--detail-prompt desk --detail-window 22` on replay. The runner divides the inventory into consecutive windows of at most 22 frames. It balances their lengths and requires at least four per window. On 87 frames the four passes use 21, 22, 22 and 22 frames. Each starts fresh. This can split one object into several tracks, so try a longer window when a useful viewpoint falls across a boundary. Replace the label or repeat `--detail-prompt` to search for other subjects. Windowing applies only to extra terms. A fresh video run still samples at most 18 frames for detection.
 
+## Trained appearance field
+
+Brush starts from the registered COLMAP cameras and sparse points, then optimizes Gaussian position, scale, rotation, opacity and degree-2 spherical-harmonic color. It holds out every eighth registered image, starting with the first, and scores renders of those images afterward. The [splat field check](../crates/video-to-3d-core/src/splat_field.rs) writes `library/splat-field.json`. It lists each camera's frame number and pixel hash and marks the held-out frames. A field is hidden unless its scene uses exactly the accepted registered cameras. A score counts only if it covers exactly the held-out frames.
+
+The splats never feed the meshes. If Brush exits with an error, produces no export or writes an unreadable PLY, the runner records the reason and still builds every mesh, GLB, Blender scene and review. The library then shows the reason, and the 3D review opens with meshes only.
+
+On success, `library/appearance.ply` holds the complete field as a standard binary 3D Gaussian splatting PLY. Brush, Spark and other viewers that read this layout can open it. The 3D review loads the same rows split by object region. Writing every row back reproduces the original bytes. The report also compares the field with the exported furnished mesh and the accepted sparse points: splat count and bytes, held-out RGB PSNR and training time beside triangle count, GLB bytes and point count. There is no held-out image score for the mesh yet.
+
+Brush runs through wgpu, so it needs a GPU with Vulkan on Linux, Metal on macOS or DirectX 12 on Windows. With the defaults of 4,800 steps, 240,000 maximum splats and a 1,024-pixel maximum training resolution, it fit in 8 GB on an RTX 3060 Ti. The report records the Brush executable hash, its version when it matches the pinned 0.3.0 release, every setting, visible NVIDIA GPUs and wall time. The time includes any wait for the `heavy` GPU lock. A replay with `--evidence` supplies an existing PLY, so its report has no optimizer, timing or held-out score.
+
 ## Where the furniture comes from
 
 COLMAP estimates camera poses from sampled pixels. Rust checks the registration and triangulated tracks through the evidence boundary, estimates orthogonal room directions, and aligns all poses with the Brush scene. Grounding DINO and SAM 2.1 detect and track masks on up to 18 evenly spaced samples. Brush supplies the Gaussian appearance layer. The [Blender export and review tools](reviewed-room-layers.md) give each object an independent root, an isolated GLB and a corresponding layer in the furnished scene.

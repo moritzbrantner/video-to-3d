@@ -18,6 +18,11 @@ def digest(path):
         return hashlib.file_digest(stream, 'sha256').hexdigest()
 
 
+def version(executable):
+    """The pinned release version, or None for any other build."""
+    return '0.3.0' if digest(Path(executable)) == BINARY_HASH else None
+
+
 def resolve(configured, runtime):
     installed = shutil.which(configured or 'brush_app')
     if installed:

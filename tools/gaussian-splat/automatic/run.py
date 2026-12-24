@@ -6,6 +6,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import time
 
 import brush_runtime
 
@@ -15,6 +16,10 @@ ROOM = ROOT / 'tools/blender/room'
 BIN = ROOT / 'target/release'
 EXAMPLES = BIN / 'examples'
 DEFAULT_CATALOG = ROOT / 'profiles/room-catalog.json'
+# Brush settings for the appearance field. Every eighth sorted image is held out.
+SPLAT_SETTINGS = dict(total_steps=4800, max_splats=240000, max_resolution=1024, refine_every=100,
+                      growth_stop_iter=3600, sh_degree=2, eval_split_every=8, eval_every=1200,
+                      export_every=1200)
 
 
 def run(*args, output=None, gpu=False):
@@ -109,13 +114,60 @@ def capture(args, root):
     registered = {c['frame_index'] for c in json.loads(registration.read_text())['cameras']}
     inventory = detect(frames, root, args.prompts, args.details, window=args.detail_window,
                        registered=registered)
-    exports = root / 'exports'
+    ply = optimize(args.brush, scene, root / 'exports', root / 'optimization.json')
+    return frames, registration, inventory, scene, ply
+
+
+def devices():
+    """List visible NVIDIA GPUs for the report. Other adapters are not queried."""
+    if not shutil.which('nvidia-smi'):
+        return []
+    try:
+        listing = subprocess.run(['nvidia-smi', '--query-gpu=name,memory.total', '--format=csv,noheader,nounits'],
+                                 capture_output=True, text=True, check=True, timeout=30).stdout
+    except (OSError, subprocess.SubprocessError):
+        return []
+    found = []
+    for line in listing.splitlines():
+        name, _, memory = line.rpartition(',')
+        if name.strip() and memory.strip().isdecimal():
+            found.append(dict(name=name.strip(), memory_mib=int(memory)))
+    return found
+
+
+def optimize(brush, scene, exports, record):
+    """Train the appearance field from the prepared accepted cameras and points.
+    A failure is recorded, never raised: the mesh path does not depend on it."""
+    steps = SPLAT_SETTINGS['total_steps']
+    flags = [str(x) for key, value in SPLAT_SETTINGS.items() for x in ('--' + key.replace('_', '-'), value)]
+    result = dict(status='completed', optimizer=dict(
+        name='brush', version=brush_runtime.version(brush),
+        executable_hash='sha256:' + brush_runtime.digest(Path(brush)), settings=SPLAT_SETTINGS),
+        devices=devices())
     exports.mkdir()
-    run(args.brush, scene, '--total-steps', 4800, '--max-splats', 240000,
-        '--max-resolution', 1024, '--refine-every', 100, '--growth-stop-iter', 3600,
-        '--sh-degree', 2, '--eval-split-every', 8, '--eval-every', 1200, '--export-every', 1200,
-        '--export-path', exports, gpu=True)
-    return frames, registration, inventory, scene, exports / 'export_4800.ply'
+    start = time.monotonic()
+    try:
+        run(brush, scene, *flags, '--eval-save-to-disk', '--export-path', exports, gpu=True)
+    except (OSError, subprocess.CalledProcessError) as error:
+        print('Appearance optimization failed; continuing with meshes only:', error, file=sys.stderr)
+        result.update(status='failed', reason=str(error))
+    # Wall time, including any wait for the shared GPU lock.
+    result['seconds'] = round(time.monotonic() - start, 3)
+    if result['status'] == 'completed':
+        score = exports.parent / 'splat-score.json'
+        try:
+            run('uv', 'run', '--script', GS / 'score.py', scene / 'images', exports / f'eval_{steps}',
+                '--every', SPLAT_SETTINGS['eval_split_every'], output=score)
+            result['score'] = json.loads(score.read_text())
+        except (OSError, ValueError, subprocess.CalledProcessError) as error:
+            print('Held-out splat scoring failed:', error, file=sys.stderr)
+            result['score'] = None
+    record.write_text(json.dumps(result, indent=2))
+    return exports / f'export_{steps}.ply'
+
+
+def appearance_available(report):
+    return json.loads(report.read_text())['status'] == 'optimized'
 
 
 def tracking_requested(recipe):
@@ -129,6 +181,12 @@ def deliver(args, root, inputs):
     frames, registration, inventory, scene, ply = inputs
     cameras = root / 'cameras.json'
     run('uv', 'run', '--script', GS / 'automatic/cameras.py', scene, output=cameras)
+    optimization = root / 'optimization.json'
+    if not optimization.exists():
+        optimization.write_text(json.dumps(dict(status='supplied')))
+    assessment = root / 'splat-assessment.json'
+    run(EXAMPLES / 'splat_field', 'assess', registration, cameras, optimization, ply, output=assessment)
+    usable = appearance_available(assessment)
     out = root / 'library'
     out.mkdir()
     recipe = out / 'layout.json'
@@ -157,10 +215,14 @@ def deliver(args, root, inputs):
         run('uv', 'run', '--no-sync', '--directory', sidecar, 'python', '-m',
             'semantic_sidecar.track_parts', frames, initial, native, masks, gpu=True)
         run(*solve, output=recipe)
-    run(EXAMPLES / 'splat_layers', recipe, ply, out / 'layers')
+    run(EXAMPLES / 'splat_layers', recipe, ply if usable else '--unavailable', out / 'layers')
     blender = [args.blender, '--background', '--factory-startup', '--python-exit-code', 1, '--python']
     build = [*blender, ROOM / 'build.py', '--', recipe, out]
     run(*build, 'export', gpu=True)
+    run(EXAMPLES / 'splat_field', 'compare', assessment, out / 'furnished.glb', output=out / 'splat-field.json')
+    if usable:
+        # The complete field in the common 3DGS PLY layout, for other viewers.
+        shutil.copyfile(ply, out / 'appearance.ply')
     run(*build, 'room', args.samples, gpu=True)
     run(*build, 'isolate', args.samples, gpu=True)
     run(*blender, ROOM / 'verify.py', '--', recipe, out, gpu=True)
@@ -257,7 +319,7 @@ def main():
         args.brush = brush_runtime.resolve(args.brush, args.runtime.resolve())
     args.blender = Path(shutil.which(args.blender)).absolute()
     run('cargo', 'build', '--locked', '--release', '-p', 'video-to-3d-core',
-        '--example', 'room_layout', '--example', 'splat_layers')
+        '--example', 'room_layout', '--example', 'splat_layers', '--example', 'splat_field')
     if args.video or args.details:
         run('cargo', 'build', '--locked', '--release', '-p', 'video-to-3d-cli')
     dependencies = {'three': '0.187.0', '@sparkjsdev/spark': '2.4.0'}
