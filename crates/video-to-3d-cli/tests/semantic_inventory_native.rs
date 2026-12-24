@@ -7,8 +7,8 @@
 //! with a deterministic test double (a POSIX shell script) through the
 //! documented sidecar protocol `video-to-3d-semantic-sidecar/1`:
 //!
-//! - the program is resolved from `BuiltInExecutor::with_semantic_sidecar`,
-//!   else the `VIDEO_TO_3D_SEMANTIC_SIDECAR` environment variable (an
+//! - the program is `BuiltInExecutor::with_semantic_sidecar`, which the command
+//!   line takes from the `VIDEO_TO_3D_SEMANTIC_SIDECAR` environment variable (an
 //!   executable path), else the implementation's pinned default sidecar;
 //! - it is invoked as `<program> <request.json> <response.json>` (absolute
 //!   paths), writes the response file and exits 0;

@@ -35,9 +35,9 @@ and no geometry producer may consume them.
 - `OperationDeclaration.vocabulary: Option<Vec<String>>` — per-project
   override, only on semantic operations, non-empty, no blank or duplicate terms,
   order significant, part of the semantic operation identity only.
-- `BuiltInExecutor::with_semantic_sidecar(program)`; otherwise the
-  `VIDEO_TO_3D_SEMANTIC_SIDECAR` env var (an executable path); otherwise the
-  implementation's pinned default sidecar.
+- `BuiltInExecutor::with_semantic_sidecar(program)`, which the command line
+  takes from the `VIDEO_TO_3D_SEMANTIC_SIDECAR` env var (an executable path);
+  otherwise the implementation's pinned default sidecar.
 - Receipt observations `segmentation` = `available` | `unavailable` and
   `segmentation_reason` (shown by `video-to-3d build` under
   `operations.<id>.observations`).

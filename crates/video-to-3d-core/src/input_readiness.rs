@@ -1074,5 +1074,4 @@ fn transfer_error(homography: &Matrix3<f64>, a: [f32; 2], b: [f32; 2]) -> f32 {
 }
 
 #[cfg(test)]
-#[path = "input_readiness_tests.rs"]
 mod tests;

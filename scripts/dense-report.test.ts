@@ -62,7 +62,7 @@ test("Studio bundles suggestions separately and keeps the original on failure or
   const { mkdtemp, rm } = await import("node:fs/promises");
   const { tmpdir } = await import("node:os");
   const { join } = await import("node:path");
-  const { surfaceResponse } = await import("./local-studio");
+  const { surfaceResponse } = await import("./studio/surfaces");
   const { readSurface } = await import("../apps/web/src/localObjects");
   const scratch = await mkdtemp(join(tmpdir(), "catalog-"));
   try {

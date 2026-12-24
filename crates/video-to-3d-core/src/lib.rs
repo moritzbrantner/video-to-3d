@@ -15,6 +15,7 @@ pub mod generated_scene;
 pub mod geometry_confidence;
 pub mod input_readiness;
 pub mod multi_view_objects;
+pub mod native_provider;
 pub mod navigation;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod object_catalog;
@@ -31,6 +32,7 @@ pub mod room_layout;
 pub mod scene_appearance;
 pub mod scene_artifacts;
 pub mod scene_audio;
+pub mod scene_edit;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod scene_export;
 pub mod scene_model;
