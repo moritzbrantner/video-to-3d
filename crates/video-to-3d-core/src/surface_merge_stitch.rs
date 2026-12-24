@@ -24,7 +24,8 @@
 //! vertex order and each takes its shortest-perimeter valid candidate, so the
 //! result is deterministic. A seam whose lower side still overlaps the owner
 //! (an overlap seam rather than a gap) has no room for a stitch and stays
-//! disconnected.
+//! disconnected. The pass reports which removals a stitch covers part of, so
+//! the merge can clip the uncovered trimmed seams instead (hybrid clip, #213).
 //!
 //! Work and memory are bounded: every lookup takes postings from a
 //! [`PostingBudget`], each removed triangle offers at most
@@ -71,6 +72,18 @@ pub(super) struct ImageRemoval {
     pub footprint: usize,
     /// The removed triangle's patch depth scale relative to the owner.
     pub scale: f64,
+    /// Surface area the owner did not own (on the triangle's plane); `None`
+    /// when the owner owned all of it.
+    pub unowned_area: Option<f64>,
+}
+
+/// The stitches of one merge, and which removals they cover.
+pub(super) struct Stitches {
+    /// Stitch triangles to append to the merged triangle buffer.
+    pub triangles: Vec<MeshTriangle>,
+    /// Per removal (in removal order): whether an accepted stitch covers part
+    /// of it in the owner's image.
+    pub covered: Vec<bool>,
 }
 
 /// One retained triangle's directed edge, keyed by its undirected endpoints.
@@ -137,6 +150,7 @@ pub(super) fn working_set_bytes(vertices: usize, triangles: usize) -> usize {
         // One stitch per removal: the triangle, its edges' uses, one grid
         // posting and bucket.
         + size_of::<MeshTriangle>()
+        + size_of::<bool>() // whether a stitch covers the removal
         + 3 * hash_entry(size_of::<(u32, u32)>() + size_of::<EdgeUse>())
         + size_of::<usize>()
         + hash_entry(size_of::<(i32, [i64; 3])>() + size_of::<Vec<usize>>());
@@ -301,7 +315,7 @@ pub(super) fn stitch_trimmed_seams(
     position: &dyn Fn(usize) -> Vector3<f64>,
     linked: &dyn Fn(usize, usize) -> bool,
     tally: &mut PostingTally,
-) -> Vec<MeshTriangle> {
+) -> Stitches {
     let SeamInputs {
         vertices,
         triangles,
@@ -319,7 +333,10 @@ pub(super) fn stitch_trimmed_seams(
         || u32::try_from(triangles.len()).is_err()
         || u32::try_from(removals.len()).is_err()
     {
-        return Vec::new();
+        return Stitches {
+            triangles: Vec::new(),
+            covered: vec![false; removals.len()],
+        };
     }
     let group_of = |vertex: usize| membership.get(vertex).copied().flatten();
 
@@ -443,6 +460,7 @@ pub(super) fn stitch_trimmed_seams(
     let length = |a: usize, b: usize| (position(a) - position(b)).norm();
     let mut stitch_grid = LevelGrid::<3>::new(cell);
     let mut output: Vec<MeshTriangle> = Vec::new();
+    let mut stitched = vec![false; removals.len()];
     for edge in boundary {
         if output.len() >= removals.len() {
             break;
@@ -491,10 +509,14 @@ pub(super) fn stitch_trimmed_seams(
                 removal: slot,
                 adjacent,
             };
-            let Some((low, high)) = context.check(&stitch, &edges, &stitch_grid, &output, tally)
+            let Some((low, high, covered)) =
+                context.check(&stitch, &edges, &stitch_grid, &output, tally)
             else {
                 continue;
             };
+            for slot in covered {
+                stitched[slot] = true;
+            }
             for (from, to) in [(a, b), (b, c), (c, a)] {
                 edges.add(from as u32, to as u32);
             }
@@ -510,7 +532,10 @@ pub(super) fn stitch_trimmed_seams(
             break;
         }
     }
-    output
+    Stitches {
+        triangles: output,
+        covered: stitched,
+    }
 }
 
 /// The removals (seam slots) a vertex lies on, lowest first, at most
@@ -555,7 +580,7 @@ impl StitchContext<'_> {
         stitch_grid: &LevelGrid<3>,
         stitches: &[MeshTriangle],
         tally: &mut PostingTally,
-    ) -> Option<([f64; 3], [f64; 3])> {
+    ) -> Option<([f64; 3], [f64; 3], Vec<usize>)> {
         let SeamInputs {
             geometry,
             membership,
@@ -614,10 +639,10 @@ impl StitchContext<'_> {
                     && patch_of[removals[slot].triangle] == lower
             })
             .collect();
-        let cover: Vec<ProjectedTriangle> = cover
+        let (cover_slots, cover): (Vec<usize>, Vec<ProjectedTriangle>) = cover
             .into_iter()
-            .filter_map(|slot| self.project_seam(&removals[slot]))
-            .collect();
+            .filter_map(|slot| Some((slot, self.project_seam(&removals[slot])?)))
+            .unzip();
         if unobserved_area(&projected, &cover)? > MAX_UNOBSERVED_STITCH_SHARE * area {
             return None;
         }
@@ -656,6 +681,16 @@ impl StitchContext<'_> {
             let corners = [other.a, other.b, other.c].map(self.position);
             overlap += intersection_area(&polygon, &footprint.camera.project_triangle(&corners)?);
         }
-        (overlap <= MAX_STITCH_OVERLAP_SHARE * area).then_some((low, high))
+        if overlap > MAX_STITCH_OVERLAP_SHARE * area {
+            return None;
+        }
+        // The removals the stitch covers part of, beyond numerical slack.
+        let covered = cover_slots
+            .into_iter()
+            .zip(&cover)
+            .filter(|(_, seam)| intersection_area(&polygon, seam) > MAX_STITCH_OVERLAP_SHARE * area)
+            .map(|(slot, _)| slot)
+            .collect();
+        Some((low, high, covered))
     }
 }
