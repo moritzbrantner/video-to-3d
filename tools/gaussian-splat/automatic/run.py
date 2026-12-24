@@ -136,6 +136,13 @@ def devices():
     return found
 
 
+def failure(error):
+    """Why Brush failed, for the published report: without the command line and its local paths."""
+    if isinstance(error, subprocess.CalledProcessError):
+        return f'Brush exited with status {error.returncode}'
+    return f'Brush could not run: {error.strerror or type(error).__name__}'
+
+
 def optimize(brush, scene, exports, record):
     """Train the appearance field from the prepared accepted cameras and points.
     A failure is recorded, never raised: the mesh path does not depend on it."""
@@ -151,7 +158,7 @@ def optimize(brush, scene, exports, record):
         run(brush, scene, *flags, '--eval-save-to-disk', '--export-path', exports, gpu=True)
     except (OSError, subprocess.CalledProcessError) as error:
         print('Appearance optimization failed; continuing with meshes only:', error, file=sys.stderr)
-        result.update(status='failed', reason=str(error))
+        result.update(status='failed', reason=failure(error))
     # Wall time, including any wait for the shared GPU lock.
     result['seconds'] = round(time.monotonic() - start, 3)
     if result['status'] == 'completed':
