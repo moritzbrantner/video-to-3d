@@ -8,6 +8,7 @@
 
 mod accept;
 mod appearance;
+mod audio;
 mod colmap_surface;
 mod generate_objects;
 
@@ -17,6 +18,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use video_to_3d_core::scene_artifacts::BuiltInExecutor;
+use video_to_3d_core::scene_audio::AudioExport;
 use video_to_3d_core::scene_export::{export_project_glb, ExportError, SceneMode};
 use video_to_3d_core::scene_model::AssembledScene;
 use video_to_3d_core::scene_project::{
@@ -60,10 +62,12 @@ const USAGE: &str = "usage:
   video-to-3d complete-scene <observed.glb> <object-directory> <completed.glb>
   video-to-3d generate-objects <keyframes.json> <inventory.json> <geometry.json> <output-dir>
   video-to-3d appearance <scene.json> <keyframes.json> <output-scene.json> [adjustments.json]
+  video-to-3d audio-request <scene.json> <request.json> [--objects <id,id,...>]
+  video-to-3d attach-audio <scene.json> <request.json> <results.json> <project-root> <output-scene.json>
   video-to-3d review <project.json> <corrections.json>
   video-to-3d status <project.json>
   video-to-3d inspect <project.json>
-  video-to-3d export <project.json> --target web|glb [--scene-mode completed|observed]
+  video-to-3d export <project.json> --target web|glb [--scene-mode completed|observed] [--audio include|omit]
 
 exit codes: 0 success, 1 internal error, 2 invalid project, 3 unsupported capability,
             4 operation/provider failure, 5 incomplete build, 6 acceptance failure,
@@ -292,6 +296,27 @@ fn dispatch(args: &[String]) -> Outcome {
             .map_err(|e| (e, Exit::OperationFailure)),
             _ => usage("appearance needs scene.json, keyframes.json, an output scene path and optionally adjustments.json"),
         },
+        "audio-request" => match options {
+            [output] => audio::request(&manifest, output.as_ref(), None),
+            [output, flag, objects] if flag == "--objects" => {
+                audio::request(&manifest, output.as_ref(), Some(objects))
+            }
+            _ => return usage("audio-request needs scene.json, an output request path and optionally --objects <id,id,...>"),
+        }
+        .map(|result| (result, Exit::Success))
+        .map_err(|e| (e, Exit::OperationFailure)),
+        "attach-audio" => match options {
+            [request, results, root, output] => audio::attach(
+                &manifest,
+                request.as_ref(),
+                results.as_ref(),
+                root.as_ref(),
+                output.as_ref(),
+            )
+            .map(|result| (result, Exit::Success))
+            .map_err(|e| (e, Exit::OperationFailure)),
+            _ => usage("attach-audio needs scene.json, request.json, results.json, the project root and an output scene path"),
+        },
         "object-library" => match options{
             [destination] => complete_scene::run(None,&manifest,std::path::Path::new(destination))
                 .map(|report|(report,Exit::Success)).map_err(|e|(e,Exit::OperationFailure)),
@@ -355,6 +380,7 @@ fn dispatch(args: &[String]) -> Outcome {
         "export" => {
             let mut target = None;
             let mut scene_mode = None;
+            let mut audio = None;
             for pair in options.chunks(2) {
                 let [flag, value] = pair else {
                     return usage("export options require flag/value pairs");
@@ -368,12 +394,22 @@ fn dispatch(args: &[String]) -> Outcome {
                             _ => return usage("--scene-mode expects completed or observed"),
                         });
                     }
+                    "--audio" if audio.is_none() => {
+                        audio = Some(match value.as_str() {
+                            "include" => AudioExport::Include,
+                            "omit" => AudioExport::Omit,
+                            _ => return usage("--audio expects include or omit"),
+                        });
+                    }
                     _ => return usage("unknown or repeated export option"),
                 }
             }
+            let audio = audio.unwrap_or_default();
             match target {
-                Some("web") if scene_mode.is_none() => export_web(&manifest),
-                Some("glb") => export_glb(&manifest, scene_mode.unwrap_or(SceneMode::Completed)),
+                Some("web") if scene_mode.is_none() => export_web(&manifest, audio),
+                Some("glb") => {
+                    export_glb(&manifest, scene_mode.unwrap_or(SceneMode::Completed), audio)
+                }
                 _ => usage("export requires --target web or --target glb"),
             }
         }
@@ -775,10 +811,11 @@ fn current_scene(
     Ok((store, status, artifact))
 }
 
-fn export_web(manifest_path: &std::path::Path) -> Outcome {
+fn export_web(manifest_path: &std::path::Path, audio: AudioExport) -> Outcome {
     let (store, status, artifact) = current_scene(manifest_path, "web")?;
-    let receipt = export_project_web_bundle(&store, &status.verified, manifest_path, &artifact)
-        .map_err(export_error)?;
+    let receipt =
+        export_project_web_bundle(&store, &status.verified, manifest_path, &artifact, audio)
+            .map_err(export_error)?;
     Ok((
         json!({"command":"export", "project_id":status.manifest.project_id,
         "export_receipt":receipt}),
@@ -786,10 +823,17 @@ fn export_web(manifest_path: &std::path::Path) -> Outcome {
     ))
 }
 
-fn export_glb(manifest_path: &std::path::Path, mode: SceneMode) -> Outcome {
+fn export_glb(manifest_path: &std::path::Path, mode: SceneMode, audio: AudioExport) -> Outcome {
     let (store, status, artifact) = current_scene(manifest_path, "GLB")?;
-    let receipt = export_project_glb(&store, &status.verified, manifest_path, &artifact, mode)
-        .map_err(export_error)?;
+    let receipt = export_project_glb(
+        &store,
+        &status.verified,
+        manifest_path,
+        &artifact,
+        mode,
+        audio,
+    )
+    .map_err(export_error)?;
     Ok((
         json!({"command":"export", "project_id":status.manifest.project_id,
         "export_receipt":receipt}),

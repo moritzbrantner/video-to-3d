@@ -717,11 +717,13 @@ pub(super) fn least_median_rotation_residual_pixels_with_control(
             .enumerate()
             .map(|(index, residual)| (residual, index))
             .collect();
-        order.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let half: Vec<usize> = order[..order.len() / 2 + 1]
-            .iter()
-            .map(|(_, i)| *i)
-            .collect();
+        // Only the better half is used, so only that half is sorted.
+        let ranked = |a: &(f64, usize), b: &(f64, usize)| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1));
+        let middle = order.len() / 2;
+        order.select_nth_unstable_by(middle, ranked);
+        order.truncate(middle + 1);
+        order.sort_unstable_by(ranked);
+        let half: Vec<usize> = order.iter().map(|(_, i)| *i).collect();
         let Some(refined) = kabsch(&half) else {
             continue;
         };
@@ -741,13 +743,17 @@ fn deterministic_sample(len: usize, iteration: usize) -> Vec<usize> {
         return (0..RANSAC_SAMPLE_SIZE).collect();
     }
 
+    // The low bits of this generator cycle after a few steps, and `% len` reads only them
+    // when `len` is a power of two: 32 matches gave 32 distinct samples however large the
+    // budget. Multiples of eight read the high bits; other counts keep their recorded draws.
+    let shift = if len.is_multiple_of(8) { 33 } else { 0 };
     let mut state = 0x9E37_79B9_7F4A_7C15u64 ^ (iteration as u64 + 1);
     let mut sample = Vec::with_capacity(RANSAC_SAMPLE_SIZE);
     while sample.len() < RANSAC_SAMPLE_SIZE {
         state = state
             .wrapping_mul(6_364_136_223_846_793_005)
             .wrapping_add(1_442_695_040_888_963_407);
-        let index = (state % len as u64) as usize;
+        let index = ((state >> shift) % len as u64) as usize;
         if !sample.contains(&index) {
             sample.push(index);
         }
@@ -898,13 +904,16 @@ fn best_pose(
     let mut best: Option<PoseCandidate> = None;
     for rotation in rotations {
         for direction in [1.0, -1.0] {
-            let candidate = evaluate_pose(
+            let Some(candidate) = evaluate_pose(
                 rotation,
                 translation * direction,
                 correspondences,
                 inliers,
                 focal_pixels,
-            );
+                best.as_ref().map_or(0, |current| current.points.len()),
+            ) else {
+                continue;
+            };
             if best
                 .as_ref()
                 .is_none_or(|current| candidate.outranks(current))
@@ -924,13 +933,16 @@ fn proper_rotation(rotation: Matrix3<f64>) -> Matrix3<f64> {
     }
 }
 
+/// `None` as soon as the pose can no longer keep `minimum_points`, the support of the best
+/// pose so far: most wrong poses put their points behind a camera and stop early.
 fn evaluate_pose(
     rotation: Matrix3<f64>,
     translation: Vector3<f64>,
     correspondences: &[Correspondence],
     inliers: &[usize],
     focal_pixels: f64,
-) -> PoseCandidate {
+    minimum_points: usize,
+) -> Option<PoseCandidate> {
     let camera_center = -rotation.transpose() * translation;
     let mut points = Vec::new();
     let mut reprojection_errors = Vec::new();
@@ -939,7 +951,10 @@ fn evaluate_pose(
     let mut failed_triangulation = 0;
     let mut high_reprojection = 0;
 
-    for &index in inliers {
+    for (visited, &index) in inliers.iter().enumerate() {
+        if points.len() + (inliers.len() - visited) < minimum_points {
+            return None;
+        }
         let correspondence = &correspondences[index];
         let Some(position) = triangulate(
             &correspondence.x1,
@@ -981,7 +996,7 @@ fn evaluate_pose(
         });
     }
 
-    PoseCandidate {
+    Some(PoseCandidate {
         rotation,
         translation,
         camera_center,
@@ -991,7 +1006,7 @@ fn evaluate_pose(
         behind_camera,
         failed_triangulation,
         high_reprojection,
-    }
+    })
 }
 
 fn triangulate(
@@ -1070,12 +1085,12 @@ fn median_f64(values: &mut [f64]) -> f64 {
     if values.is_empty() {
         return f64::INFINITY;
     }
-    values.sort_by(f64::total_cmp);
     let middle = values.len() / 2;
-    if values.len().is_multiple_of(2) {
-        (values[middle - 1] + values[middle]) * 0.5
-    } else {
-        values[middle]
+    let even = values.len().is_multiple_of(2);
+    let (lower, &mut upper, _) = values.select_nth_unstable_by(middle, f64::total_cmp);
+    match lower.iter().copied().max_by(f64::total_cmp) {
+        Some(below) if even => (below + upper) * 0.5,
+        _ => upper,
     }
 }
 
@@ -1263,6 +1278,43 @@ mod tests {
         assert!(achieved_confidence >= RANSAC_TARGET_CONFIDENCE);
         assert!(legacy_confidence < RANSAC_TARGET_CONFIDENCE);
         assert!(required_ransac_iterations(0.7) < iterations);
+    }
+
+    #[test]
+    fn ransac_draws_distinct_samples_for_every_match_count() {
+        // The confidence contract counts independent draws. A generator read through its
+        // low bits repeats after `len` draws when `len` is a power of two.
+        let budget = required_ransac_iterations(MIN_INLIER_RATIO);
+        for len in [24, 32, 48, 64, 100, 128, 256] {
+            let samples: std::collections::HashSet<Vec<usize>> = (0..budget)
+                .map(|iteration| {
+                    let mut sample = deterministic_sample(len, iteration);
+                    sample.sort_unstable();
+                    sample
+                })
+                .collect();
+            assert!(
+                samples.len() * 100 >= budget * 99,
+                "{len} matches: {} distinct samples in {budget} iterations",
+                samples.len()
+            );
+        }
+    }
+
+    #[test]
+    fn a_translating_pair_with_32_matches_survives_12_outliers() {
+        let translation = Vector3::new(-0.6, 0.02, 0.03);
+        let mut points = pixel_correspondences(yaw(0.03), translation);
+        points.truncate(32);
+        for (outlier, index) in (0..32).step_by(3).chain([1]).enumerate() {
+            let shift = 25.0 + 7.0 * outlier as f64;
+            points[index].target[0] += if outlier % 2 == 0 { shift } else { -shift };
+            points[index].target[1] += if outlier % 3 == 0 { shift } else { -shift };
+        }
+        let outcome = evaluate_two_view_points(&points, 640, 480, 500.0);
+        let estimate = outcome.result.expect("20 of 32 matches are consistent");
+        assert!(estimate.inliers >= 20, "inliers: {}", estimate.inliers);
+        assert!(estimate.translation.dot(&translation.normalize()) > 0.95);
     }
 
     #[test]
