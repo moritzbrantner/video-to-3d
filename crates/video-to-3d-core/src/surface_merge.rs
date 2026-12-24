@@ -44,7 +44,10 @@
 //!   is kept and zippered onto the owner's boundary with derived,
 //!   lineage-carrying vertices. A clip that cannot be verified leaves the
 //!   seam removed. A seam a stitch covers in part stays removed: its
-//!   remainder would overlap the stitch.
+//!   remainder would overlap the stitch. The clip subtracts the owner only
+//!   within its own, tighter depth bound (#137), so the remainder also keeps
+//!   area whose depth differs by more than that bound but by less than
+//!   ownership's; the fixtures' duplicated-coverage gate limits that area.
 //!
 //! Patch priority is deterministic: more accepted triangles first, then the
 //! lower support-group index.

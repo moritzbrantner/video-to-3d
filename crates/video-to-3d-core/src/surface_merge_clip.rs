@@ -8,7 +8,10 @@
 //! a triangle against the owner and zippers what remains onto the owner's
 //! boundary, fail-closed. The same clip also takes the *hybrid* jobs (#213):
 //! trimmed seam triangles that image ownership removed but no stitch covered,
-//! whose unowned area would otherwise be left as a gap.
+//! whose unowned area would otherwise be left as a gap. Ownership counts area
+//! up to [`MAX_RELATIVE_DEPTH_DISAGREEMENT`], a clip subtracts only up to
+//! [`MAX_CLIP_DEPTH_DISAGREEMENT`]: a hybrid remainder can therefore be larger
+//! than the area ownership left unowned.
 //!
 //! - **Only observed, same-surface ownership is subtracted.** In the owner
 //!   camera's image the triangle loses the owner triangles of linked
