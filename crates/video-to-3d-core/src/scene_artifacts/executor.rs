@@ -20,11 +20,17 @@ mod native;
 mod semantic;
 mod sidecar;
 
+pub use edit::check_scene_edits;
 pub use semantic::{
     detect_keyframe_objects, generate_object_candidates, CLEAN_PLATE_ENVIRONMENT,
     CLEAN_PLATE_PROTOCOL, DEFAULT_CLEAN_PLATE_SIDECAR, DEFAULT_GENERATION_SIDECAR, DEFAULT_SIDECAR,
     GENERATION_ENVIRONMENT, GENERATION_PROTOCOL, SIDECAR_ENVIRONMENT, SIDECAR_PROTOCOL,
 };
+
+/// The directory the executor publishes an operation's files into.
+fn native_directory(operation: &str) -> String {
+    format!("artifacts/native/{operation}")
+}
 
 /// Native executor for the built-in operations that have an implementation.
 /// Classic sparse/dense/mesh stages, observed environment assembly and
@@ -35,11 +41,11 @@ pub struct BuiltInExecutor {
     root: PathBuf,
     reservations: Reservations,
     camera_sidecar: Option<PathBuf>,
-    /// Semantic sidecar program overriding the environment and default.
+    /// Semantic sidecar program instead of the default.
     semantic_sidecar: Option<PathBuf>,
-    /// Clean-plate sidecar program overriding the environment and default.
+    /// Clean-plate sidecar program instead of the default.
     clean_plate_sidecar: Option<PathBuf>,
-    /// Object-generation sidecar program overriding the environment and default.
+    /// Object-generation sidecar program instead of the default.
     generation_sidecar: Option<PathBuf>,
 }
 
@@ -169,7 +175,7 @@ impl BuiltInExecutor {
         if cancel.is_canceled() {
             return Err(AttemptOutcome::Canceled);
         }
-        let directory = format!("artifacts/native/{}", request.operation.id);
+        let directory = native_directory(&request.operation.id);
         match self.collision(&request.operation.id, &directory) {
             Ok(None) => Ok(directory),
             Ok(Some(path)) => Err(AttemptOutcome::Unsupported(format!(

@@ -289,7 +289,7 @@ impl BuiltInExecutor {
         request: &OperationRequest,
         cancel: &CancellationToken,
     ) -> Result<ProducedArtifact, String> {
-        let directory = format!("artifacts/native/{}", request.operation.id);
+        let directory = native_directory(&request.operation.id);
         let output =
             ProjectPath::new(format!("{directory}/artifact.json")).map_err(|e| e.to_string())?;
         let mut observations = BTreeMap::new();

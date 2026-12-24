@@ -4,8 +4,9 @@ use crate::outcome::{open, project_error, Exit, Outcome};
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::path::Path;
+use video_to_3d_core::scene_artifacts::check_scene_edits;
 use video_to_3d_core::scene_model::AssembledScene;
-use video_to_3d_core::scene_project::SceneProjectManifest;
+use video_to_3d_core::scene_project::{ContentHash, SceneProjectManifest};
 use video_to_3d_core::scene_store::ProjectStore;
 
 /// Records user corrections of the project's object detections (#72) in the
@@ -48,11 +49,7 @@ pub(crate) fn review(manifest_path: &Path, corrections: &Path) -> Outcome {
         .map_err(project_error)?;
     let after = manifest.operation_identities().map_err(project_error)?;
     store.save_manifest(&manifest).map_err(project_error)?;
-    let invalidated: Vec<&String> = after
-        .iter()
-        .filter(|(id, identity)| before.get(*id) != Some(*identity))
-        .map(|(id, _)| id)
-        .collect();
+    let invalidated = changed(&before, &after);
     Ok((
         json!({
             "command": "review",
@@ -71,7 +68,6 @@ pub(crate) fn review(manifest_path: &Path, corrections: &Path) -> Outcome {
 /// hash are pinned to the file's current bytes.
 pub(crate) fn edit(manifest_path: &Path, source: EditSource) -> Outcome {
     use video_to_3d_core::scene_edit::{SceneEdit, SceneEditsDocument};
-    use video_to_3d_core::scene_project::ContentHash;
     let (store, mut manifest) = open(manifest_path)?;
     let before = manifest.operation_identities().map_err(project_error)?;
     let (operation, result) = match source {
@@ -110,11 +106,7 @@ pub(crate) fn edit(manifest_path: &Path, source: EditSource) -> Outcome {
     };
     let after = manifest.operation_identities().map_err(project_error)?;
     store.save_manifest(&manifest).map_err(project_error)?;
-    let invalidated: Vec<&String> = after
-        .iter()
-        .filter(|(id, identity)| before.get(*id) != Some(*identity))
-        .map(|(id, _)| id)
-        .collect();
+    let invalidated = changed(&before, &after);
     let declared = manifest
         .operations
         .iter()
@@ -132,16 +124,28 @@ pub(crate) fn edit(manifest_path: &Path, source: EditSource) -> Outcome {
     Ok((output, Exit::Success))
 }
 
+/// The operations whose identity differs: the next build runs them again.
+fn changed<'a>(
+    before: &BTreeMap<String, ContentHash>,
+    after: &'a BTreeMap<String, ContentHash>,
+) -> Vec<&'a String> {
+    after
+        .iter()
+        .filter(|(id, identity)| before.get(*id) != Some(*identity))
+        .map(|(id, _)| id)
+        .collect()
+}
+
 /// Applies the declared edits to the recorded upstream scene, when there is a
 /// current one, so edits that do not fit fail now instead of at the next
 /// build. Nothing is written.
 fn check_edits(
     store: &ProjectStore,
     manifest: &SceneProjectManifest,
-    identities: &BTreeMap<String, video_to_3d_core::scene_project::ContentHash>,
+    identities: &BTreeMap<String, ContentHash>,
     operation: &str,
 ) -> Result<(), (String, Exit)> {
-    use video_to_3d_core::scene_project::{ContentHash, OperationInput, ProjectPath};
+    use video_to_3d_core::scene_project::OperationInput;
     let declaration = manifest
         .operations
         .iter()
@@ -160,24 +164,7 @@ fn check_edits(
         .map_err(|e| e.to_string())
         .and_then(|document| AssembledScene::from_json(&document).map_err(|e| e.to_string()))
         .map_err(|e| (e, Exit::InvalidProject))?;
-    let mut verify = |number: usize, asset: &str, mesh: &ProjectPath, hash: &ContentHash| {
-        let bytes = std::fs::read(store.resolve(mesh))
-            .map_err(|e| format!("cannot read `{}`: {e}", mesh.as_str()))?;
-        if ContentHash::of_bytes(&bytes) != *hash {
-            return Err(format!(
-                "`{}` does not match the content hash pinned by the edit",
-                mesh.as_str()
-            ));
-        }
-        // Where the build will copy it; nothing is written here.
-        ProjectPath::new(format!(
-            "artifacts/native/{operation}/{asset}-edit-{number}.glb"
-        ))
-        .map_err(|e| e.to_string())
-    };
-    video_to_3d_core::scene_edit::apply_edits(&scene, &declaration.edits, &mut verify)
-        .map(|_| ())
-        .map_err(|e| (e, Exit::InvalidProject))
+    check_scene_edits(store.root(), &scene, declaration).map_err(|e| (e, Exit::InvalidProject))
 }
 
 pub(crate) enum EditSource<'a> {

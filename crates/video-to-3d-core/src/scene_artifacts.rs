@@ -35,9 +35,10 @@ mod surface_textures;
 mod texture_bake;
 
 pub use executor::{
-    detect_keyframe_objects, generate_object_candidates, BuiltInExecutor, CLEAN_PLATE_ENVIRONMENT,
-    CLEAN_PLATE_PROTOCOL, DEFAULT_CLEAN_PLATE_SIDECAR, DEFAULT_GENERATION_SIDECAR, DEFAULT_SIDECAR,
-    GENERATION_ENVIRONMENT, GENERATION_PROTOCOL, SIDECAR_ENVIRONMENT, SIDECAR_PROTOCOL,
+    check_scene_edits, detect_keyframe_objects, generate_object_candidates, BuiltInExecutor,
+    CLEAN_PLATE_ENVIRONMENT, CLEAN_PLATE_PROTOCOL, DEFAULT_CLEAN_PLATE_SIDECAR,
+    DEFAULT_GENERATION_SIDECAR, DEFAULT_SIDECAR, GENERATION_ENVIRONMENT, GENERATION_PROTOCOL,
+    SIDECAR_ENVIRONMENT, SIDECAR_PROTOCOL,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use files::{read_verified, read_verified_with_cancel};
