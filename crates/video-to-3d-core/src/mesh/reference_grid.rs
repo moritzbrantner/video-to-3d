@@ -1,7 +1,11 @@
 //! Triangulates the dense points of one reference view on its sampling grid.
 
 use super::MeshTriangle;
-use crate::{dense::DenseGridSite, multi_view::RegisteredCamera, Point3};
+use crate::{
+    dense::DenseGridSite,
+    multi_view::{project, RegisteredCamera},
+    Point3,
+};
 use nalgebra::Vector3;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -533,24 +537,6 @@ fn accepted_triangle(
             .min(c.confidence)
             .clamp(0.0, 1.0),
     })
-}
-
-fn project(
-    camera: &RegisteredCamera,
-    point: Vector3<f64>,
-    width: u32,
-    height: u32,
-    focal: f64,
-) -> Option<(f64, f64, f64)> {
-    let camera_point = camera.rotation * point + camera.translation;
-    if !camera_point.iter().all(|value| value.is_finite()) || camera_point.z <= 1.0e-4 {
-        return None;
-    }
-    Some((
-        focal * camera_point.x / camera_point.z + width as f64 * 0.5,
-        focal * camera_point.y / camera_point.z + height as f64 * 0.5,
-        camera_point.z,
-    ))
 }
 
 #[cfg(test)]
