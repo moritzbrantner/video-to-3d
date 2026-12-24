@@ -11,3 +11,8 @@ resolver = "2"
 edition = "2021"
 license = "MIT"
 version = "0.1.0"
+
+# The tests reconstruct real scenes: unoptimized, one of them runs for 8 minutes. Overflow checks and
+# debug assertions stay on. `cargo build` and `cargo check` are not affected.
+[profile.test]
+opt-level = 1

@@ -510,3 +510,50 @@ fn materials_and_audio_cannot_claim_camera_backed_provenance() {
         "cannot claim camera-backed provenance",
     );
 }
+
+fn receipt() -> Value {
+    json!({ "operation": "audio.model.generate@1", "provider": "fixture.adapter@1", "model": "fixture@rev-1",
+            "reproducibility": "exact", "prompt": "Chair creak.", "source_inputs": [HASH_A] })
+}
+
+#[test]
+fn generation_receipts_round_trip_on_generative_resources_only() {
+    let generated = with(
+        with(
+            scene_document(),
+            "/resources/5/provenance",
+            json!(["generative_completion"]),
+        ),
+        "/resources/5/generation",
+        receipt(),
+    );
+    let scene = parse(&generated).expect("generated audio with a receipt is valid");
+    let canonical = scene.to_canonical_json().unwrap();
+    assert!(canonical.contains("fixture.adapter@1"));
+    assert_eq!(AssembledScene::from_json(&canonical).unwrap(), scene);
+
+    expect_invalid(
+        &with(scene_document(), "/resources/5/generation", receipt()),
+        "no generative-completion provenance",
+    );
+    let unversioned = with(
+        with(
+            scene_document(),
+            "/resources/5/provenance",
+            json!(["generative_completion"]),
+        ),
+        "/resources/5/generation",
+        with(receipt(), "/provider", json!("fixture.adapter")),
+    );
+    expect_invalid(&unversioned, "`<id>@<version>`");
+    let control = with(
+        with(
+            scene_document(),
+            "/resources/5/provenance",
+            json!(["generative_completion"]),
+        ),
+        "/resources/5/generation",
+        with(receipt(), "/prompt", json!("line\nbreak")),
+    );
+    expect_invalid(&control, "printable text");
+}
