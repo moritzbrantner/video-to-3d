@@ -456,10 +456,12 @@ pub(super) fn triangulate_new_landmarks_cached(
         candidate_tracks,
         accepted_landmarks: landmarks.len(),
         supporting_observations,
-        median_reprojection_error_pixels: median_f64(&mut reprojection_errors)
+        median_reprojection_error_pixels: crate::statistics::median_f64(&mut reprojection_errors)
             .map(|value| value as f32),
-        median_triangulation_angle_degrees: median_f64(&mut triangulation_angles)
-            .map(|value| value as f32),
+        median_triangulation_angle_degrees: crate::statistics::median_f64(
+            &mut triangulation_angles,
+        )
+        .map(|value| value as f32),
     };
 
     NewLandmarkAnalysis { stats, landmarks }
@@ -689,7 +691,8 @@ fn triangulate_track(
             if supporting_indices.len() < 2 || support_ratio < MIN_NEW_LANDMARK_SUPPORT_RATIO {
                 continue;
             }
-            let median_reprojection_error_pixels = median_f64(&mut reprojection_errors)?;
+            let median_reprojection_error_pixels =
+                crate::statistics::median_f64(&mut reprojection_errors)?;
             if median_reprojection_error_pixels > MAX_NEW_LANDMARK_MEDIAN_REPROJECTION_ERROR_PIXELS
             {
                 continue;
@@ -803,19 +806,6 @@ fn reprojection_error_pixels(
     let projected_x = camera_point.x / camera_point.z * focal_pixels + width as f64 * 0.5;
     let projected_y = camera_point.y / camera_point.z * focal_pixels + height as f64 * 0.5;
     (projected_x - observation.x_pixels).hypot(projected_y - observation.y_pixels)
-}
-
-fn median_f64(values: &mut [f64]) -> Option<f64> {
-    if values.is_empty() {
-        return None;
-    }
-    values.sort_by(f64::total_cmp);
-    let middle = values.len() / 2;
-    Some(if values.len().is_multiple_of(2) {
-        (values[middle - 1] + values[middle]) * 0.5
-    } else {
-        values[middle]
-    })
 }
 
 #[cfg(test)]
