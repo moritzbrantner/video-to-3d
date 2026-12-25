@@ -1,5 +1,7 @@
 //! Partition a Brush appearance export by reviewed, aligned regions. The source PLY
 //! stays in its own camera coordinates. No Gaussian contributes to mesh evidence.
+//! With `--unavailable` in place of the PLY, write empty layers so the review
+//! still opens every mesh when optimization produced no usable field.
 use nalgebra::{Matrix3, Vector3};
 use serde::Deserialize;
 use serde_json::json;
@@ -7,6 +9,7 @@ use std::collections::BTreeSet;
 use std::io::{BufWriter, Write};
 use std::path::Path;
 use std::{env, fs};
+use video_to_3d_core::{scene_project::ContentHash, splat_field::GaussianPly};
 
 #[derive(Deserialize)]
 struct Transform {
@@ -66,120 +69,31 @@ impl Recipe {
     }
 }
 
-struct Ply<'a> {
-    header: &'a str,
-    rows: &'a [u8],
-    stride: usize,
-    offsets: [usize; 3],
-    count: usize,
-}
-
-impl<'a> Ply<'a> {
-    fn parse(bytes: &'a [u8]) -> Result<Self, String> {
-        let marker = b"end_header\n";
-        let end = bytes[..bytes.len().min(16384)]
-            .windows(marker.len())
-            .position(|w| w == marker)
-            .ok_or("missing Brush PLY header")?
-            + marker.len();
-        let header = std::str::from_utf8(&bytes[..end]).map_err(|e| e.to_string())?;
-        let mut lines = header.lines();
-        if lines.next() != Some("ply") || lines.next() != Some("format binary_little_endian 1.0") {
-            return Err("expected little-endian binary PLY".into());
-        }
-        let mut properties = Vec::new();
-        let mut count = None;
-        for line in lines {
-            match line.split_ascii_whitespace().collect::<Vec<_>>().as_slice() {
-                ["comment", ..] | ["end_header"] => {}
-                ["element", "vertex", n] if count.is_none() => {
-                    count = Some(n.parse::<usize>().map_err(|_| "invalid vertex count")?);
-                }
-                ["property", "float", name] if count.is_some() && !properties.contains(name) => {
-                    properties.push(*name);
-                }
-                _ => return Err("expected a single float-vertex Brush PLY".into()),
-            }
-        }
-        let count = count.ok_or("missing vertex count")?;
-        let stride = properties.len() * 4;
-        if count == 0 || count.checked_mul(stride) != Some(bytes.len() - end) {
-            return Err("unexpected PLY length".into());
-        }
-        let offset = |name| {
-            properties
+fn partition(ply: &GaussianPly, recipe: &Recipe) -> Result<Partition, String> {
+    let transform = recipe.validate()?;
+    let regions: Vec<_> = recipe
+        .objects
+        .iter()
+        .filter(|r| r.layer == "object")
+        .collect();
+    let mut result = Partition {
+        members: vec![Vec::new(); regions.len() + 1],
+        overlaps: 0,
+    };
+    for index in 0..ply.len() {
+        let center = ply.center(index).map(f64::from);
+        let aligned = transform * (Vector3::from(center) - Vector3::from(recipe.transform.origin));
+        let mut matching = regions.iter().enumerate().filter(|(_, r)| {
+            r.bounds
                 .iter()
-                .position(|&n| n == name)
-                .map(|i| i * 4)
-                .ok_or("missing splat property")
-        };
-        for name in [
-            "f_dc_0", "f_dc_1", "f_dc_2", "opacity", "scale_0", "scale_1", "scale_2", "rot_0",
-            "rot_1", "rot_2", "rot_3",
-        ] {
-            offset(name)?;
-        }
-        Ok(Self {
-            header,
-            rows: &bytes[end..],
-            stride,
-            offsets: [offset("x")?, offset("y")?, offset("z")?],
-            count,
-        })
+                .any(|b| (0..3).all(|axis| (b[axis]..b[axis + 3]).contains(&aligned[axis])))
+        });
+        // Recipe order is an explicit priority for boundary Gaussians.
+        let slot = matching.next().map_or(regions.len(), |(i, _)| i);
+        result.overlaps += usize::from(matching.next().is_some());
+        result.members[slot].push(index);
     }
-
-    fn partition(&self, recipe: &Recipe) -> Result<Partition, String> {
-        let transform = recipe.validate()?;
-        let regions: Vec<_> = recipe
-            .objects
-            .iter()
-            .filter(|r| r.layer == "object")
-            .collect();
-        let mut result = Partition {
-            members: vec![Vec::new(); regions.len() + 1],
-            overlaps: 0,
-        };
-        for (index, row) in self.rows.chunks_exact(self.stride).enumerate() {
-            if row
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .any(|c| !f32::from_le_bytes(*c).is_finite())
-            {
-                return Err(format!("nonfinite splat {index}"));
-            }
-            let center = self
-                .offsets
-                .map(|i| f32::from_le_bytes(row[i..i + 4].try_into().unwrap()) as f64);
-            let aligned =
-                transform * (Vector3::from(center) - Vector3::from(recipe.transform.origin));
-            let mut matching = regions.iter().enumerate().filter(|(_, r)| {
-                r.bounds
-                    .iter()
-                    .any(|b| (0..3).all(|axis| (b[axis]..b[axis + 3]).contains(&aligned[axis])))
-            });
-            // Recipe order is an explicit priority for boundary Gaussians.
-            let slot = matching.next().map_or(regions.len(), |(i, _)| i);
-            result.overlaps += usize::from(matching.next().is_some());
-            result.members[slot].push(index);
-        }
-        Ok(result)
-    }
-
-    fn write(&self, path: &Path, indices: &[usize]) -> std::io::Result<()> {
-        let mut out = BufWriter::new(fs::File::create_new(path)?);
-        for line in self.header.lines() {
-            if line.starts_with("element ") {
-                writeln!(out, "element vertex {}", indices.len())?;
-            } else {
-                writeln!(out, "{line}")?;
-            }
-        }
-        for &i in indices {
-            out.write_all(&self.rows[i * self.stride..(i + 1) * self.stride])?;
-        }
-        out.flush()
-    }
+    Ok(result)
 }
 
 #[derive(Debug, PartialEq)]
@@ -192,32 +106,46 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let [_, recipe, input, output]: [String; 4] = env::args()
         .collect::<Vec<_>>()
         .try_into()
-        .map_err(|_| "usage: splat_layers RECIPE_JSON BRUSH_PLY NEW_DIRECTORY")?;
+        .map_err(|_| "usage: splat_layers RECIPE_JSON (BRUSH_PLY | --unavailable) NEW_DIRECTORY")?;
     let layout = fs::read(recipe)?;
     let recipe: Recipe = serde_json::from_slice(&layout)?;
-    let bytes = fs::read(input)?;
-    let ply = Ply::parse(&bytes)?;
-    let partition = ply.partition(&recipe)?;
-    let output = Path::new(&output);
-    fs::create_dir(output)?;
-    let mut counts = serde_json::Map::new();
-    for (name, indices) in recipe
+    let names: Vec<_> = recipe
         .objects
         .iter()
         .filter(|r| r.layer == "object")
         .map(|r| r.id.as_str())
         .chain(["environment"])
-        .zip(&partition.members)
-    {
-        counts.insert(name.to_string(), json!(indices.len()));
-        if !indices.is_empty() {
-            ply.write(&output.join(format!("{name}.ply")), indices)?;
+        .collect();
+    let output = Path::new(&output);
+    let mut counts = serde_json::Map::new();
+    let report = if input == "--unavailable" {
+        // Keep the mesh review usable without an appearance field.
+        recipe.validate()?;
+        fs::create_dir(output)?;
+        for name in names {
+            counts.insert(name.to_string(), json!(0));
         }
-    }
-    let report = json!({"version":1,"purpose":"appearance_only","total":ply.count,"overlaps":partition.overlaps,
-        "assignment":"center_in_first_matching_region","counts":counts,
-        "recipe_hash":video_to_3d_core::scene_project::ContentHash::of_bytes(&layout),
-        "source_hash":video_to_3d_core::scene_project::ContentHash::of_bytes(&bytes)});
+        json!({"version":1,"purpose":"appearance_only","total":0,"overlaps":0,"available":false,
+            "assignment":"center_in_first_matching_region","counts":counts,
+            "recipe_hash":ContentHash::of_bytes(&layout),"source_hash":null})
+    } else {
+        let bytes = fs::read(input)?;
+        let ply = GaussianPly::parse(&bytes)?;
+        let partition = partition(&ply, &recipe)?;
+        fs::create_dir(output)?;
+        for (name, indices) in names.into_iter().zip(&partition.members) {
+            counts.insert(name.to_string(), json!(indices.len()));
+            if !indices.is_empty() {
+                let mut out =
+                    BufWriter::new(fs::File::create_new(output.join(format!("{name}.ply")))?);
+                ply.write_subset(&mut out, indices)?;
+                out.flush()?;
+            }
+        }
+        json!({"version":1,"purpose":"appearance_only","total":ply.len(),"overlaps":partition.overlaps,
+            "available":true,"assignment":"center_in_first_matching_region","counts":counts,
+            "recipe_hash":ContentHash::of_bytes(&layout),"source_hash":ContentHash::of_bytes(&bytes)})
+    };
     fs::write(
         output.join("layers.json"),
         serde_json::to_vec_pretty(&report)?,
@@ -253,7 +181,7 @@ mod tests {
     #[test]
     fn rotated_scaled_regions_have_single_ownership_and_open_upper_edges() {
         let (recipe, data) = fixture();
-        let result = Ply::parse(&data).unwrap().partition(&recipe).unwrap();
+        let result = partition(&GaussianPly::parse(&data).unwrap(), &recipe).unwrap();
         assert_eq!(
             result,
             Partition {
@@ -265,10 +193,10 @@ mod tests {
     #[test]
     fn invalid_appearance_and_unsafe_regions_are_rejected() {
         let (mut recipe, mut data) = fixture();
-        assert!(Ply::parse(&data[..data.len() - 1]).is_err());
+        assert!(GaussianPly::parse(&data[..data.len() - 1]).is_err());
         let end = data.len();
         data[end - 4..].copy_from_slice(&f32::NAN.to_le_bytes());
-        assert!(Ply::parse(&data).unwrap().partition(&recipe).is_err());
+        assert!(GaussianPly::parse(&data).is_err());
         recipe.transform.rotation[0][1] = 1.;
         assert!(recipe.validate().is_err());
         recipe.transform.rotation[0][1] = -1.;

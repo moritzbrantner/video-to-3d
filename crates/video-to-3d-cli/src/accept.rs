@@ -3,7 +3,8 @@
 //! every declared export, and report one aggregate status (#76). Every
 //! project must pass for the aggregate to pass.
 
-use super::{build, export_glb, export_web, open, project_error, Exit, Outcome};
+use crate::outcome::{open, project_error, Exit, Outcome};
+use crate::{build, export};
 use serde_json::{json, Value};
 use std::path::Path;
 use std::time::Instant;
@@ -75,7 +76,7 @@ fn accept_project(manifest_path: &Path, thresholds: &QualityThresholds) -> (Valu
         )
     };
     let started = Instant::now();
-    let (build_report, build_exit) = match build(manifest_path, 1) {
+    let (build_report, build_exit) = match build::run(manifest_path, 1) {
         Ok(result) => result,
         Err((message, exit)) => return rejected(message, exit),
     };
@@ -126,9 +127,11 @@ fn accept_project(manifest_path: &Path, thresholds: &QualityThresholds) -> (Valu
             let (target, result) = match declaration.format {
                 ExportFormat::Glb => (
                     "glb",
-                    export_glb(manifest_path, SceneMode::Completed, AudioExport::Include),
+                    export::glb(manifest_path, SceneMode::Completed, AudioExport::Include),
                 ),
-                ExportFormat::WebBundle => ("web", export_web(manifest_path, AudioExport::Include)),
+                ExportFormat::WebBundle => {
+                    ("web", export::web(manifest_path, AudioExport::Include))
+                }
             };
             let path = declaration.path.as_str();
             let checked = result.and_then(|(output, _)| {

@@ -1,14 +1,12 @@
+use crate::settings::{candidate_cache, object_generation_sidecar};
 use serde_json::{json, Value};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use video_to_3d_core::object_generation::ObjectGenerationArtifact;
 use video_to_3d_core::object_identity::{identify_objects, RegisteredObjectGeometry};
 use video_to_3d_core::object_masks::check_object_masks;
 use video_to_3d_core::object_references::package_object_references;
-use video_to_3d_core::scene_artifacts::{
-    generate_object_candidates, KeyframesArtifact, DEFAULT_GENERATION_SIDECAR,
-    GENERATION_ENVIRONMENT,
-};
+use video_to_3d_core::scene_artifacts::{generate_object_candidates, KeyframesArtifact};
 use video_to_3d_core::scene_project::ContentHash;
 use video_to_3d_core::scene_runner::CancellationToken;
 use video_to_3d_core::semantic_inventory::SemanticInventoryArtifact;
@@ -76,6 +74,8 @@ pub(super) fn run(
     geometry: &Path,
     output: &Path,
 ) -> Result<Value, String> {
+    let sidecar = object_generation_sidecar();
+    let generation_cache = candidate_cache()?.unwrap_or_else(|| output.to_owned());
     let keyframes = KeyframesArtifact::from_json(&read(keyframes_path)?)?;
     let inventory_document = read(inventory_path)?;
     let inventory = SemanticInventoryArtifact::from_json(&inventory_document)?;
@@ -138,12 +138,6 @@ pub(super) fn run(
     );
     references.validate()?;
     let refs_hash = save(output, "references.json", references.to_json())?;
-    let sidecar = std::env::var_os(GENERATION_ENVIRONMENT)
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(DEFAULT_GENERATION_SIDECAR));
-    let generation_cache = std::env::var_os("VIDEO_TO_3D_OBJECT_CANDIDATE_CACHE")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| output.to_owned());
     let cached = fs::read_to_string(generation_cache.join("generation.json"))
         .ok()
         .and_then(|document| ObjectGenerationArtifact::from_json(&document).ok());

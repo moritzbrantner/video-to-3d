@@ -61,10 +61,10 @@ jobs:
         uses: moritzbrantner/reusable-workflows/.github/actions/install-verified-wasm-cli@d841860bb19b78def8eb1c0c0cf004c3e96000d0
         with:
           tool: wasm-bindgen
-          version: "0.2.130"
+          version: "0.2.131"
       - run: bun run typecheck
-      - name: Build-script target acceptance (#192)
-        run: bun test scripts/build-wasm.acceptance.test.ts
+      - name: Script tests, including the build-script target acceptance (#192)
+        run: bun run test:scripts
       - run: bun run test:learned-provider-contract
       - run: bun run test:texture-projection
       - run: cargo fmt --check

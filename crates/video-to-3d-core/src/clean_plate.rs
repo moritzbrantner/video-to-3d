@@ -355,5 +355,4 @@ pub fn plan_clean_plates(
 }
 
 #[cfg(test)]
-#[path = "clean_plate_tests.rs"]
 mod tests;

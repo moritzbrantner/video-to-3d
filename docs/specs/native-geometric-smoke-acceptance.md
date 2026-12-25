@@ -64,8 +64,8 @@ an unrelated working directory and the public runner/store seam:
   remains nonpassing and blocks downstream scene assembly without a cloud fallback.
 
 Additional existing acceptance is reused without weakening its expectations:
-`scene_runner_tests.rs` covers scheduling, cancellation, provider fallback and
-bounded retries; `scene_store_tests.rs` covers sidecar validation, content identity,
+`scene_runner/tests.rs` covers scheduling, cancellation, provider fallback and
+bounded retries; `scene_store/tests.rs` covers sidecar validation, content identity,
 cache transparency and crash receipts; `tests/reconstruction_stages.rs` covers
 schema/type/edited-input rejection, stored stage resumption and recovery parity;
 `crates/video-to-3d-cli/tests/cli.rs` covers command JSON/status/inspection contracts.
@@ -197,7 +197,7 @@ as independent repair acceptance before this fix, not original feature tests-fir
 ### Supplemental native GLB cancellation audit after 88ce75d
 
 This coverage is authored after the repair, not a pre-production RED contract.
-`native_glb_cancel_acceptance_tests.rs` reuses the existing independently authored
+`surface_materials/tests/canceled_glb.rs` reuses the existing independently authored
 `surface_materials_tests::Fixture`, validates its real evidence, and constructs the
 same all-triangle vertex-color fallback as native assembly. The controlled no-op
 export must equal the public export byte for byte. Cancellation after initial
@@ -230,7 +230,7 @@ real-time cancellation or full product acceptance (#77), Blender/portable export
 Frozen baseline `5aadd49` still calls noncancelable dense/mesh `to_json()` at
 `scene_artifacts/native.rs` final stage output. Solver completion does not make
 walking every geometry array an acceptable atomic cancellation window. Independent
-`stage_serialization_cancel_acceptance_tests.rs` was authored before this repair.
+`reconstruction_stages/tests/canceled_serialization.rs` was authored before this repair.
 It uses actual outputs of the existing deterministic golden multiview fixture,
 including dense points/grid sites/attributes and mesh triangles. Its optional
 source-corner array is empty on the independently verified frozen baseline.
@@ -277,7 +277,7 @@ abort before reaching the trailing syntax error. Frozen9f is genuinely one GREEN
 one RED: cancellation test receives trailing characters with polls=0. The after4
 iteration remains unexecuted in that fail-fast RED run.
 
-`native_mesh_json_write_acceptance_tests.rs` separately protects the **actual**
+`scene_artifacts/tests/mesh_json_write.rs` separately protects the **actual**
 SurfaceMeshArtifact used by native SurfaceMesh output: false callback equals existing
 pretty JSON plus newline, mid-write cancellation returns no output, and nonfinite
 geometry rejects. Current0ef compiles RED because actual SurfaceMeshArtifact lacks

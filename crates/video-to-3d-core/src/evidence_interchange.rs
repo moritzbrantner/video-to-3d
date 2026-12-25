@@ -519,7 +519,6 @@ pub fn decode_evidence(
 }
 
 #[cfg(test)]
-#[path = "evidence_interchange_tests.rs"]
 mod tests;
 
 #[cfg(test)]

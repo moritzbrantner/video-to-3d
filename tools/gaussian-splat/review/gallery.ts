@@ -78,6 +78,32 @@ function check(o: Assembly) {
     : plane?.floor_contact || info?.backing?.floor_contact ? "<br>Inferred floor contact" : "";
   return `<div class="check">${link}<span>${o.id} · Frame ${o.held_frame}<br>${Math.round(100 * o.held_iou)}% ${extent} overlap${remainder}${front}${method}${outline}${sides}${contact}${glare}${recess}${joined}${span}${finish}${trimmed}</span></div>`;
 }
+const appearance = await appearanceSummary();
+async function appearanceSummary() {
+  const source = Bun.file(join(delivery, "splat-field.json"));
+  if (!(await source.exists())) return "";
+  const report = await source.json();
+  const c = report.comparison;
+  const mb = (bytes: number) => (bytes / 1e6).toFixed(1) + " MB";
+  const mesh = c ? `Exported furnished mesh: ${c.mesh_triangles.primitives.toLocaleString()} triangles, ${mb(c.mesh_triangles.bytes)}. ` +
+    `Accepted sparse points: ${c.sparse_points.primitives.toLocaleString()}.` : "";
+  if (report.status !== "optimized") {
+    return `<h2>Trained appearance</h2><p>Unavailable: ${escape(String(report.unavailable_reason))}. Meshes and Blender scenes do not depend on it.<br>${mesh}</p>`;
+  }
+  const field = report.field;
+  const quality = report.quality?.psnr_db != null
+    ? `Held-out RGB PSNR ${report.quality.psnr_db.toFixed(2)} dB over ${report.quality.held_out_frames} reserved frames.`
+    : `No held-out score${report.quality_unavailable_reason ? ": " + escape(report.quality_unavailable_reason) : ""}.`;
+  const run = report.optimization;
+  const device = run.devices?.length ? " on " + run.devices.map((d: { name: string; memory_mib: number }) =>
+    escape(d.name) + " (" + (d.memory_mib / 1024).toFixed(0) + " GiB)").join(", ") : "";
+  const cost = run.status === "completed"
+    ? `${escape(run.optimizer.name)} ${escape(run.optimizer.version ?? "unpinned build")} took ${Math.round(run.seconds)} s${device}.`
+    : "Supplied export; optimizer and runtime not recorded.";
+  return `<h2>Trained appearance</h2><p>${field.splats.toLocaleString()} Gaussians, spherical-harmonic degree ${field.sh_degree}, ` +
+    `${mb(field.bytes)} from ${report.training.cameras.length} accepted cameras. ${quality} ${cost}<br>${mesh}<br>` +
+    `<a href="appearance.ply" download>Gaussian PLY ↓</a> · <a href="splat-field.json">Report</a></p>`;
+}
 const plan = roomPlan(recipe.objects);
 if (plan) await writeFile(join(delivery, "plan.svg"), plan);
 const legend = [
@@ -111,6 +137,7 @@ ${hasParts ? '<p><a class="button" href="parts.html">Inspect nested masks and pa
 <p>${escape(recipe.source)}<br>${escape(recipe.assumption)}</p>
 ${plan ? `<details open><summary>Inferred floor plan</summary><p>${legend}</p>
 <a href="plan.svg"><img src="plan.svg" style="max-height:410px;object-fit:contain;background:#fff" alt="Floor plan with inferred walls and approximate object bounds"></a></details>` : ""}
+${appearance}
 <h2>Isolated models</h2>
 ${sources ? "<p>The small image is a crop from a reserved source frame. Box and inset scores compare projected bounds. Silhouette scores compare the projected mesh with the mask pixel by pixel. It measures alignment in that view only.</p>" : ""}
 <section class="grid">${objects.map(o =>

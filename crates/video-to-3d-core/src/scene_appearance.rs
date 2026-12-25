@@ -733,5 +733,4 @@ pub fn apply_scene_appearance(
 }
 
 #[cfg(test)]
-#[path = "scene_appearance_tests.rs"]
 mod tests;

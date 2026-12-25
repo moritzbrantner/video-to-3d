@@ -448,5 +448,4 @@ fn package_one(
 }
 
 #[cfg(test)]
-#[path = "object_references_tests.rs"]
 mod tests;

@@ -9,6 +9,7 @@
  */
 import { mkdir } from "node:fs/promises";
 import { join, resolve } from "node:path";
+import { nativeCli, repository } from "./settings";
 
 type Mode = "built-in" | "learned" | "hybrid";
 
@@ -23,9 +24,18 @@ export function inferenceRecord(stderr: string) {
   };
 }
 
-async function run(args: string[], env: Record<string, string> = {}) {
+const DENSE_SCRIPT = resolve(repository, "tools/colmap-dense/reconstruct.py");
+
+/** The COLMAP the built-in mode runs, as its script pins it. */
+export function denseProvider(script: string) {
+  const version = /"pycolmap-cuda12==([\w.]+)"/.exec(script)?.[1];
+  if (!version) throw new Error(`${DENSE_SCRIPT} pins no pycolmap-cuda12 version`);
+  return `colmap-patch-match (${version})`;
+}
+
+async function run(args: string[]) {
   const started = performance.now();
-  const child = Bun.spawn(args, { stdout: "pipe", stderr: "pipe", env: { ...process.env, ...env } });
+  const child = Bun.spawn(args, { stdout: "pipe", stderr: "pipe" });
   const [code, stdout, stderr] = await Promise.all([
     child.exited, new Response(child.stdout).text(), new Response(child.stderr).text(),
   ]);
@@ -41,13 +51,15 @@ async function main(argv: string[]) {
     console.error("usage: provider-benchmark.ts <fixture> <keyframes.json> <registered.json> <sparse-work> <output-dir> [--tum <dataset>]");
     process.exit(64);
   }
+  const cli = nativeCli(process.env);
+  const builtIn = denseProvider(await Bun.file(DENSE_SCRIPT).text());
   await mkdir(output);
   const manifest = await Bun.file(keyframes).bytes();
   const hash = "sha256:" + new Bun.CryptoHasher("sha256").update(manifest).digest("hex");
   const frames = JSON.parse(new TextDecoder().decode(manifest)).frames.length;
-  const learned = resolve("tools/learned-depth/run.sh");
+  const learned = resolve(repository, "tools/learned-depth/run.sh");
   const modes: [Mode, (glb: string) => string[]][] = [
-    ["built-in", glb => [resolve("tools/colmap-dense/run.sh"), keyframes, registered, sparse, glb]],
+    ["built-in", glb => [resolve(repository, "tools/colmap-dense/run.sh"), keyframes, registered, sparse, glb]],
     ["learned", glb => [learned, keyframes, glb]],
     ["hybrid", glb => [learned, keyframes, glb, "--registration", registered]],
   ];
@@ -56,11 +68,11 @@ async function main(argv: string[]) {
     const glb = join(output, `${mode}.glb`);
     const result = await run(command(glb));
     const heldOut = tum
-      ? JSON.parse((await run(["uv", "run", "--script", resolve("tools/colmap-dense/score_surface.py"),
+      ? JSON.parse((await run(["uv", "run", "--script", resolve(repository, "tools/colmap-dense/score_surface.py"),
         ...(mode === "built-in" ? [] : ["--learned"]), glb, tum, keyframes])).stdout)
       : undefined;
     const record = mode === "built-in"
-      ? { provider: "colmap-patch-match (4.2.1)", cost: {} }
+      ? { provider: builtIn, cost: {} }
       : inferenceRecord(result.stderr);
     runs.push({
       fixture, keyframes: hash, frames, mode, provider: record.provider,
@@ -72,7 +84,6 @@ async function main(argv: string[]) {
   }
   const path = join(output, "runs.json");
   await Bun.write(path, JSON.stringify({ version: 1, runs }, null, 2));
-  const cli = process.env.VIDEO_TO_3D_CLI ?? resolve("target/release/video-to-3d");
   const child = Bun.spawn([cli, "provider-benchmark", path], { stdout: "pipe", stderr: "inherit" });
   const report = await new Response(child.stdout).text();
   await Bun.write(join(output, "comparison.json"), report);

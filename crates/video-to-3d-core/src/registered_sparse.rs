@@ -10,6 +10,10 @@ use nalgebra::{Matrix3, Vector3};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 
+/// The COLMAP release whose cameras and depth are accepted; `tools/requirements-colmap.txt`
+/// and the sidecar scripts pin the same one.
+pub const COLMAP_VERSION: &str = "4.2.1";
+
 #[derive(Deserialize)]
 pub struct RegisteredSparseInput {
     schema_version: u32,
@@ -73,7 +77,7 @@ impl RegisteredSparseInput {
 
     fn validate_frames(&self, request: &ReconstructionRequest) -> Result<(), String> {
         crate::reconstruction::validate_request(request)?;
-        if self.schema_version != 1 || self.provider != "colmap" || self.version != "4.2.1" {
+        if self.schema_version != 1 || self.provider != "colmap" || self.version != COLMAP_VERSION {
             return Err("unsupported sparse camera provider or document version".into());
         }
         if self.frames.len() != request.frames.len()

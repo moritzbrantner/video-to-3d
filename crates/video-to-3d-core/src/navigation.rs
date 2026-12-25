@@ -1125,5 +1125,4 @@ fn box_iou(a: &ColliderBox, b: &ColliderBox) -> f32 {
 }
 
 #[cfg(test)]
-#[path = "navigation_tests.rs"]
 mod tests;
