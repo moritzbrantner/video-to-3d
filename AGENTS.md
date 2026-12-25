@@ -22,8 +22,9 @@
   - The core is also compiled for `wasm32`, so process, file and thread access needs a `cfg` guard.
 - `crates/video-to-3d-cli`: argument parsing in `main.rs`, one module per command, exit codes in `outcome.rs`, environment variables in `settings.rs`.
 - `apps/web`: the studio. `apps/desktop`: the Tauri shell.
+  - `app/page.tsx` only arranges the page: each section is its own component, `useVideoRuns.ts` owns the runs and their actions, `useRunSettings.ts` the sampling settings and the mode in the address.
+  - `src/reconstruction/` has the types of the WASM result, its normalization, its contract checks and the texts that describe it.
 - `scripts`: Bun entry points and their tests. `local-studio.ts` routes to `studio/`, one file per provider; `settings.ts` reads the environment variables. `tools`: Python sidecars and offline measurement, with tests in `tools/tests`.
-
 - `docs/configuration.md` lists every environment variable. A new one is read in the settings module of its process, has a default, fails with an error that names it, and gets a line there.
 
 ## Checks
