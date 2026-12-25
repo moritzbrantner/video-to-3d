@@ -30,6 +30,7 @@
 ## Checks
 
 - `bun run check` is the full local sequence; CI runs it in parts, and `merge-ready` is the required check.
+- A push to `main` whose tree its pull request already validated runs nothing again (`.github/scripts/validated-pull-request.sh`).
 - Focused: `cargo test -p video-to-3d-core --lib <module>`, `bun run wasm:check`, `bun run typecheck`, `python3 -m unittest discover -s tools/tests -p 'test_*.py'`.
 
 ## Shared conventions

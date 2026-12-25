@@ -5,9 +5,22 @@ on:
   push:
     branches: [main]
 
+# A new push to a pull request ends the run of the one before. Runs on main are never cancelled.
+concurrency:
+  group: validate-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
-  validate:
+  scope:
+    permissions:
+      actions: read
+      checks: read
+      contents: read
+      pull-requests: read
     outputs:
+      # Empty unless a pull request run already validated this tree (push to main only).
+      validated-run: ${{ steps.validated.outputs.run-id }}
+      seed-key: ${{ steps.seed.outputs.key }}
       allow-skipped: ${{ steps.merge-scope.outputs.allow-skipped }}
       validate-runtime-evidence: ${{ steps.merge-scope.outputs.validate-runtime-evidence }}
       validate-pages-build: ${{ steps.merge-scope.outputs.validate-pages-build }}
@@ -44,6 +57,51 @@ jobs:
                       skipped.append(name)
               print("allow-skipped=" + json.dumps(skipped), file=output)
           PYTHON
+
+      # Pull requests only read main's build caches, so main still runs in full whenever those would be
+      # new: another Rust release, lockfile, manifest or workflow. A full run leaves this marker.
+      - name: Key of main's build caches
+        id: seed
+        if: github.event_name == 'push'
+        env:
+          FILES: ${{ hashFiles('**/Cargo.lock', '**/Cargo.toml', 'rust-toolchain*', 'bun.lock', '.github/workflows/validate.yml') }}
+        run: |
+          rust=$(curl -fsSL --retry 3 https://static.rust-lang.org/dist/channel-rust-stable.toml.sha256 | cut -c1-16) || rust=unknown-$GITHUB_RUN_ID
+          echo "key=validate-seed-v1-$rust-$FILES" >> "$GITHUB_OUTPUT"
+      - name: Look up main's build caches
+        id: seeded
+        if: github.event_name == 'push'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: .validate-seed
+          key: ${{ steps.seed.outputs.key }}
+          lookup-only: true
+      # Any doubt or API error leaves the output empty, and everything runs. The marker is small and
+      # outlives the build cache it stands for when GitHub evicts caches, so that one is looked up too.
+      - name: Find the pull request run that validated this tree
+        id: validated
+        if: github.event_name == 'push' && steps.seeded.outputs.cache-hit == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          run_id=
+          caches=$(gh api "repos/$GITHUB_REPOSITORY/actions/caches?ref=refs/heads/main&key=v0-rust-validate-" --jq .total_count) || caches=0
+          if [[ "$caches" -gt 0 ]]; then
+            run_id=$(bash .github/scripts/validated-pull-request.sh "$GITHUB_REPOSITORY" "$GITHUB_SHA") || run_id=
+          fi
+          echo "run-id=$run_id" >> "$GITHUB_OUTPUT"
+          if [[ -n "$run_id" ]]; then
+            echo "This tree was validated by $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$run_id; nothing is run again." | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
+
+  validate:
+    needs: scope
+    if: needs.scope.outputs.validated-run == ''
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
           bun-version: latest
@@ -91,17 +149,26 @@ jobs:
         run: bun run benchmark:wasm-boundary
       - name: Test browser and benchmark video-sampling contract
         run: bun run test:video-sampling-contract
+      - name: Mark main's build caches as current
+        if: github.event_name == 'push'
+        run: date -u > .validate-seed
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        if: github.event_name == 'push'
+        with:
+          path: .validate-seed
+          key: ${{ needs.scope.outputs.seed-key }}
 
+  # Beside `validate`, not after it: they share nothing with it, and it almost always passes.
   validate-runtime-evidence:
-    needs: validate
-    if: github.event_name == 'pull_request' && needs.validate.outputs.validate-runtime-evidence == 'true'
+    needs: scope
+    if: github.event_name == 'pull_request' && needs.scope.outputs.validate-runtime-evidence == 'true'
     uses: ./.github/workflows/runtime-evidence.yml
     permissions:
       contents: read
 
   validate-pages-build:
-    needs: validate
-    if: github.event_name == 'pull_request' && needs.validate.outputs.validate-pages-build == 'true'
+    needs: scope
+    if: github.event_name == 'pull_request' && needs.scope.outputs.validate-pages-build == 'true'
     uses: ./.github/workflows/pages-build.yml
     permissions:
       contents: read
@@ -109,8 +176,8 @@ jobs:
       id-token: write
 
   validate-blender-acceptance:
-    needs: validate
-    if: github.event_name == 'pull_request' && needs.validate.outputs.validate-blender-acceptance == 'true'
+    needs: scope
+    if: github.event_name == 'pull_request' && needs.scope.outputs.validate-blender-acceptance == 'true'
     uses: ./.github/workflows/blender-acceptance.yml
     permissions:
       contents: read
@@ -118,11 +185,11 @@ jobs:
   merge-ready:
     name: ${{ github.event_name == 'pull_request' && 'merge-ready' || 'validation-summary' }}
     if: ${{ always() && github.event_name == 'pull_request' }}
-    needs: ["validate", "validate-runtime-evidence", "validate-pages-build", "validate-blender-acceptance"]
+    needs: ["scope", "validate", "validate-runtime-evidence", "validate-pages-build", "validate-blender-acceptance"]
     runs-on: ubuntu-latest
     steps:
       - uses: moritzbrantner/reusable-workflows/.github/actions/merge-ready@b0f25f241d76af2584dfc9e375084ff5c5cb97da
         with:
           needs: ${{ toJSON(needs) }}
-          required: '["validate", "validate-runtime-evidence", "validate-pages-build", "validate-blender-acceptance"]'
-          allow-skipped: ${{ needs.validate.outputs.allow-skipped || '[]' }}
+          required: '["scope", "validate", "validate-runtime-evidence", "validate-pages-build", "validate-blender-acceptance"]'
+          allow-skipped: ${{ needs.scope.outputs.allow-skipped || '[]' }}
