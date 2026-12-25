@@ -82,3 +82,10 @@ class SharedFrameTests(unittest.TestCase):
         self.assertEqual((y.min(), y.max(), x.min(), x.max()), (0, 239, 320, 639))
         with self.assertRaises(ValueError):
             self.scorer.mask_pixels(2, 2, [1, 1])
+
+    def test_room_occludes_only_closer_hits_on_the_same_ray(self):
+        # Both signed errors are measured from the same sensor depth.
+        part = np.array([-.1, .2, .4, np.nan, -.3, .7])
+        room = np.array([-.2, .3, np.nan, .1, -.1, .7])
+        actual = self.scorer.visible_errors(part, room)
+        np.testing.assert_allclose(actual, [np.nan, .2, .4, np.nan, -.3, .7])

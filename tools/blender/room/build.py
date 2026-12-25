@@ -34,6 +34,9 @@ def part_metadata(obj, mesh):
     if (mesh.get('temporal') or {}).get('accepted'):
         obj['video_mask_frames'] = mesh['temporal']['frames']
         obj['video_mask_added_pixels'] = mesh['temporal']['added']
+    if (mesh.get('alignment') or {}).get('accepted'):
+        obj['silhouette_scale'] = mesh['alignment']['scale']
+        obj['silhouette_shift'] = mesh['alignment']['shift']
     if mesh.get('contrast_frames'):
         obj['contrast_frames'] = mesh['contrast_frames']
     obj['geometry_origin'] = mesh['origin']

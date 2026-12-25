@@ -4,6 +4,8 @@
 use super::*;
 use nalgebra::{Rotation3, SMatrix, SVector, Vector2};
 
+pub(in crate::room_layout) mod similarity;
+
 const COUNT: usize = 64;
 type Limits = [f64; COUNT];
 
@@ -20,7 +22,14 @@ fn directions() -> [Vector2<f64>; COUNT] {
 }
 
 fn outline<'a>(view: &'a View, mask: &SemanticMask) -> Option<Outline<'a>> {
-    let [l, t, r, b] = view.bounds;
+    outline_in(view, mask, view.bounds)
+}
+
+fn outline_in<'a>(
+    view: &'a View,
+    mask: &SemanticMask,
+    [l, t, r, b]: [f64; 4],
+) -> Option<Outline<'a>> {
     if l < 1. || t < 1. || r > view.size[0] - 1. || b > view.size[1] - 1. {
         return None;
     }
