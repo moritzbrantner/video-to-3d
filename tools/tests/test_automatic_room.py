@@ -4,6 +4,7 @@ import hashlib
 import importlib.util
 import json
 from pathlib import Path
+import re
 import sys
 import tempfile
 import unittest
@@ -93,6 +94,7 @@ class AutomaticRoom(unittest.TestCase):
                 ply = app.optimize(brush, root / 'scene', root / 'exports', root / 'optimization.json')
             record = json.loads((root / 'optimization.json').read_text())
             self.assertEqual(record['status'], 'failed')
+            self.assertEqual(record['reason'], 'Brush exited with status 101')
             self.assertIsNone(record['optimizer']['version'])
             self.assertEqual(record['optimizer']['executable_hash'], 'sha256:' + hashlib.sha256(b'other build').hexdigest())
             self.assertNotIn('score', record)
@@ -109,6 +111,24 @@ class AutomaticRoom(unittest.TestCase):
             self.assertTrue(any(app.ROOM / 'build.py' in c and 'export' in c for c in commands))
             self.assertTrue(any(c[:2] == (app.EXAMPLES / 'splat_field', 'compare') for c in commands))
             self.assertFalse((root / 'library/appearance.ply').exists())
+
+    def test_a_brush_that_cannot_start_is_reported_without_its_path(self):
+        with tempfile.TemporaryDirectory() as tmp, runner() as app:
+            root = Path(tmp)
+            brush = root / 'brush_app'
+            brush.write_bytes(b'not executable')
+            with patch.object(app, 'devices', return_value=[]), patch('builtins.print'), \
+                    patch.object(app.shutil, 'which', return_value=None):
+                app.optimize(brush, root / 'scene', root / 'exports', root / 'optimization.json')
+            record = json.loads((root / 'optimization.json').read_text())
+            self.assertEqual(record['reason'], 'Brush could not run: Permission denied')
+            self.assertNotIn(tmp, json.dumps(record))
+
+    def test_the_optimizer_holds_out_the_frames_that_rust_expects(self):
+        with runner() as app:
+            source = (app.ROOT / 'crates/video-to-3d-core/src/splat_field.rs').read_text()
+            interval, = re.findall(r'^pub const HELD_OUT_EVERY: usize = (\d+);$', source, re.MULTILINE)
+            self.assertEqual(app.SPLAT_SETTINGS['eval_split_every'], int(interval))
 
     def test_completed_optimization_scores_the_held_out_split(self):
         with tempfile.TemporaryDirectory() as tmp, runner() as app:

@@ -135,8 +135,3 @@ pub fn reconstruct_browser(
         .push(result.navigation.diagnostic());
     Ok(result)
 }
-
-#[cfg(test)]
-mod geometry_confidence_tests;
-#[cfg(test)]
-mod surface_completion_tests;

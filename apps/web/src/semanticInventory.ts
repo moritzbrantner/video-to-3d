@@ -48,8 +48,10 @@ export function frameUncertainties(inventory: Inventory, frameIndex: number, lab
 
 /**
  * One entry per analyzed frame, in frame order, saying what the inventory
- * records for a track there: its observation, the uncertainties about its
- * label (or its observation) in that frame, or nothing at all.
+ * records for a track there: its observation, the uncertainties about it, or
+ * nothing at all. A record names an observation or only a label. Providers
+ * record "missing" for a gap between the first and last observation of one
+ * track, so such a record is about the tracks of its label with a gap there.
  */
 export type TrackFrame = {
   frameIndex: number;
@@ -63,10 +65,16 @@ export function trackTimeline(inventory: Inventory, track: Track): TrackFrame[] 
   for (const observation of inventory.observations) {
     if (members.has(observation.id)) { byFrame.set(observation.frame_index, observation); }
   }
+  const first = Math.min(...byFrame.keys());
+  const last = Math.max(...byFrame.keys());
   return inventory.frames.map(({ frame_index }) => frame_index).sort((a, b) => a - b).map((frameIndex) => {
     const observation = byFrame.get(frameIndex) ?? null;
-    const uncertainties = inventory.uncertainties.filter((item) => item.frame_index === frameIndex &&
-      (item.observation ? item.observation === observation?.id : item.label === track.label));
+    const gap = !observation && first < frameIndex && frameIndex < last;
+    const uncertainties = inventory.uncertainties.filter((item) => {
+      if (item.frame_index !== frameIndex) { return false; }
+      if (item.observation) { return item.observation === observation?.id; }
+      return item.label === track.label && (item.kind !== "missing" || gap);
+    });
     return { frameIndex, observation, uncertainties };
   });
 }

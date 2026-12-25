@@ -1,9 +1,5 @@
-import {
-  type CoarseCollider,
-  loadReconstructionWasm,
-  type DenseReferencePatchStats,
-  type ReconstructionResult,
-} from "./reconstruction";
+import { loadReconstructionWasm } from "./reconstruction";
+import type { CoarseCollider, DenseReferencePatchStats, ReconstructionResult } from "./reconstruction/result";
 
 /** RGBA pixels of one sampled frame retained as reference-appearance evidence. */
 export type ReferenceImage = {

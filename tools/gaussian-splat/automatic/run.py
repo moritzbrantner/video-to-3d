@@ -16,7 +16,8 @@ ROOM = ROOT / 'tools/blender/room'
 BIN = ROOT / 'target/release'
 EXAMPLES = BIN / 'examples'
 DEFAULT_CATALOG = ROOT / 'profiles/room-catalog.json'
-# Brush settings for the appearance field. Every eighth sorted image is held out.
+# Brush settings for the appearance field. eval_split_every is HELD_OUT_EVERY of
+# splat_field.rs, which accepts a score only for exactly the frames held out there.
 SPLAT_SETTINGS = dict(total_steps=4800, max_splats=240000, max_resolution=1024, refine_every=100,
                       growth_stop_iter=3600, sh_degree=2, eval_split_every=8, eval_every=1200,
                       export_every=1200)
@@ -135,6 +136,13 @@ def devices():
     return found
 
 
+def failure(error):
+    """Why Brush failed, for the published report: without the command line and its local paths."""
+    if isinstance(error, subprocess.CalledProcessError):
+        return f'Brush exited with status {error.returncode}'
+    return f'Brush could not run: {error.strerror or type(error).__name__}'
+
+
 def optimize(brush, scene, exports, record):
     """Train the appearance field from the prepared accepted cameras and points.
     A failure is recorded, never raised: the mesh path does not depend on it."""
@@ -150,7 +158,7 @@ def optimize(brush, scene, exports, record):
         run(brush, scene, *flags, '--eval-save-to-disk', '--export-path', exports, gpu=True)
     except (OSError, subprocess.CalledProcessError) as error:
         print('Appearance optimization failed; continuing with meshes only:', error, file=sys.stderr)
-        result.update(status='failed', reason=str(error))
+        result.update(status='failed', reason=failure(error))
     # Wall time, including any wait for the shared GPU lock.
     result['seconds'] = round(time.monotonic() - start, 3)
     if result['status'] == 'completed':

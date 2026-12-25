@@ -41,6 +41,28 @@ test("uncertainties about other labels do not leak into a track", () => {
   expect(timeline.map(trackFrameState)).toEqual(["absent", "detected", "absent", "absent", "ambiguous", "absent"]);
 });
 
+test("a missing record belongs to the track with the gap, not to others of the same label", () => {
+  const chairs: Inventory = {
+    ...inventory,
+    observations: [
+      observation("a-0", 0, "chair", 0.9), observation("a-2", 2, "chair", 0.9),
+      observation("b-1", 1, "chair", 0.9), observation("b-2", 2, "chair", 0.9),
+      observation("c-3", 3, "chair", 0.9), observation("c-5", 5, "chair", 0.9),
+    ],
+    tracks: [["a-0", "a-2"], ["b-1", "b-2"], ["c-3", "c-5"]].map((observations, i) =>
+      ({ id: `track-${i}`, label: "chair", observations, association_confidence: 1 })),
+    uncertainties: [1, 4].map((frame_index) =>
+      ({ kind: "missing", frame_index, label: "chair", observation: null, reason: "no linked detection" })),
+  };
+  const states = chairs.tracks.map((track) => trackTimeline(chairs, track));
+  expect(states.map((timeline) => timeline.map(trackFrameState))).toEqual([
+    ["detected", "missing", "detected", "absent", "absent", "absent"],
+    ["absent", "detected", "detected", "absent", "absent", "absent"],
+    ["absent", "absent", "absent", "detected", "missing", "detected"],
+  ]);
+  expect(states[1][1].uncertainties).toEqual([]);
+});
+
 test("frame uncertainties follow the frame and the label filter", () => {
   expect(frameUncertainties(inventory, 1).map((item) => item.reason)).toEqual(["occluded"]);
   expect(frameUncertainties(inventory, 4, "yellow die")).toEqual([]);

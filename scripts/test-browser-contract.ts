@@ -7,14 +7,14 @@ import init, {
   reconstruct_sequence,
   reconstruct_sequence_with_registered_geometry,
 } from "../apps/web/public/wasm/video_to_3d_wasm.js";
+import { normalizeWasmReconstruction } from "../apps/web/src/reconstruction/buffers";
+import { assertReconstructionContract } from "../apps/web/src/reconstruction/contract";
 import {
-  assertReconstructionContract,
   describeCollider,
   describeNavigation,
   describeConfidenceFactors,
   describeGeometryConfidence,
-  normalizeWasmReconstruction,
-} from "../apps/web/src/reconstruction";
+} from "../apps/web/src/reconstruction/describe";
 import {
   buildSurfaceMaterialRequest,
   normalizeSurfaceMaterialResult,

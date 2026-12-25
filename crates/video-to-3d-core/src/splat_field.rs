@@ -456,5 +456,4 @@ pub fn compare(mut report: SplatFieldReport, glb: &[u8]) -> Result<SplatFieldRep
 }
 
 #[cfg(test)]
-#[path = "splat_field_tests.rs"]
 mod tests;

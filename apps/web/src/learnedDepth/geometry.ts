@@ -1,4 +1,4 @@
-import type { ReconstructionResult } from "../reconstruction";
+import type { ReconstructionResult } from "../reconstruction/result";
 import type { RelativeDepthFrameEvidence } from "./types";
 
 export type LearnedGeometryFrameDiagnostic = {

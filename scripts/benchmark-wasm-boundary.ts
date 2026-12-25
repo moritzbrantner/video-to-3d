@@ -4,7 +4,7 @@ import init, {
   benchmark_packed_geometry_result,
   reconstruct_sequence,
 } from "../apps/web/public/wasm/video_to_3d_wasm.js";
-import { normalizeWasmReconstruction } from "../apps/web/src/reconstruction";
+import { normalizeWasmReconstruction } from "../apps/web/src/reconstruction/buffers";
 
 const width = 360;
 const height = 203;

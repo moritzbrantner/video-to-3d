@@ -594,7 +594,7 @@ pub fn reconstruct_sequence_with_registered_geometry(
         &result,
         Some(CameraProviderMetadata {
             id: "colmap".into(),
-            version: "4.2.1".into(),
+            version: video_to_3d_core::registered_sparse::COLMAP_VERSION.into(),
         }),
     )
 }

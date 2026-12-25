@@ -1,6 +1,6 @@
 import { createElement, useEffect, useId, useState } from "react";
 import type { PreviewFrame } from "./ObjectDetections";
-import type { ReconstructionResult } from "../src/reconstruction";
+import type { ReconstructionResult } from "../src/reconstruction/result";
 import { objectCameraView, type CameraView } from "../src/sourceView";
 import type { ObjectModels as ModelRun } from "../src/localObjects";
 

@@ -1,4 +1,4 @@
-import type { ReconstructionResult, RegionConfidence } from "./reconstruction";
+import type { ReconstructionResult, RegionConfidence } from "./reconstruction/result";
 
 type PointCloudSource = Pick<
   ReconstructionResult,
