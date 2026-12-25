@@ -35,7 +35,7 @@ jobs:
         uses: moritzbrantner/reusable-workflows/.github/actions/install-verified-wasm-cli@d841860bb19b78def8eb1c0c0cf004c3e96000d0
         with:
           tool: wasm-bindgen
-          version: "0.2.130"
+          version: "0.2.131"
       - name: Compile Rust reconstruction and feature lab to WebAssembly
         run: bun run wasm:build
       - name: Build static Next.js export
