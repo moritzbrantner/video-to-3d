@@ -731,29 +731,22 @@ fn error_metrics_with_control(
     focal_pixels: f64,
     control: &mut crate::ReconstructionControl<'_>,
 ) -> Option<ErrorMetrics> {
-    if observations.is_empty() {
-        return None;
-    }
     let mut errors = Vec::with_capacity(observations.len());
     let mut squared_sum = 0.0;
-    let mut cost = 0.0;
-    for observation in observations {
-        if control.is_canceled() {
-            return None;
-        }
-        let error = reprojection_error(
-            &cameras[observation.camera_index],
-            &landmarks[observation.landmark_index].position,
-            observation,
-            width,
-            height,
-            focal_pixels,
-        )?;
-        squared_sum += error * error;
-        cost += huber_cost(error);
-        errors.push(error);
-    }
-    let median = median_f64(&mut errors)?;
+    let cost = accumulate_cost(
+        cameras,
+        landmarks,
+        observations,
+        width,
+        height,
+        focal_pixels,
+        control,
+        |error| {
+            squared_sum += error * error;
+            errors.push(error);
+        },
+    )?;
+    let median = crate::statistics::median_f64(&mut errors)?;
     Some(ErrorMetrics {
         cost,
         median,
@@ -771,7 +764,9 @@ fn total_cost_with_control(
     focal_pixels: f64,
     control: &mut crate::ReconstructionControl<'_>,
 ) -> Option<f64> {
-    error_metrics_with_control(
+    // Solver iterations need only the cost. Collect residuals exclusively
+    // for the initial and final reports.
+    accumulate_cost(
         cameras,
         landmarks,
         observations,
@@ -779,8 +774,41 @@ fn total_cost_with_control(
         height,
         focal_pixels,
         control,
+        |_| {},
     )
-    .map(|metrics| metrics.cost)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn accumulate_cost(
+    cameras: &[RegisteredCamera],
+    landmarks: &[LandmarkState],
+    observations: &[BundleObservation],
+    width: u32,
+    height: u32,
+    focal_pixels: f64,
+    control: &mut crate::ReconstructionControl<'_>,
+    mut record: impl FnMut(f64),
+) -> Option<f64> {
+    if observations.is_empty() {
+        return None;
+    }
+    let mut cost = 0.0;
+    for observation in observations {
+        if control.is_canceled() {
+            return None;
+        }
+        let error = reprojection_error(
+            &cameras[observation.camera_index],
+            &landmarks[observation.landmark_index].position,
+            observation,
+            width,
+            height,
+            focal_pixels,
+        )?;
+        cost += huber_cost(error);
+        record(error);
+    }
+    Some(cost)
 }
 
 fn reprojection_error(
@@ -893,19 +921,6 @@ fn huber_cost(error: f64) -> f64 {
     }
 }
 
-fn median_f64(values: &mut [f64]) -> Option<f64> {
-    if values.is_empty() {
-        return None;
-    }
-    values.sort_by(f64::total_cmp);
-    let middle = values.len() / 2;
-    Some(if values.len().is_multiple_of(2) {
-        (values[middle - 1] + values[middle]) * 0.5
-    } else {
-        values[middle]
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -988,6 +1003,16 @@ mod tests {
         let landmark_observations = observation_indices_by_landmark(landmarks.len(), &observations);
         let initial = error_metrics(&cameras, &landmarks, &observations, width, height, focal)
             .expect("initial geometry should project");
+        let cost = total_cost_with_control(
+            &cameras,
+            &landmarks,
+            &observations,
+            width,
+            height,
+            focal,
+            &mut crate::ReconstructionControl::new(&mut || false),
+        );
+        assert_eq!(cost, Some(initial.cost));
         let initial_camera_error =
             (cameras[2].camera_center() - true_cameras[2].camera_center()).norm();
 

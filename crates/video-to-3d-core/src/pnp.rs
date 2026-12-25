@@ -585,16 +585,7 @@ fn deterministic_sample(trial: usize, len: usize) -> Option<[usize; DLT_SAMPLE_S
 }
 
 fn median(values: &mut [f64]) -> f64 {
-    if values.is_empty() {
-        return f64::INFINITY;
-    }
-    values.sort_by(|left, right| left.total_cmp(right));
-    let middle = values.len() / 2;
-    if values.len().is_multiple_of(2) {
-        (values[middle - 1] + values[middle]) * 0.5
-    } else {
-        values[middle]
-    }
+    crate::statistics::median_f64(values).unwrap_or(f64::INFINITY)
 }
 
 #[cfg(test)]

@@ -55,6 +55,7 @@ mod multi_view;
 mod pnp;
 mod reconstruction;
 mod revisit;
+mod statistics;
 mod two_view;
 
 pub use dense::{DenseGridSite, DenseReferencePatchStats, DenseStats, DenseWorkingSetEstimate};

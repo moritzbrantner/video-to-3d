@@ -1082,16 +1082,7 @@ fn triangulation_angle(point: &Vector3<f64>, camera_two_center: &Vector3<f64>) -
 }
 
 fn median_f64(values: &mut [f64]) -> f64 {
-    if values.is_empty() {
-        return f64::INFINITY;
-    }
-    let middle = values.len() / 2;
-    let even = values.len().is_multiple_of(2);
-    let (lower, &mut upper, _) = values.select_nth_unstable_by(middle, f64::total_cmp);
-    match lower.iter().copied().max_by(f64::total_cmp) {
-        Some(below) if even => (below + upper) * 0.5,
-        _ => upper,
-    }
+    crate::statistics::median_f64(values).unwrap_or(f64::INFINITY)
 }
 
 #[cfg(test)]
