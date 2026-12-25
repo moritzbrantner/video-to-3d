@@ -134,9 +134,8 @@ jobs:
           cargo check --manifest-path crates/video-to-3d-feature-wasm/Cargo.toml --target wasm32-unknown-unknown
       - name: Test golden pose alignment, reference fixture and synthetic scene truth
         run: |
-          cargo test -p video-to-3d-core --example golden_fixture
-          cargo test -p video-to-3d-core --example reference_fixture
-          cargo test -p video-to-3d-core --example synthetic_room_fixture
+          # --workspace, like the tests above: with -p the core gets other features and compiles again.
+          cargo test --workspace --example golden_fixture --example reference_fixture --example synthetic_room_fixture
       - name: Test benchmark and COLMAP tooling
         run: |
           python3 -m unittest discover -s tools/tests -p 'test_*.py'

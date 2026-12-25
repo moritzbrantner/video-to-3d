@@ -138,15 +138,16 @@ jobs:
           done
           # Reference fixtures with exact truth (#128): the same images go to both pipelines.
           # COLMAP is a reference here, not a gate, so its outcome is recorded either way.
-          for case_name in $(python3 tools/check_reference_fixtures.py --list-cases); do
-            case_dir="target/golden-reference/$case_name"
+          # The cases run side by side: COLMAP uses one thread, and no step here is timed.
+          reference_case() {
+            local case_name="$1" case_dir="target/golden-reference/$1" case_status=0
             if ! target/release/examples/reference_fixture "$case_dir" "$case_name" \
               | tee "$RUNNER_TEMP/golden-rust-$case_name.txt"; then
-              status=1
+              case_status=1
             fi
             # Sampling stage (#129): the exported frames against the browser's own plan.
             if ! bun tools/check_reference_sampling.ts "$case_dir"; then
-              status=1
+              case_status=1
             fi
             if ! bash tools/run_colmap_golden.sh \
               "$case_dir/images" \
@@ -156,7 +157,17 @@ jobs:
               | tee "$RUNNER_TEMP/golden-colmap-$case_name.txt"; then
               echo "reference fixture $case_name: COLMAP did not complete; recorded, not gated"
             fi
+            return "$case_status"
+          }
+          pids=()
+          for case_name in $(python3 tools/check_reference_fixtures.py --list-cases); do
+            reference_case "$case_name" > "$RUNNER_TEMP/reference-$case_name.log" 2>&1 &
+            pids+=("$!")
           done
+          for pid in "${pids[@]}"; do
+            wait "$pid" || status=1
+          done
+          cat "$RUNNER_TEMP"/reference-*.log
           printf '%s\n' "$status" > "$RUNNER_TEMP/golden-generate.status"
           exit 0
 
