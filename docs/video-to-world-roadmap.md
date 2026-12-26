@@ -657,7 +657,8 @@ Maintain representative clips, not just one demo:
 7. weak-texture walls;
 8. clip with a moving person/object;
 9. loop/revisit camera path;
-10. difficult public canary such as Trevi.
+10. difficult public canary such as Trevi;
+11. slow lateral pans over a single façade (Trevi-like), alongside the Trevi canary (owner note, 2026-10-08, [#74](https://github.com/moritzbrantner/video-to-3d/issues/74#issuecomment-6054940868)): real clips like this separate scene limits from pipeline limits.
 
 Licensing and exact source identity must be recorded.
 
