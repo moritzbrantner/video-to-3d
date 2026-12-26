@@ -32,6 +32,15 @@ Given **three fixed, licensed videos**—one controlled short room video with ca
 - **Automation/checkpoints**: Fully automatic by default; optional checkpoints allow a user to review detected objects and decisions before expensive local processing. Normal runs do not require human/agent intervention.
 - **Adaptive hardware**: Detect CPU/GPU availability, choose a supported local variant, provide a CPU-only smoke path and report supported quality/resource limits. A CPU-only fallback is not claimed to reach GPU-quality benchmarks without evidence. No hidden cloud fallback.
 
+### CPU-only smoke (Atlas `4.6`)
+
+Verification recorded with the owner-approved outcome of 2026-10-12 in [#76](https://github.com/moritzbrantner/video-to-3d/issues/76). It does not replace the three-real-video acceptance above, tracked in [#77](https://github.com/moritzbrantner/video-to-3d/issues/77), and does not ask for GPU-quality output on CPU-only hardware.
+
+- On declared CPU-only local hardware, run a representative real video through observed-geometry reconstruction. Show the accepted geometry in the shared viewer and produce the existing editable scene export/Blender handoff when geometry is available. If reconstruction cannot support an editable object or mesh, report the missing evidence or unavailable export instead of fabricating one.
+- Verify explicit unsupported/degraded diagnostics for GPU-dependent learned or generative completion and for unavailable representations. Observation-only inspection stays usable when its accepted geometry exists. No video or derived-frame uploads.
+- Keep the smoke evidence: inputs, hardware and configuration, output artifacts, scene/viewer inspection, and the export verification or the exact fail-closed reason.
+- Reuse the current browser/desktop preview, capability reporting and scene/Blender exporter; do not create a second renderer, reconstruction engine or exporter.
+
 ## Implementation sequencing
 
 Execution priorities and work-loop issue selection belong to the [whole-scene roadmap](../video-to-world-roadmap.md) (Atlas `6.1`, `6.2`, `6.3`). They do not modify any of the required artifacts or acceptance tests above. The independent fixture and three-real-video release contract remains authoritative even when a roadmap milestone or unit/synthetic smoke test passes.
