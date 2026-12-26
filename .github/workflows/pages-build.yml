@@ -32,7 +32,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - run: bun install --frozen-lockfile
       - name: Install verified wasm-bindgen CLI
-        uses: moritzbrantner/reusable-workflows/.github/actions/install-verified-wasm-cli@d841860bb19b78def8eb1c0c0cf004c3e96000d0
+        uses: moritzbrantner/reusable-workflows/.github/actions/install-verified-wasm-cli@45dfeecd083bc2f0dd16e341a9492e1603b8fbf2 # main
         with:
           tool: wasm-bindgen
           version: "0.2.131"
