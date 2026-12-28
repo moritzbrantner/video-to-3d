@@ -28,7 +28,7 @@
     "wasm:check": "cargo check --target wasm32-unknown-unknown -p video-to-3d-wasm"
   },
   "devDependencies": {
-    "asset-tooling": "github:moritzbrantner/asset-tooling#1ad0f6046f64817144007854f0f9f72ae8570e42",
+    "asset-tooling": "github:moritzbrantner/asset-tooling#4d98d4effdad8d326f298f0cfb4c36d42323fecd",
     "playwright-core": "1.66.1"
   }
 }
