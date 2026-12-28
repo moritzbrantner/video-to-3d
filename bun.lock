@@ -5,7 +5,7 @@
     "": {
       "name": "video-to-3d",
       "devDependencies": {
-        "asset-tooling": "github:moritzbrantner/asset-tooling#1ad0f6046f64817144007854f0f9f72ae8570e42",
+        "asset-tooling": "github:moritzbrantner/asset-tooling#4d98d4effdad8d326f298f0cfb4c36d42323fecd",
         "playwright-core": "1.66.1",
       },
     },
@@ -262,7 +262,7 @@
 
     "adm-zip": ["adm-zip@0.6.1", "", {}, "sha512-Xwrja8nx9e5o2N1my4DsKCeKpdrnACyr1wtbPxBDgGzKzKyE9kRtBFA8mWldI+RVlD7CBZNWY/wQ2+ydwOR6kQ=="],
 
-    "asset-tooling": ["asset-tooling@github:moritzbrantner/asset-tooling#1ad0f60", { "dependencies": { "@gltf-transform/core": "4.5.1", "@gltf-transform/extensions": "4.5.1", "@mapbox/vector-tile": "2.0.5", "@resvg/resvg-wasm": "2.6.2", "gltf-validator": "2.0.0-dev.3.10", "p-limit": "7.3.3", "pbf": "4.0.2", "pmtiles": "4.5.0" }, "bin": { "asset-tooling": "./src/entry.ts" } }, "moritzbrantner-asset-tooling-1ad0f60", "sha512-Z85gJhzB4Q3/Xvf3V4Wk0enrVCAHlhQ2m1yb+Bp7gCZ4qJcmIh2QMuMDBgnw/G3+OCthtYtt8CU/EZkI8AjweA=="],
+    "asset-tooling": ["asset-tooling@github:moritzbrantner/asset-tooling#4d98d4e", { "dependencies": { "@gltf-transform/core": "4.5.1", "@gltf-transform/extensions": "4.5.1", "@mapbox/vector-tile": "2.0.5", "@resvg/resvg-wasm": "2.6.2", "gltf-validator": "2.0.0-dev.3.10", "p-limit": "7.3.3", "pbf": "4.0.2", "pmtiles": "4.5.0" }, "bin": { "asset-tooling": "./src/entry.ts" } }, "moritzbrantner-asset-tooling-4d98d4e", "sha512-xTdMW288nHiiD7vHMuswZHWFlztHZ9OOFKWIrA2eDIDF7PJcYJp5FuPagMzDZxbGdy+jS8e1eMys5Wy+vD+rvA=="],
 
     "baseline-browser-mapping": ["baseline-browser-mapping@2.11.46", "", { "bin": { "baseline-browser-mapping": "dist/cli.cjs" } }, "sha512-Jk24mGVzPSBapc3c6BQYCfVl0utM/TSF2m45rv7N751py9N6Xyfu+gDyAXEUxxREstjLmpCgHq4ucYuQaP9BQQ=="],
 
