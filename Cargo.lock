@@ -3191,7 +3191,7 @@ dependencies = [
 [[package]]
 name = "three-d-animation"
 version = "0.1.0"
-source = "git+https://github.com/moritzbrantner/3d-lab?rev=c563345ac50daaaf928d8dfe8d9479e52bc80412#c563345ac50daaaf928d8dfe8d9479e52bc80412"
+source = "git+https://github.com/moritzbrantner/3d-lab?rev=90dd0f8614b1bd16afee29dc33cc8ea37d039b21#90dd0f8614b1bd16afee29dc33cc8ea37d039b21"
 dependencies = [
  "three-d-core",
 ]
@@ -3199,7 +3199,7 @@ dependencies = [
 [[package]]
 name = "three-d-assets"
 version = "0.1.0"
-source = "git+https://github.com/moritzbrantner/3d-lab?rev=c563345ac50daaaf928d8dfe8d9479e52bc80412#c563345ac50daaaf928d8dfe8d9479e52bc80412"
+source = "git+https://github.com/moritzbrantner/3d-lab?rev=90dd0f8614b1bd16afee29dc33cc8ea37d039b21#90dd0f8614b1bd16afee29dc33cc8ea37d039b21"
 dependencies = [
  "three-d-animation",
  "three-d-core",
@@ -3208,12 +3208,12 @@ dependencies = [
 [[package]]
 name = "three-d-core"
 version = "0.1.0"
-source = "git+https://github.com/moritzbrantner/3d-lab?rev=c563345ac50daaaf928d8dfe8d9479e52bc80412#c563345ac50daaaf928d8dfe8d9479e52bc80412"
+source = "git+https://github.com/moritzbrantner/3d-lab?rev=90dd0f8614b1bd16afee29dc33cc8ea37d039b21#90dd0f8614b1bd16afee29dc33cc8ea37d039b21"
 
 [[package]]
 name = "three-d-export"
 version = "0.1.0"
-source = "git+https://github.com/moritzbrantner/3d-lab?rev=c563345ac50daaaf928d8dfe8d9479e52bc80412#c563345ac50daaaf928d8dfe8d9479e52bc80412"
+source = "git+https://github.com/moritzbrantner/3d-lab?rev=90dd0f8614b1bd16afee29dc33cc8ea37d039b21#90dd0f8614b1bd16afee29dc33cc8ea37d039b21"
 dependencies = [
  "serde_json",
  "three-d-assets",
@@ -3224,7 +3224,7 @@ dependencies = [
 [[package]]
 name = "three-d-formats"
 version = "0.1.0"
-source = "git+https://github.com/moritzbrantner/3d-lab?rev=c563345ac50daaaf928d8dfe8d9479e52bc80412#c563345ac50daaaf928d8dfe8d9479e52bc80412"
+source = "git+https://github.com/moritzbrantner/3d-lab?rev=90dd0f8614b1bd16afee29dc33cc8ea37d039b21#90dd0f8614b1bd16afee29dc33cc8ea37d039b21"
 dependencies = [
  "base64 0.23.1",
  "gltf",
@@ -3238,7 +3238,7 @@ dependencies = [
 [[package]]
 name = "three-d-rigged-assets"
 version = "0.1.0"
-source = "git+https://github.com/moritzbrantner/3d-lab?rev=c563345ac50daaaf928d8dfe8d9479e52bc80412#c563345ac50daaaf928d8dfe8d9479e52bc80412"
+source = "git+https://github.com/moritzbrantner/3d-lab?rev=90dd0f8614b1bd16afee29dc33cc8ea37d039b21#90dd0f8614b1bd16afee29dc33cc8ea37d039b21"
 dependencies = [
  "three-d-animation",
  "three-d-core",
@@ -3247,7 +3247,7 @@ dependencies = [
 [[package]]
 name = "three-d-scene"
 version = "0.1.0"
-source = "git+https://github.com/moritzbrantner/3d-lab?rev=c563345ac50daaaf928d8dfe8d9479e52bc80412#c563345ac50daaaf928d8dfe8d9479e52bc80412"
+source = "git+https://github.com/moritzbrantner/3d-lab?rev=90dd0f8614b1bd16afee29dc33cc8ea37d039b21#90dd0f8614b1bd16afee29dc33cc8ea37d039b21"
 dependencies = [
  "three-d-animation",
  "three-d-assets",
