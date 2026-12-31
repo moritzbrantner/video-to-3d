@@ -114,7 +114,7 @@ jobs:
         uses: moritzbrantner/reusable-workflows/.github/actions/install-verified-wasm-cli@2e5f88197cc3066427e75994677a8fc0074f9c55 # main
         with:
           tool: wasm-bindgen
-          version: "0.2.131"
+          version: "0.2.132"
       - run: bun run typecheck
       - name: Script tests, including the build-script target acceptance (#192)
         run: bun run test:scripts
