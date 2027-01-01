@@ -8,7 +8,7 @@
   },
   "dependencies": {
     "@google/model-viewer": "4.4.0",
-    "@huggingface/transformers": "4.3.2",
+    "@huggingface/transformers": "4.4.0",
     "@litertjs/core": "2.6.0",
     "next": "16.5.3",
     "react": "19.3.1",
