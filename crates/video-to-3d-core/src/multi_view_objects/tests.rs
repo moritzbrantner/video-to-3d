@@ -111,6 +111,34 @@ fn changing_only_the_heldout_mask_can_reject_but_never_shapes_the_hull() {
 }
 
 #[test]
+fn an_external_mesh_passes_only_where_the_masks_show_it() {
+    let mesh = trial(0.9, 0).mesh.unwrap();
+    let cams: Vec<_> = [-0.9, 0., 0.9]
+        .into_iter()
+        .enumerate()
+        .map(|(i, x)| camera(x, i))
+        .collect();
+    let obs: Vec<_> = cams.iter().map(|c| sphere_mask(c, 0)).collect();
+    let checked: Vec<_> = obs.iter().zip(&cams).collect();
+    let check = |shift: f64| {
+        let vertices: Vec<_> = mesh
+            .vertices
+            .iter()
+            .map(|v| [v[0] + shift, v[1], v[2]])
+            .collect();
+        check_solid(&vertices, &mesh.triangles, &checked, &[]).unwrap()
+    };
+    let (overlap, validation) = check(0.);
+    assert_eq!(overlap.len(), 3);
+    assert!(overlap.values().all(|v| *v > 0.75));
+    assert_eq!(validation.verdict, PlacementVerdict::Accepted);
+    let (overlap, validation) = check(0.8);
+    assert!(overlap.values().all(|v| *v < 0.15));
+    assert_eq!(validation.verdict, PlacementVerdict::Contradicted);
+    assert!(check_solid(&mesh.vertices, &[[0, 1, u32::MAX]], &checked, &[]).is_err());
+}
+
+#[test]
 fn identical_views_do_not_invent_object_depth() {
     let result = trial(0., 0);
     assert!(result.mesh.is_none());
