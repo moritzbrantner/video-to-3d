@@ -214,6 +214,44 @@ pub(crate) fn validate_surface(
     )
 }
 
+/// Judge a closed mesh that another provider proposed, such as a fitted
+/// generator, by the same silhouette, landmark and depth checks as a carved
+/// one. Returns mask overlap by frame next to the verdict. Nothing is moved.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn check_solid(
+    vertices: &[[f64; 3]],
+    triangles: &[[u32; 3]],
+    checked: &[(&SemanticObservation, &FrameCamera)],
+    points: &[[f64; 3]],
+) -> Result<(BTreeMap<usize, f64>, PlacementValidation), String> {
+    if triangles
+        .iter()
+        .flatten()
+        .any(|&i| i as usize >= vertices.len())
+        || vertices.iter().flatten().any(|v| !v.is_finite())
+    {
+        return Err("The mesh has invalid vertices or faces".into());
+    }
+    let views: Vec<_> = checked
+        .iter()
+        .map(|(observation, camera)| View::new(camera, observation).ok_or("Missing mask"))
+        .collect::<Result<_, _>>()?;
+    let reference_frame = views.first().ok_or("No registered mask")?.cam.frame_index;
+    let overlap = views
+        .iter()
+        .map(|v| (v.cam.frame_index, mask_iou(v, vertices, triangles)))
+        .collect();
+    let placed = PlacedMesh {
+        rotation: [1., 0., 0., 0., 1., 0., 0., 0., 1.],
+        scale: 1.,
+        translation: [0.; 3],
+        vertices,
+        reference_frame,
+    };
+    let validation = validate_surface(&placed, triangles, &views, checked, points, points);
+    Ok((overlap, validation))
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn validate_visible_surface(
     placed: &PlacedMesh,
