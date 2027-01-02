@@ -321,7 +321,6 @@ def main():
         parser.error('Choose detail prompts and a window of at least four frames')
     if args.video or args.details:
         os.environ.setdefault('VIDEO_TO_3D_SEMANTIC_SIDECAR', str(ROOT / 'tools/semantic-sidecar/video-to-3d-semantic-sidecar'))
-        os.environ.setdefault('UV_PYTHON', '3.12')
     if args.video:
         args.video = args.video.resolve(strict=True)
         args.brush = brush_runtime.resolve(args.brush, args.runtime.resolve())

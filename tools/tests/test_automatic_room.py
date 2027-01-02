@@ -225,6 +225,23 @@ class AutomaticRoom(unittest.TestCase):
                 app.main()
             command.assert_not_called()
 
+    def test_every_local_environment_selects_its_own_python(self):
+        # The sidecar and the script environments need different interpreters,
+        # so one UV_PYTHON for the whole run breaks at least one of them.
+        with tempfile.TemporaryDirectory() as tmp, runner() as app:
+            video = Path(tmp) / 'local.mp4'
+            video.touch()
+            seen = []
+            with patch.object(sys, 'argv', ['room', f'{tmp}/out', '--video', str(video)]), \
+                    patch.dict(app.os.environ), patch.object(app, 'run'), \
+                    patch.object(app.shutil, 'which', return_value='/usr/bin/tool'), \
+                    patch.object(app.brush_runtime, 'resolve', return_value=Path('brush')), \
+                    patch.object(app, 'capture', side_effect=lambda *_: seen.append(app.os.environ.get('UV_PYTHON'))), \
+                    patch.object(app, 'deliver'):
+                app.os.environ.pop('UV_PYTHON', None)
+                app.main()
+            self.assertEqual(seen, [None])
+
     def test_prompts_and_shape_templates_are_independent(self):
         with tempfile.TemporaryDirectory() as tmp, runner() as app:
             path = Path(tmp) / 'custom.json'

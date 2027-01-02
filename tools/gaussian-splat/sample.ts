@@ -67,13 +67,25 @@ try {
     const { saveFrame } = window as Window & typeof globalThis & {
       saveFrame(time: number, encoded: string): Promise<void>;
     };
+    // "seeked" can fire before the compositor holds the decoded frame. Until
+    // then the constructor throws InvalidStateError. Wait up to two seconds.
+    const decoded = async (source: HTMLVideoElement) => {
+      for (let attempt = 0; ; ++attempt) {
+        try {
+          return new VideoFrame(source);
+        } catch (error) {
+          if (attempt === 100 || !(error instanceof DOMException) || error.name !== "InvalidStateError") throw error;
+          await new Promise(resolve => setTimeout(resolve, 20));
+        }
+      }
+    };
     for (let i = 0; i < count; ++i) {
       const seeked = wait("seeked");
       video.currentTime = start + i / fps;
       await seeked;
       // Capture the pixels and presentation timestamp from the same decoded
       // frame. The video element can still paint an empty canvas on first seek.
-      const frame = new VideoFrame(video);
+      const frame = await decoded(video);
       const time = frame.timestamp / 1e6;
       try {
         context.drawImage(frame, (video.videoWidth - w) / 2, (video.videoHeight - h) / 2, w, h, 0, 0, width, height);
